@@ -67,16 +67,45 @@ def load_config(path: str) -> dict:
     return config
 
 
+def _sqlite_stamp(path: str) -> tuple:
+    """Include uncheckpointed commits and file replacement in the change test."""
+    path = os.path.realpath(path)
+    stamps = []
+    for suffix in ("", "-wal", "-journal"):
+        try:
+            stat = os.stat(path + suffix)
+        except FileNotFoundError:
+            if not suffix:
+                raise
+            stamps.append(None)
+        else:
+            stamps.append((stat.st_dev, stat.st_ino, stat.st_size,
+                           stat.st_mtime_ns, stat.st_ctime_ns))
+    return tuple(stamps)
+
+
 def _ingest_sources(storage: SQLiteMemoryStorage, config: dict, *,
-                    own_project: str = "") -> tuple[int, int]:
+                    own_project: str = "", task_stamps: dict | None = None) -> tuple[int, int]:
     batch_size = config.get("batch_size", 100)
     task_changed = doc_changed = 0
     failed_task_dbs, failed_repos = [], []
     for db in config.get("task_dbs", []):
         try:
+            source = str(Path(db).expanduser())
+            if task_stamps is not None:
+                # Remember only successful passes, using the *pre-read* stamp
+                # so concurrent commits, including edits to old tasks or merge
+                # receipts, cause a replay. Also replay after destination edits.
+                stamp = (_sqlite_stamp(source), _sqlite_stamp(storage.path),
+                         own_project, os.getenv("AGENT_CREW_MEMORY_PROJECTS_JSON"))
+                if task_stamps.get(source) == stamp:
+                    continue
+                task_stamps.pop(source, None)
             task_changed += backfill_task_outcomes(
-                storage, [str(Path(db).expanduser())], batch_size=batch_size,
+                storage, [source], batch_size=batch_size,
                 own_project=own_project)
+            if task_stamps is not None:
+                task_stamps[source] = stamp
         except Exception:
             failed_task_dbs.append(db)
             logger.exception("memory ingest: task DB %s failed", db)
@@ -108,7 +137,8 @@ def _ingest_sources(storage: SQLiteMemoryStorage, config: dict, *,
     return task_changed, doc_changed
 
 
-def run_configured_ingest(path: str, *, own_project: str = "") -> tuple[int, int] | None:
+def run_configured_ingest(path: str, *, own_project: str = "",
+                          task_stamps: dict | None = None) -> tuple[int, int] | None:
     """Skip overlapping ticks. A bad destination is fatal, a bad source is isolated."""
     config = load_config(path)
     memory_db = Path(config["memory_db"]).expanduser().resolve()
@@ -119,23 +149,25 @@ def run_configured_ingest(path: str, *, own_project: str = "") -> tuple[int, int
         db.execute("SELECT layer,key,value,scope FROM adr001_memory LIMIT 0")
     try:
         with ingest_lock(str(memory_db) + ".ingest.lock"):
-            return _ingest_sources(storage, config, own_project=own_project)
+            return _ingest_sources(storage, config, own_project=own_project, task_stamps=task_stamps)
     except BlockingIOError:
         logger.info("memory ingest: another server owns the lock")
         return None
 
 
-def _run_best_effort(path: str, own_project: str = "") -> None:
+def _run_best_effort(path: str, own_project: str = "", task_stamps: dict | None = None) -> None:
     try:
-        run_configured_ingest(path, own_project=own_project)
+        run_configured_ingest(path, own_project=own_project, task_stamps=task_stamps)
     except Exception:
         logger.exception("memory ingest failed; next scheduled run may retry")
 
 
 async def periodic_ingest(path: str, interval_seconds: float, *,
                           own_project: str = "") -> None:
+    # Local to this schedule. Startup, CLI and post-merge always replay.
+    task_stamps = {}
     while True:
-        await asyncio.to_thread(_run_best_effort, path, own_project)
+        await asyncio.to_thread(_run_best_effort, path, own_project, task_stamps)
         await asyncio.sleep(interval_seconds)
 
 
