@@ -1560,12 +1560,15 @@ def _design_rebuild_spent(conn, by_id, declared, context):
     return None
 
 
-def _bound_design(parsed, by_id, refused_review, *, repo, issue):
+def _bound_design(conn, parsed, by_id, refused_review, *, repo, issue):
     """The approved design the refused build descended from: ``(head, path)``.
 
     Nearest first on the refused review's stored ancestry: a corrective row
     names its design review in the RCA; otherwise it is the design review the
-    build was chained to. An unresolvable nearest reference is unknown.
+    build was chained to. A row's ``design_binding`` can be patched after its
+    approval, so it counts only as the artifact the review was dispatched with
+    and its reply accepted (:func:`_review_state`). A nearest design without
+    that proof is unknown, never skipped for an older one.
     """
     node, seen = refused_review, set()
     while isinstance(node, str) and node in by_id and node not in seen:
@@ -1573,22 +1576,31 @@ def _bound_design(parsed, by_id, refused_review, *, repo, issue):
         row, ctx = by_id[node]
         rca = task_failure_rca(ctx) if row["task_type"] == "implement" else None
         ref = rca.get("design_review_ref") if isinstance(rca, dict) else None
-        if ref is None and row["task_type"] == "review" and "design_binding" in ctx:
+        named = rca.get("design_binding") if ref is not None else None
+        if ref is None and row["task_type"] == "review" and (
+                "design_binding" in ctx or _reviewed_design(conn, node, ctx)):
             ref = node
         if ref is not None:
             review, rctx = by_id.get(ref, (None, {})) if isinstance(ref, str) else (None, {})
             binding = rctx.get("design_binding")
             if (review is None or review["task_type"] != "review"
-                    or review["verdict"] != "approve" or not isinstance(binding, dict)
-                    or binding.get("kind") != "pr" or rctx.get("repo") != repo
+                    or not isinstance(binding, dict) or named not in (None, binding)
+                    or rctx.get("repo") != repo
                     or rctx.get("issue", rctx.get("issue_number")) != issue
-                    or not isinstance(binding.get("head_sha"), str)
-                    or not _SHA_RE.fullmatch(binding["head_sha"])
-                    or not isinstance(binding.get("artifact_path"), str)):
+                    or not isinstance(binding.get("artifact_path"), str)
+                    or _review_state(parsed, ref, issue=issue, repo=repo, binding=binding,
+                                     conn=conn) != "approve"):
                 return None
             return binding["head_sha"], binding["artifact_path"]
         node = ctx.get("prev_task_id")
     return None
+
+
+def _reviewed_design(conn, task_id, ctx):
+    """Whether a review was dispatched or accepted as a design review."""
+    artifacts = [ctx.get("chatgpt_request_artifact")]
+    artifacts += [f.get("artifact") for f in _accepted_review_replies(conn, task_id)]
+    return any(isinstance(a, dict) and a.get("kind") == DESIGN_ARTIFACT_KIND for a in artifacts)
 
 
 def _design_rebuild_subject(conn, parsed, context):
@@ -1655,7 +1667,7 @@ def _design_rebuild_subject(conn, parsed, context):
     if not all(at and min(at) > last["at"] for at in times.values()):
         return None, "design_review_not_newer"
 
-    bound = _bound_design(parsed, by_id, last["task_id"], repo=repo, issue=issue)
+    bound = _bound_design(conn, parsed, by_id, last["task_id"], repo=repo, issue=issue)
     if bound is None:
         return None, "refused_design_unknown"
     if bound[1] != binding["artifact_path"]:

@@ -460,12 +460,25 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
 
 
+def _file_blob(slug, path, head, timeout):
+    """Blob SHA of the regular file ``path`` at ``head``; ``None`` when not proved."""
+    data = _landing_api(f"repos/{slug}/contents/{quote(path)}?ref={head}", timeout)
+    if not isinstance(data, dict) or data.get("type") != "file" or data.get("path") != path:
+        return None
+    sha = data.get("sha")
+    return sha if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) else None
+
+
 def _design_text_changed(slug, old_head, new_head, path, timeout):
-    """Whether ``path`` differs between two design heads; ``None`` when unreadable.
+    """Whether ``path`` differs between two design heads; ``None`` when not proved.
 
     The three-dot comparison starts at the merge base, so after a rebase it can
-    list text the old head already had. The blob at the old head settles that.
+    list text the old head already had, and for a removed file it reports the
+    merge base's blob. The file at each head settles both: it must exist there.
     """
+    old, new = (_file_blob(slug, path, head, timeout) for head in (old_head, new_head))
+    if old is None or new is None:
+        return None
     data = _landing_api(f"repos/{slug}/compare/{old_head}...{new_head}", timeout)
     files = data.get("files") if isinstance(data, dict) else None
     if not isinstance(files, list):
@@ -475,15 +488,10 @@ def _design_text_changed(slug, old_head, new_head, path, timeout):
         # GitHub lists at most 300 files: an absent path is unknown there.
         return None if len(files) >= 300 else False
     counts = entry.get("additions"), entry.get("deletions")
-    if any(type(n) is not int or n < 0 for n in counts):
+    if (any(type(n) is not int or n < 0 for n in counts) or entry.get("sha") != new
+            or entry.get("status") not in ("added", "modified", "renamed", "copied", "changed")):
         return None
-    if sum(counts) == 0:
-        return False
-    old = _landing_api(f"repos/{slug}/contents/{quote(path)}?ref={old_head}", timeout)
-    blobs = (old.get("sha") if isinstance(old, dict) else None), entry.get("sha")
-    if any(not isinstance(b, str) or not b for b in blobs):
-        return None
-    return blobs[0] != blobs[1]
+    return sum(counts) > 0 and old != new
 
 
 def design_rebuild_facts(repo, *, design_pr, bound_head, approved_head, artifact_path,
