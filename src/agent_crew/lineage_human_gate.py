@@ -359,6 +359,79 @@ def _resolved_chain(parsed, seeds, *, validate_cycles=True):
     return [pair for node, pair in rows.items() if node in selected], error
 
 
+def _own_build_filter(rows, links, seeds, *, pr, branch, parent, refused_branches):
+    """Predicate over ``rows``: does this review count against the request? (#1092)
+
+    :func:`_resolved_chain` returns every build that shares an ancestor, so two
+    builds of one approved design land in one chain. A build starts where an
+    approval on another PR handed over to it: rows above that approval belong
+    to the approved work, not to the build. A review counts when the request
+    names its PR or branch, or the two builds share a stored row. It stops
+    counting once a later approval of its PR is the request's own parent, or
+    is what the request's separate build started from.
+
+    Only a recorded PR separates builds; an unknown or conflicting one leaves
+    the whole ancestry in place, so the review still counts. An approval needs
+    a pinned head and a posted result; without them it proves nothing here.
+    """
+    by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
+    edges = {node: (links[node] - {node}) & by_id.keys() for node in by_id}
+    prs = {node: _checked_row_pr(row, ctx)[0] for node, (row, ctx) in by_id.items()}
+    approvals = {node for node, (row, ctx) in by_id.items()
+                 if row["task_type"] == "review" and row["status"] == "completed"
+                 and row["verdict"] == "approve" and prs[node] is not None
+                 and _checked_review_sha(ctx, expected_pr=prs[node]) is not None
+                 and _terminal_result_at(row, require_posted=True) is not None}
+
+    def gates(nodes, own_pr):
+        return {node for node in nodes & approvals if prs[node] != own_pr}
+
+    def build(nodes, own_pr):
+        handed_over = gates(nodes, own_pr)
+        above = _reachable_nodes(handed_over, edges)
+        gate_prs = {prs[node] for node in handed_over}
+        return {node for node in nodes if prs[node] == own_pr is not None
+                or (node not in above and prs[node] not in gate_prs)}
+
+    def later_approval(approval, review):
+        (row, ctx), (refused, refused_ctx) = by_id[approval], by_id[review]
+        repo = ctx.get("repo")
+        if (not isinstance(repo, str) or not repo or repo != refused_ctx.get("repo")
+                or prs[approval] != prs[review]):
+            return False
+        refused_at = _terminal_result_at(refused)
+        if refused_at is None or _terminal_result_at(row, require_posted=True) <= refused_at:
+            return False
+        if review in _reachable_nodes({approval}, edges):
+            return True
+        # A parallel approval may be of the head the refused review rejected.
+        created = row["created_at"]
+        return isinstance(created, (int, float)) and created > refused_at
+
+    parent = parent if isinstance(parent, str) else None
+    ancestry = _reachable_nodes(set(seeds) & by_id.keys(), edges)
+    own_pr = pr if pr is not None or parent in approvals else prs.get(parent)
+    separable = own_pr is not None or parent in approvals
+    own_gates = gates(ancestry, own_pr) if separable else set()
+    own_build = build(ancestry, own_pr) if separable else ancestry
+
+    def counts(review):
+        if parent in approvals and later_approval(parent, review):
+            return False
+        review_pr = prs[review]
+        row, ctx = by_id[review]
+        if (own_pr is not None and own_pr in (review_pr, row["pr_number"], ctx.get("pr_number"))
+                or branch and branch == refused_branches.get(review)):
+            return True
+        started_from = {node for node in own_gates if prs[node] == review_pr}
+        if started_from:
+            return not any(later_approval(node, review) for node in started_from)
+        above = _reachable_nodes({review}, edges)
+        return bool(ancestry & above if review_pr is None else own_build & build(above, review_pr))
+
+    return counts
+
+
 def _finding_id(value):
     if not isinstance(value, str):
         return None
@@ -4425,6 +4498,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # never replace a real component merely because an older ancestor is absent.
     independent_pr = (pr is not None and not seeds and not metadata_error
                       and "technical_extra_round" not in context)
+    own_seeds = seeds
     if not fresh_root and not rows:
         # A no-parent/no-grant task on an existing PR is independent of
         # other PRs on the issue. Same-PR history still prevents budget resets.
@@ -4436,6 +4510,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         rows, fallback_error = _resolved_chain(
             parsed, fallback_ids, validate_cycles=False)
         chain_error = chain_error or fallback_error
+        own_seeds = fallback_ids
     # Only persisted ancestry and the destination PR participate in conflicts
     # and finding uniqueness. Never expand through another PR's issue anchor.
     # Explicit ancestors remain included even after their PR closes: changing
@@ -4473,8 +4548,16 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if isinstance(ctx.get("lineage_terminal_reason"), str)
         and ctx["lineage_terminal_reason"].startswith(_TERMINAL_PREFIXES)
     )
+    # The chain joins every build of one approved design. A refused review, and
+    # the extra rounds spent on it, count only against its own build (#1092).
+    own_review = _own_build_filter(
+        rows, {row["task_id"]: links for row, _, links, _ in parsed}, own_seeds,
+        pr=pr, branch=branch, parent=context.get("prev_task_id"),
+        refused_branches={r["task_id"]: r["branch"] for r in conn.execute(
+            "SELECT task_id, branch FROM tasks WHERE task_id IN (SELECT value FROM json_each(?))",
+            (json.dumps([row["task_id"] for row, _ in rows]),))})
     blocker = next((str(row["task_id"]) for row, _ in rows
-                    if row["task_id"] in refused_ids), None)
+                    if row["task_id"] in refused_ids and own_review(row["task_id"])), None)
     shared_exhausted = any(row["task_id"] in refused_ids for row, _ in authority_rows)
 
     def stored_pr(row, ctx):
@@ -4785,6 +4868,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     admissions = []
     replacement = None
     for ev_id, ev_task_id, fields in all_admitted_events:
+        spent_on = fields.get("review_task_id")
+        # Only the spent-round tally is per build (#1092). Findings, reviews and
+        # replacement targets stay single-use across the whole chain.
+        own_round = ev_task_id == root and (spent_on not in by_id or own_review(spent_on))
         if ev_task_id in selected_ids:
             survivor = fields.get("admitted_task_id")
             if ev_id in released or survivor in unlaunched_refused:
@@ -4805,7 +4892,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 if _finding_id(fields.get("finding")) != finding:
                     return deny("released_admission_finding_mismatch")
                 replacement = ev_id
-            elif ev_task_id == root and fields.get("grant_kind") == "terminal_cause_round":
+            elif own_round and fields.get("grant_kind") == "terminal_cause_round":
                 # An effective local terminal admission closes every grant
                 # kind, including a replacement's unused corrective slot.
                 return deny("terminal_rounds_exhausted")
@@ -4815,10 +4902,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                     return deny("invalid_replaces_task_id")
                 if _finding_id(fields.get("finding")) != finding:
                     return deny("replacement_finding_mismatch")
-                if ev_task_id == root:
+                if own_round:
                     admissions.append(fields)
             else:
-                if ev_task_id == root:
+                if own_round:
                     admissions.append(fields)
                 if fields.get("review_task_id") == review_id:
                     raise LineageHumanGateError(review_id, "review_already_used", survivor)

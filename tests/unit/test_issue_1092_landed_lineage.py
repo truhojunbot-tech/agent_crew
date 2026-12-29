@@ -449,10 +449,12 @@ def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeyp
     intent(q, 'l1-intent', ['root'])
     calls = _mock_pr_metadata(monkeypatch, {(REPO, 1090): _merged(HEAD_A)})
 
-    # 1. Bound via prev_task_id (omitting pr_number) still hits L1's durable refusal.
+    # 1. Bound via prev_task_id (omitting pr_number) still hits L1's durable refusal,
+    # unless that parent is the PR's later approval (sibling-build rule, below).
     bound_prev = task('bound-prev', prev_task_id='rev2')
     bound_prev.context.pop('pr_number')
-    denied(q, bound_prev, 'fix_budget_exhausted')
+    if cancelled:
+        denied(q, bound_prev, 'fix_budget_exhausted')
 
     # 2. Bound via lineage_root_task_id (omitting prev_task_id & pr_number) still hits L1's cap.
     bound_root = task('bound-root', lineage_root_task_id='root')
@@ -478,6 +480,8 @@ def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeyp
     fresh.context.pop('pr_number')
     assert q.enqueue(fresh) == 'fresh-root-after-land'
     assert calls == [(REPO, 1090)]
+    if not cancelled:
+        assert q.enqueue(bound_prev) == 'bound-prev'
 
 
 def test_3e_bound_requests_to_landed_lineage_keep_legacy_cap_receipts(q, monkeypatch):
@@ -497,11 +501,7 @@ def test_3e_bound_requests_to_landed_lineage_keep_legacy_cap_receipts(q, monkeyp
     intent(q, 'legacy-intent', ['root'])
     _mock_pr_metadata(monkeypatch, {(REPO, 1090): _merged(HEAD_A)})
 
-    # Bound via prev_task_id, lineage_root_task_id, same PR, and work_intent all stay refused.
-    bound_prev = task('legacy-bound-prev', prev_task_id='rev2')
-    bound_prev.context.pop('pr_number')
-    denied(q, bound_prev, 'fix_budget_exhausted')
-
+    # Bound via lineage_root_task_id, same PR, and work_intent all stay refused.
     bound_root = task('legacy-bound-root', lineage_root_task_id='root')
     bound_root.context.pop('pr_number')
     denied(q, bound_root, 'fix_budget_exhausted')
@@ -516,6 +516,11 @@ def test_3e_bound_requests_to_landed_lineage_keep_legacy_cap_receipts(q, monkeyp
     fresh = task('legacy-fresh-root')
     fresh.context.pop('pr_number')
     assert q.enqueue(fresh) == 'legacy-fresh-root'
+
+    # A row whose parent is the PR's later approval no longer owes the old refusal.
+    bound_prev = task('legacy-bound-prev', prev_task_id='rev2')
+    bound_prev.context.pop('pr_number')
+    assert q.enqueue(bound_prev) == 'legacy-bound-prev'
 
 
 def test_owner_gate_canary_hold_on_landed_lineage_still_refuses_new_root(q, monkeypatch):
