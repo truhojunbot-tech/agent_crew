@@ -5195,8 +5195,6 @@ def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds
 
 def _signed_round_decision(fields, snapshot, kind):
     """Validate producer authority both for tier-3 previews and at the point of use."""
-    from agent_crew.cea.providers import SignatureStatus
-
     decision_id = fields[f"{kind}_decision_id"]
     capability = f"lineage_{kind}_round"
 
@@ -5204,7 +5202,7 @@ def _signed_round_decision(fields, snapshot, kind):
         raise LineageHumanGateError(fields["review_task_id"], f"{kind}_authority:{reason}")
 
     if (snapshot is None or not snapshot.available or snapshot.rollback_status
-            or snapshot.signature is not SignatureStatus.VALID):
+            or not snapshot.signature_valid):
         refuse("unverified")
     if any(decision_id in rev.supersedes for rev in snapshot.decisions):
         refuse("superseded")
