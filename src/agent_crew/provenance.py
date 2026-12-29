@@ -17,7 +17,8 @@ they were on. This module makes that observable.
   `git rev-parse HEAD` at request time would report the new SHA and call a stale
   runtime current — reintroducing #247 through the very tool built to detect it.
 
-So everything under `build()` is captured ONCE, at import, and frozen:
+The server freezes startup evidence at the first `build()` call. A missing
+commit can be filled in only by proving the package tree matches that evidence:
 
     commit / ref / dirty      the checkout HEAD when this process started
     code_fingerprint          hash of the .py files as they were on disk then
@@ -45,8 +46,10 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Optional
 
@@ -62,6 +65,8 @@ STALE = "stale"
 UNKNOWN = "unknown"
 
 _BUILD: Optional[dict] = None
+_REJECTED_COMMIT: Optional[str] = None
+_BUILD_LOCK = threading.Lock()
 
 
 def _git(args: list, cwd: str) -> str:
@@ -220,17 +225,45 @@ def capture(root: str = "") -> dict:
         }
 
 
-def build() -> dict:
-    """The frozen, immutable description of what this process is running.
+def _valid_commit(value) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", value))
 
-    Captured on first call — which the server makes at startup — and never
-    recomputed. Later calls return the same dict even after the checkout moves,
-    because that is the whole point.
-    """
-    global _BUILD
-    if _BUILD is None:
-        _BUILD = capture()
-    return dict(_BUILD)
+
+def _recover_commit(frozen: dict) -> dict:
+    """Only a commit containing the originally loaded package can fill the gap."""
+    global _REJECTED_COMMIT
+    repo = frozen["repo_root"]
+    commit = _git(["rev-parse", "HEAD"], repo)
+    if not _valid_commit(commit):
+        return {**frozen, "commit_unknown": "rev-parse HEAD unavailable"}
+    # Both trees are immutable for this build. Cache only a proven mismatch,
+    # leaving failed git reads retryable even when HEAD hasn't moved.
+    if commit != _REJECTED_COMMIT:
+        rel = os.path.relpath(frozen["source_root"], repo)
+        tree, count = fingerprint_commit_tree(repo, commit, rel)
+        if not tree or not count or not frozen["code_fingerprint"]:
+            return {**frozen, "commit_unknown": "package fingerprint unavailable"}
+        if tree == frozen["code_fingerprint"]:
+            recovered = dict(frozen, commit=commit, commit_short=commit[:9])
+            recovered.pop("commit_unknown", None)
+            return recovered
+        _REJECTED_COMMIT = commit
+    return {**frozen, "commit_unknown": "loaded package fingerprint mismatch"}
+
+
+def build() -> dict:
+    """Freeze startup evidence once, retrying only an unverified commit."""
+    global _BUILD, _REJECTED_COMMIT
+    with _BUILD_LOCK:
+        if _BUILD is None:
+            _REJECTED_COMMIT = None
+            _BUILD = capture()
+            if not _valid_commit(_BUILD["commit"]):
+                _BUILD.update(commit=None, commit_short="?",
+                              commit_unknown="startup rev-parse HEAD unavailable")
+        elif not _BUILD["commit"]:
+            _BUILD = _recover_commit(_BUILD)
+        return dict(_BUILD)
 
 
 def snapshot(*, project: str = "", port: int = 0, role: str = "",
@@ -281,7 +314,8 @@ def compare(expected_ref: str, *, snap: Optional[dict] = None) -> dict:
         return {"status": UNKNOWN, "reason": "no expected ref given",
                 "loaded": loaded, "expected": expected_ref}
     if not loaded:
-        return {"status": UNKNOWN, "reason": "loaded commit unknown (not a git checkout?)",
+        return {"status": UNKNOWN,
+                "reason": snap.get("commit_unknown") or "loaded commit unknown (not a git checkout?)",
                 "loaded": loaded, "expected": expected_ref}
     expected = _git(["rev-parse", expected_ref + "^{commit}"], repo)
     if not expected:
