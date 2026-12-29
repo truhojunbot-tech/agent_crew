@@ -1566,6 +1566,15 @@ class WorkIntentTargetConflict(ValueError):
     """A replay tried to replace a work intent's already recorded target."""
 
 
+class WorkIntentBindingError(ValueError):
+    """A task named a work intent it may not be bound to."""
+
+    def __init__(self, reason: str, message: str, op_id: str = ""):
+        self.reason = reason
+        self.op_id = op_id
+        super().__init__(message)
+
+
 def validate_http_root_risk(context: dict | None) -> None:
     """Require a declared tier before any task is admitted."""
     context = context if isinstance(context, dict) else {}
@@ -3827,7 +3836,8 @@ class TaskQueue:
                              context: Optional[dict] = None,
                              _capacity_predecessor: str = "",
                              _successor_provenance: object | None = None,
-                             _work_intent: Optional[dict] = None) -> str:
+                             _work_intent: Optional[dict] = None,
+                             _intent_from: str = "") -> str:
         """Write the task row for an admitted intent. **The only writer there is.**
 
         P2: "without a valid receipt there is no enqueue". That is a property of
@@ -3852,6 +3862,10 @@ class TaskQueue:
         (``context.cea_enqueue``) and the task proceeds. In ``enforce`` a
         verified OWNER_CONFLICT human gate is parked; other refusals raise
         :class:`AdmissionRefused` without writing a task row.
+
+        ``_intent_from`` names the task whose current work intent the new row
+        joins. It is read under the write lock, so a concurrent rebind or
+        unbind is never overridden by an older copy (#1509).
         """
         context = dict(self._enqueue_context(task) if context is None else context)
         # #1249: also covers internal fix successors and direct receipt writes.
@@ -4121,6 +4135,11 @@ class TaskQueue:
                         self._append_exec_event_on(
                             conn, task.task_id, "parallel_implement_override",
                             time.time(), existing_task_id=row["task_id"], cap=cap)
+            if _intent_from:
+                context.pop("external_operation_id", None)
+                current_intent = self._current_work_intent_on(conn, _intent_from)
+                if current_intent:
+                    context["external_operation_id"] = current_intent
             conn.execute(
                 """
                 INSERT INTO tasks (task_id, task_type, description, branch, priority, context, status, created_at, project, receipt_id, pr_number)
@@ -4837,16 +4856,43 @@ class TaskQueue:
              slo, now + slo if blocked or not task_id else None))
 
     @staticmethod
+    def _current_work_intent_on(conn, task_id: str) -> Optional[str]:
+        """The intent ``task_id`` is bound to now; ``None`` if it never had one.
+
+        Raises when an explicit unbind removed it: work that continues such a
+        task has no admission, unlike work that never belonged to an intent.
+        """
+        row = conn.execute("SELECT context FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+        if row is None:
+            raise WorkIntentBindingError("work_intent_missing", "predecessor task does not exist")
+        op_id = TaskQueue._row_context(row).get("external_operation_id")
+        if isinstance(op_id, str) and op_id:
+            return op_id
+        # The key range covers every "work-intent:<id>" row through the index.
+        unbound = conn.execute(
+            "SELECT json_extract(fields, '$.external_operation_id') AS op_id "
+            "FROM task_exec_events WHERE task_id >= 'work-intent:' AND task_id < 'work-intent;' "
+            "AND event='work_intent_unbound' AND EXISTS (SELECT 1 FROM "
+            "json_each(fields, '$.task_ids') WHERE value=?) ORDER BY event_id DESC LIMIT 1",
+            (task_id,)).fetchone()
+        if unbound is not None:
+            raise WorkIntentBindingError("work_intent_missing",
+                                         "predecessor was unbound from its work intent",
+                                         unbound["op_id"])
+        return None
+
+    @staticmethod
     def _bind_work_intent_on(conn, op_id: str, task_id: str, now: float, *,
                              project: Optional[str] = None) -> None:
         row = conn.execute("SELECT task_ids, state, project FROM work_intents WHERE external_operation_id=?",
                            (op_id,)).fetchone()
         if row is None:
-            raise ValueError("work intent does not exist")
+            raise WorkIntentBindingError("work_intent_missing", "work intent does not exist", op_id)
         if project is not None and row["project"] != project:
-            raise ValueError("task project differs from work intent")
+            raise WorkIntentBindingError("work_intent_project_mismatch",
+                                         "task project differs from work intent", op_id)
         if row["state"] in ("REJECTED", "SUPERSEDED", "SUCCESS"):
-            raise ValueError("work intent is terminal")
+            raise WorkIntentBindingError("work_intent_terminal", "work intent is terminal", op_id)
         ids = json.loads(row["task_ids"])
         if task_id not in ids:
             ids.append(task_id)
@@ -5662,7 +5708,7 @@ class TaskQueue:
     def enqueue(self, task: TaskRequest, *, ingress: Optional[str] = None,
                 provenance: Optional["_CeaProvenance"] = None,
                 _successor_provenance: object | None = None,
-                _work_intent: Optional[dict] = None) -> str:
+                _work_intent: Optional[dict] = None, _intent_from: str = "") -> str:
         """Admit a task and write its row — the one path every §7 adapter takes.
 
         ``ingress`` names the adapter from
@@ -5801,7 +5847,7 @@ class TaskQueue:
                 task, auth.receipt, context=context,
                 _capacity_predecessor=capacity_predecessor,
                 _successor_provenance=_successor_provenance,
-                _work_intent=_work_intent)
+                _work_intent=_work_intent, _intent_from=_intent_from)
             # The promotion denominator is natural, admitted project ingress.
             # Cascades/retries, lineage children, and even shadow-admitted
             # project refusals must not count toward that floor.
