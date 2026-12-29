@@ -4076,21 +4076,26 @@ def enqueue(task_type: str, description: str, project: str, db: str, base: str,
     if prev_task_id:
         context["prev_task_id"] = prev_task_id
         from agent_crew.queue import TaskQueue
-        lineage_queue = TaskQueue(db, read_only=True)
-        parent = lineage_queue.get_task(prev_task_id)
-        if parent is None:
-            raise click.UsageError(f"parent task {prev_task_id!r} not found")
-        seen = set()
-        while parent and parent.task_id not in seen:
-            seen.add(parent.task_id)
-            parent_ctx = parent.context if isinstance(parent.context, dict) else {}
-            previous = parent_ctx.get("prev_task_id")
-            if not isinstance(previous, str) or not previous:
-                break
-            ancestor = lineage_queue.get_task(previous)
-            if ancestor is None:
-                break
-            parent = ancestor
+        _db_owner_state(db, base=base, project=project)
+        try:
+            lineage_queue = TaskQueue(db, read_only=True)
+            parent = lineage_queue.get_task(prev_task_id)
+            if parent is None:
+                raise click.UsageError(f"parent task {prev_task_id!r} not found")
+            seen = set()
+            while parent.task_id not in seen:
+                seen.add(parent.task_id)
+                parent_ctx = parent.context if isinstance(parent.context, dict) else {}
+                previous = parent_ctx.get("prev_task_id")
+                if not isinstance(previous, str) or not previous:
+                    break
+                ancestor = lineage_queue.get_task(previous)
+                if ancestor is None:
+                    break
+                parent = ancestor
+        except sqlite3.Error as exc:
+            raise click.ClickException(
+                f"Cannot read parent task {prev_task_id!r} from {db!r}: {exc}") from exc
         root_ctx = parent.context if isinstance(parent.context, dict) else {}
         root_tier = root_ctx.get("risk_tier")
         if isinstance(root_tier, bool) or not isinstance(root_tier, int) or not 0 <= root_tier <= 3:

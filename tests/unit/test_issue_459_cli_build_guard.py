@@ -158,6 +158,7 @@ def test_conflicting_project_cannot_bypass_the_db_schema_guard(tmp_path, monkeyp
     "claims",
     "poll --repo org/repo --cycles 1",
     "enqueue implement job --risk-tier 1",
+    "enqueue review follow-up --prev-task-id pending --pr 940 --reviewed-sha " + "a" * 40,
 ])
 @pytest.mark.parametrize("selectors", ["matching", "conflicting", "standalone"])
 def test_explicit_db_selectors(tmp_path, monkeypatch, command, selectors):
@@ -185,11 +186,31 @@ def test_explicit_db_selectors(tmp_path, monkeypatch, command, selectors):
 
     expected = ("sample", owner, registered) if selectors == "matching" else None
     assert cli_source._target(args) == expected
-    # Seed a task for adoption or cancellation, and a schema for the dry run.
-    if command.startswith(("run ", "task ")):
+    # Seed a task for adoption, cancellation or parent lookup, and a schema for dry run.
+    if command.startswith(("run ", "task ")) or "--prev-task-id" in args:
         queue = TaskQueue(str(db))
         queue.enqueue(TaskRequest("pending", "implement", "job", branch="main",
                                   project=queue.project_identity, context={"risk_tier": 1}))
     result = CliRunner().invoke(cli.crew, args)
     assert result.exit_code == 0, (result.output, result.exception)
     assert db.is_file()
+
+
+def test_enqueue_refuses_before_reading_foreign_parent(tmp_path):
+    db, _ = _project(tmp_path)
+    TaskQueue(str(db)).enqueue(TaskRequest("p1", "implement", "parent",
+                                           project="sample", context={"risk_tier": 1}))
+    with patch("sqlite3.connect", wraps=sqlite3.connect) as connect:
+        result = CliRunner().invoke(cli.crew, [
+            "enqueue", "implement", "child", "--prev-task-id", "p1",
+            "--base", str(tmp_path), "--project", "other", "--db", str(db)])
+    assert result.exit_code == 1 and "outside project" in result.output, result.output
+    connect.assert_not_called()
+
+
+def test_enqueue_parent_lookup_does_not_create_missing_standalone_db(tmp_path):
+    db = tmp_path / "missing.db"
+    result = CliRunner().invoke(cli.crew, [
+        "enqueue", "implement", "child", "--prev-task-id", "p1", "--db", str(db)])
+    assert not db.exists()
+    assert result.exit_code == 1 and "p1" in result.output, result.output
