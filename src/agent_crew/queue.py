@@ -17,6 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field as dataclass_field, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable, Iterator, List, Mapping, Optional, Sequence, TypeVar
 
 from agent_crew.anomaly import _extract_repo_from_url, auto_detect_expected_repos
@@ -1779,6 +1780,9 @@ class TaskQueue:
         # only reads this flag: a journal_mode PRAGMA there would take a SHARED
         # lock outside the busy_timeout=3000 + backoff that bounds startup.
         self._wal_enabled = False
+        # Enforce read-only access on every reconnect, including lineage reads.
+        # Skipping schema initialization alone still lets SQLite create a file.
+        self._read_only_uri = Path(db_path).resolve().as_uri() + "?mode=ro" if read_only else None
         if read_only:
             conn = self._connect()
             # Status/reporting must not acquire schema/STOP authority.
@@ -2187,7 +2191,8 @@ class TaskQueue:
     def _connect(self) -> sqlite3.Connection:
         # sqlite3's timeout parameter installs a 10,000 ms busy_timeout on
         # every connection; #705 verifies it for dispatch and poll reads.
-        conn = sqlite3.connect(self._db_path, timeout=10, check_same_thread=False,
+        conn = sqlite3.connect(self._read_only_uri or self._db_path, uri=self._read_only_uri is not None,
+                               timeout=10, check_same_thread=False,
                                factory=(_TimedConnection if request_sqlite_timing.get() is not None
                                         else sqlite3.Connection))
         conn.row_factory = sqlite3.Row
