@@ -83,3 +83,21 @@ def test_poisoned_current_format_entry_is_replaced(run_case, tmp_path, poison):
 
     _assert_base_refreshed_then_reused(run_case)
     assert json.loads(path.read_text())["node_outcomes"] == {NODE: "failed"}
+
+
+def test_base_cache_separates_selections_with_identical_argv(run_case):  # noqa: F811
+    first = "tests/test_a.py::test_first"
+    second = "tests/test_a.py::test_second"
+
+    def fail(node):
+        return st.RunOutcome(1, counts={"failed": 1}, node_outcomes={node: "failed"})
+
+    runner = Mock(side_effect=[fail(first), fail(first), fail(second), fail(second), fail(first)])
+    assert run_case(runner)["pre_existing"] == [first]
+    changed = run_case(runner)
+    assert changed["pre_existing"] == [second]
+    assert not changed["base"]["cached"]
+    repeated = run_case(runner)
+    assert repeated["pre_existing"] == [first]
+    assert repeated["base"]["cached"]
+    assert runner.call_count == 5

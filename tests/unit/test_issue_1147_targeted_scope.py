@@ -228,11 +228,14 @@ def test_deleted_module_keeps_old_importers(tmp_path):
 def test_targeted_pre_existing_failure(project, tmp_path, operator):
     repo, head = project({'src/thing.py': 'VALUE = 1\n',
                           'tests/test_thing.py': 'import thing\ndef test_old():\n assert False\n'},
-                         {'src/thing.py': 'VALUE = 2\n'})
+                         {'src/thing.py': 'VALUE = 2\n',
+                          'tests/test_added.py': 'def test_added(): pass\n'})
     base, head = st.resolve_refs(repo, base_branch='main', pr_number=7, head_sha=head)
     record = st.run_script_test(repo, base_sha=base, head_sha=head,
                                state={'test_command': PYTEST + ' tests'},
                                project='demo', cache_dir=str(tmp_path / 'cache'))
+    assert 'tests/test_added.py' in record['selected_test_files']
+    assert 'tests/test_added.py' not in record['base']['command']
     assert record['pre_existing'] == ['tests/test_thing.py::test_old']
     assert record['outcome'] == st.PASSED
 
@@ -308,7 +311,8 @@ def test_mixed_mapped_and_unmapped_changes(project, tmp_path, operator):
                  project='demo')
     assert record['effective_test_scope'] == 'full_suite'
     assert record['scope_fallback'] == 'unmapped_change:src/uncovered.py'
-    assert record['base']['counts']['passed'] == 2
+    assert record['counts']['passed'] == 1  # full head still runs test_other
+    assert record['base']['counts']['passed'] == 1  # only the failing node on base
     assert record['outcome'] == st.FAILED
 
 
@@ -454,3 +458,46 @@ def test_symlinked_consumer_keeps_full(tmp_path, operator):
     (tmp_path / 'loader.py').symlink_to('missing')
     plan = selection_plan(str(tmp_path), 'pytest', {'thing.py', 'data.json'}, project='demo')
     assert plan['scope_fallback'] == 'import_scan_failed'
+
+
+@pytest.mark.parametrize('workers', ['', ' -n 2'])
+def test_base_intersects_failing_nodes_with_pytest_collection(
+        project, tmp_path, operator, workers):  # noqa: F811
+    if workers:
+        pytest.importorskip('xdist')
+    old = 'tests/test_old_한.py'
+    new = 'tests/test_new#pr.py'
+    base_tests = ('def test_old(): assert False\n'
+                  'def test_regression(): pass\n'
+                  'def test_unrelated(): assert False\n')
+    repo, head = project({old: base_tests}, {
+        old: ('def test_old(): assert False\n'
+              'def test_regression(): assert False\n'
+              'def test_added(): assert False\n'),
+        new: 'def test_new(): assert False\n'})
+    base, head = st.resolve_refs(repo, base_branch='main', pr_number=7, head_sha=head)
+    record = st.run_script_test(repo, base_sha=base, head_sha=head, project='demo',
+                                state={'test_command': PYTEST + workers + ' tests'},
+                                cache_dir=str(tmp_path / 'cache'))
+    assert record['effective_test_scope'] == 'targeted'
+    assert record['pre_existing'] == [old + '::test_old']
+    assert set(record['new_failures']) == {
+        old + '::test_regression', old + '::test_added', new + '::test_new'}
+    assert record['no_waiver'][new + '::test_new'] == st.NEW_TEST_NO_WAIVER
+    assert record['base']['node_outcomes'] == 2
+    assert record['base']['failing_ids'] == record['pre_existing']
+    assert new not in record['base']['command']
+
+
+@pytest.mark.parametrize('path', ['tests/test_new.py', 'tests/test_old.py'])
+def test_no_matching_failure_on_base(project, tmp_path, operator, path):  # noqa: F811
+    repo, head = project({'tests/test_old.py': 'def test_old(): pass\n'},
+                         {path: 'def test_new(): assert False\n'})
+    base, head = st.resolve_refs(repo, base_branch='main', pr_number=7, head_sha=head)
+    record = st.run_script_test(repo, base_sha=base, head_sha=head, project='demo',
+                                state={'test_command': PYTEST}, cache_dir=str(tmp_path / 'cache'))
+    node = path + '::test_new'
+    assert record['base']['reason'] == 'no_matching_base_tests'
+    assert record['new_failures'] == [node]
+    assert record['no_waiver'] == {node: st.NEW_TEST_NO_WAIVER}
+    assert not list((tmp_path / 'cache').glob('*.json'))
