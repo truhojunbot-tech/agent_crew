@@ -1,9 +1,14 @@
 """SQLite work per owner poll, including the idle paths that miss the fast path."""
+import json
 import sqlite3
+import time
 from contextlib import closing
+
+import pytest
 
 from agent_crew.memory_ingest import run_configured_ingest
 from agent_crew.memory_vectors import StorageRole, sha
+from agent_crew.procedural_memory import ACTIVE
 from tests.unit.test_issue_749_ingester_caller import CORE, _config, _repo, _tasks
 from tests.unit.test_issue_1431_idle_cpu_loop import _admitted_digest, _seed, _store
 
@@ -13,6 +18,93 @@ def _settle(owner, limit=80):
         if owner.maintain_vectors()["action"] == "idle":
             return
     raise AssertionError("owner failed to reach idle")
+
+
+@pytest.mark.parametrize("event", [
+    "commit during audit", "replace before wake", "replace during prune",
+    "lost change log", "unchanged",
+])
+def test_idle_requires_a_verified_database_boundary(tmp_path, monkeypatch, event):
+    path = tmp_path / "memory.db"
+    edited = '{"text":"revised"}'
+
+    def mutate(db, *, replacement=False):
+        db.execute("UPDATE adr001_memory SET value=? WHERE rowid=1", (edited,))
+        if replacement:
+            # A restored DB can have different history below its log floor.
+            db.execute("DELETE FROM adr001_vec_changes")
+        else:
+            db.execute("DELETE FROM adr001_memory WHERE rowid=2")
+        db.execute("INSERT INTO adr001_memory(layer,key,value,scope) "
+                   "VALUES ('episodic','new','{}','{}')")
+        db.commit()
+
+    def replace_database():
+        restored = tmp_path / "restored.db"
+        with closing(sqlite3.connect(path)) as src, closing(sqlite3.connect(restored)) as dst:
+            src.backup(dst)
+            mutate(dst, replacement=True)
+        restored.replace(path)
+
+    with closing(_store(path)) as owner:
+        _seed(owner, 5)
+        assert owner.maintain_vectors()["action"] == "backfill"
+        assert not owner._has_pending_prune()
+        audit = owner.refresh_vector_status
+        audits = []
+
+        def refresh():
+            status = audit()
+            audits.append(status["missing"])
+            if event == "commit during audit" and len(audits) == 1:
+                assert status["finished"]
+                with closing(sqlite3.connect(path)) as db:
+                    mutate(db)
+            return status
+
+        monkeypatch.setattr(owner, "refresh_vector_status", refresh)
+        owner.maintain_vectors()
+        assert audits == [0]
+        if event == "replace before wake":
+            replace_database()
+        elif event == "replace during prune":
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("UPDATE adr001_memory SET version=version+1 WHERE rowid=4")
+                db.commit()
+            prune = owner._prune_change_log
+
+            def replace_after_cleanup():
+                result = prune()
+                replace_database()
+                return result
+
+            with monkeypatch.context() as patch:
+                patch.setattr(owner, "_prune_change_log", replace_after_cleanup)
+                owner.maintain_vectors()
+        elif event == "lost change log":
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("DROP TABLE adr001_vec_changes")
+        elif event == "unchanged":
+            for _ in range(3):
+                assert owner.maintain_vectors()["action"] == "idle"
+            assert audits == [0]
+            return
+
+        assert owner.maintain_vectors()["action"] != "idle"
+        assert len(audits) == 2
+        _settle(owner)
+        if event != "lost change log":
+            assert _admitted_digest(owner, 1) == sha(edited)
+            assert _admitted_digest(owner, 6) == sha("{}")
+        if event == "commit during audit":
+            assert _admitted_digest(owner, 2) is None
+        actual = owner.vector_coverage()
+        assert actual["finished"]
+        assert actual["covered"] == (6 if event.startswith("replace") else 5)
+        assert owner.cached_vector_status()["covered"] == actual["covered"]
+        verified = len(audits)
+        assert owner.maintain_vectors()["action"] == "idle"
+        assert len(audits) == verified
 
 
 def test_idle_reads_do_not_scale_with_memory_size(tmp_path, monkeypatch):
@@ -87,11 +179,6 @@ def test_idle_reads_do_not_scale_with_memory_size(tmp_path, monkeypatch):
                     sample("worker confirmation", tick)
                     _settle(owner)
                     assert owner.cached_vector_status()["covered"] == size + 4
-                # Simulate a scheduled expiry without relying on wall-clock sleeps.
-                # Expired rows are already outside the vector universe.
-                owner._procedural_expiries[size + 10] = 0
-                sample("expiry", tick)
-                assert not owner._has_expired_procedural()
                 for name, sql in (
                     ("unrelated commit", "PRAGMA user_version=2"),
                     ("checkpoint", """INSERT INTO adr001_memory(layer,key,value,scope)
@@ -108,6 +195,32 @@ def test_idle_reads_do_not_scale_with_memory_size(tmp_path, monkeypatch):
                     assert owner.cached_vector_status()["covered"] == owner.vector_coverage()["total"]
                 assert _admitted_digest(owner, 7) == sha('{"text":"changed"}')
                 assert _admitted_digest(owner, 8) is None
+
+                # Admit a real target, then advance both clocks past its deadline
+                # without a write that could otherwise wake the owner.
+                before = owner.cached_vector_status()["covered"]
+                expires = time.time() + 3600
+                procedure = {"state": ACTIVE, "expires_at": expires, "procedure_id": "p",
+                             "version": 1, "title": "temporary", "rule": "expire"}
+                value = {"lifecycle": {"status": ACTIVE, "adoption_receipt": {},
+                                       "procedure": procedure}}
+                rid = writer.execute(
+                    "INSERT INTO adr001_memory(layer,key,value,scope) "
+                    "VALUES ('procedural','deadline',?,'{}')", (json.dumps(value),)).lastrowid
+                writer.commit()
+                _settle(owner)
+                assert owner.cached_vector_status()["covered"] == before + 1
+
+                def after_expiry(*args, **kwargs):
+                    db = metered(*args, **kwargs)
+                    db.create_function("julianday", 1, lambda _: 2440587.5 + (expires + 1) / 86400)
+                    return db
+
+                patch.setattr(sqlite3, "connect", after_expiry)
+                patch.setattr(time, "time", lambda: expires + 1)
+                sample("expiry", tick)
+                assert _admitted_digest(owner, rid) is None
+                assert owner.cached_vector_status()["covered"] == before
             return counts
 
     small, large = measure(512), measure(4096)
