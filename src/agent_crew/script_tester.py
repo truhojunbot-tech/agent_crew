@@ -560,54 +560,61 @@ def watchdog_timeout_seconds(state: Optional[Mapping], ordinary_timeout_s: float
 
 
 def _isolated_rerun_command(command: str, node_id: str) -> Optional[str]:
-    """Run one node from a plain pytest invocation with at most one suite target.
-
-    A project command can invoke make, a shell pipeline, or an unrelated target.
-    Appending a node to any of those does not run that node in isolation.
-    """
+    """Keep a plain pytest launcher's options and replace its paths with one node."""
     try:
         words = shlex.split(command)
     except ValueError:
         return None
-    if not words:
+    if not _direct_pytest(command, words) or _SHELL_EXPANSION.search(command):
         return None
-    if os.path.basename(words[0]) in {"pytest", "py.test"}:
-        index = 1
-    elif (re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", os.path.basename(words[0]))
-          and words[1:3] == ["-m", "pytest"]):
-        index = 3
-    else:
-        return None
-    target_index = None
-    node_path = node_id.split("::", 1)[0]
-    while index < len(words):
-        word = words[index]
+
+    # Only consume values for known options. In particular, never drop a
+    # selector or interpret an unknown option's argument as a suite path.
+    value_options = {
+        "--dist", "--maxprocesses", "--timeout", "--timeout-method", "-p",
+        "--rootdir", "-c", "--basetemp", "-o", "--tb", "--color", "-W", "--capture",
+    }
+    start = 3 if _pytest_launcher(words, 0) == "module" else 1
+    options = words[:start]
+    args = iter(words[start:])
+    targets = []
+    has_dist = False
+    for word in args:
+        option, equals, value = word.partition("=")
         if word in {"-q", "-v", "-x", "--disable-warnings"}:
-            index += 1
-        elif word == "-n" and index + 1 < len(words) and re.fullmatch(
-                r"[0-9]+|auto|logical", words[index + 1]):
-            words[index + 1] = "0"
-            index += 2
-        elif re.fullmatch(r"-n[0-9]+", word):
-            words[index:index + 1] = ["-n", "0"]
-            index += 2
-        elif word == "-p" and index + 1 < len(words):
-            index += 2
-        elif word == "--timeout" and index + 1 < len(words) and re.fullmatch(
-                r"\d+(?:\.\d+)?", words[index + 1]):
-            index += 2
-        elif re.fullmatch(r"--[A-Za-z][A-Za-z0-9-]*=.+", word):
-            index += 1
-        elif target_index is None and node_path.startswith(word.rstrip("/") + "/"):
-            target_index = index
-            index += 1
+            options.append(word)
+        elif word == "-n" or re.fullmatch(r"-n[0-9]+", word):
+            if word == "-n" and not re.fullmatch(r"[0-9]+|auto|logical", next(args, "")):
+                return None
+            options.extend(["-n", "0"])
+        elif option in value_options:
+            options.append(word)
+            if not equals:
+                value = next(args, "")
+                options.append(value)
+            if not value or value.startswith(("-", "@")):
+                return None
+            if option == "--timeout" and not re.fullmatch(r"\d+(?:\.\d+)?", value):
+                return None
+            if option == "--maxprocesses" and not value.isdecimal():
+                return None
+            if option == "--dist":
+                has_dist = True
         else:
-            return None
-    if target_index is None:
-        words.append(node_id)
-    else:
-        words[target_index] = node_id
-    return shlex.join(words)
+            target = Path(word)
+            if (not word or word.startswith(("-", "@")) or "::" in word
+                    or any(char in word for char in "*?[") or ".." in target.parts):
+                return None
+            targets.append(target)
+
+    node_path = Path(node_id.split("::", 1)[0])
+    if not node_path.name or node_id.startswith(("-", "@")) or ".." in node_path.parts:
+        return None
+    if targets and not any(node_path.is_relative_to(target) for target in targets):
+        return None
+    if has_dist and "-n" not in options:
+        options.extend(["-n", "0"])
+    return shlex.join([*options, node_id])
 
 
 def test_environment(checkout: str, state: Optional[Mapping]) -> dict[str, str]:

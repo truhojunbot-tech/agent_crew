@@ -47,14 +47,78 @@ PR = 7
         "tests/unit/test_x.py::test_y",
         "pytest --capture=no tests/unit/test_x.py::test_y",
     ),
+    (
+        "python -m pytest -q -p no:cacheprovider -n 4 --dist loadfile --maxprocesses=4",
+        "tests/test_x.py::test_y",
+        ("python -m pytest -q -p no:cacheprovider -n 0 --dist loadfile --maxprocesses=4 "
+         "tests/test_x.py::test_y"),
+    ),
+    (
+        "pytest -n4 --dist=loadfile tests",
+        "tests/test_x.py::test_y",
+        "pytest -n 0 --dist=loadfile tests/test_x.py::test_y",
+    ),
+    (
+        "pytest --dist loadfile tests",
+        "tests/test_x.py::test_y",
+        "pytest --dist loadfile -n 0 tests/test_x.py::test_y",
+    ),
+    (
+        "python3 -m pytest -q -p no:cacheprovider tools cases --maxprocesses=4",
+        "tools/test_x.py::test_y",
+        "python3 -m pytest -q -p no:cacheprovider --maxprocesses=4 tools/test_x.py::test_y",
+    ),
+    (
+        ("python3.12 -m pytest -q -p no:cacheprovider tests/regression/a.py tests/regression/b.py "
+         "tests/regression/c.py tests/regression/d.py tests/regression/e.py"),
+        "tests/regression/c.py::test_y",
+        "python3.12 -m pytest -q -p no:cacheprovider tests/regression/c.py::test_y",
+    ),
+    (
+        "python3 -m pytest -q --timeout=180 -p no:cacheprovider -n 8 tests --maxprocesses=4",
+        "tests/unit/test_x.py::test_y",
+        ("python3 -m pytest -q --timeout=180 -p no:cacheprovider -n 0 --maxprocesses=4 "
+         "tests/unit/test_x.py::test_y"),
+    ),
+    ("pytest tools -q ./cases/", "cases/test_x.py::test_y", "pytest -q cases/test_x.py::test_y"),
+    ("pytest tools cases", "tools_extra/test_x.py::test_y", None),
+    ("pytest --rootdir tools cases", "tools/test_x.py::test_y", None),
+    ("pytest tools cases", "tools/../tests/test_x.py::test_y", None),
+    ("pytest tests/a.py tests/b.py", "tests/c.py::test_y", None),
+    ("pytest tests tests/a.py::test_x", "tests/b.py::test_y", None),
     ("pytest tests/unit_other", "tests/unit/test_x.py::test_y", None),
     ("pytest -k smoke tests", "tests/unit/test_x.py::test_y", None),
     ("pytest -k=smoke tests", "tests/unit/test_x.py::test_y", None),
     ("pytest tests && echo done", "tests/unit/test_x.py::test_y", None),
+    ("pytest tests | tee log", "tests/unit/test_x.py::test_y", None),
+    ("pytest tests|tee log", "tests/unit/test_x.py::test_y", None),
+    ("python tests/run.py", "tests/unit/test_x.py::test_y", None),
     ("make test", "tests/unit/test_x.py::test_y", None),
 ])
-def test_isolated_rerun_command_replaces_only_matching_suite_target(command, node_id, expected):
+def test_isolated_rerun_command(command, node_id, expected):
     assert script_tester._isolated_rerun_command(command, node_id) == expected
+
+
+@pytest.mark.parametrize("option", [
+    "--maxprocesses 4", "--timeout 2.5", "--timeout-method thread", "-p no:cacheprovider",
+    "--rootdir .", "-c pytest.ini", "--basetemp tmp", "-o cache_dir=tmp", "--tb short",
+    "--color no", "-W error::UserWarning", "--capture no",
+])
+def test_isolated_rerun_preserves_option_values(option):
+    node = "tests/test_x.py::test_y"
+    assert script_tester._isolated_rerun_command(
+        f"pytest {option} tests", node) == f"pytest {option} {node}"
+
+
+@pytest.mark.parametrize("option", [
+    "-m smoke", "--lf", "--deselect tests/test_x.py", "--deselect=tests/test_x.py",
+    "--ignore tests", "--ignore=tests", "--unknown value", "--unknown=value",
+    "--dist", "--dist=", "--dist -k smoke", "--timeout invalid", "--maxprocesses many",
+    "@args.txt", "$TARGETS", "cases/*.py",
+])
+def test_isolated_rerun_refuses_selectors_and_unknown_or_incomplete_options(option):
+    assert script_tester._isolated_rerun_command(
+        f"pytest tests {option}", "tests/test_x.py::test_y") is None
 
 
 def _git(cwd, *args):
@@ -165,6 +229,27 @@ def test_new_failure_fails_with_test_ids(project, tmp_path):
     assert record["counts"] == {"failed": 1, "passed": 1}
     assert "new failure: tests/test_b.py::test_two" in result.findings
     assert result.error_info["reason"] == "script_test_new_failures"
+
+
+def test_dist_loadfile_reruns_only_flaky_node(project, tmp_path):
+    pytest.importorskip("xdist")
+    node = "tests/test_b.py::test_flake"
+    base = {**GREEN, "tests/test_b.py": (
+        "from pathlib import Path\n"
+        "def test_flake(request):\n"
+        "    if Path('feature').exists():\n"
+        "        assert not hasattr(request.config, 'workerinput')\n")}
+    repo, head = project(base, {"feature": "enabled\n"})
+    result = _execute(repo, head, tmp_path, {
+        "test_command": f"{PYTEST} -n 1 --dist loadfile tests",
+    })
+    record = result.error_info["script_test"]
+    assert record["head"]["failing_ids"] == [node]
+    assert record["base_node_outcomes"] == {node: "passed"}
+    assert record["flaky"] == [node]
+    assert record["new_failures"] == []
+    assert record["reruns"][node][0]["counts"] == {"passed": 1}
+    assert result.status == "completed"
 
 
 def test_pre_existing_failures_only_pass_with_list_and_cache(project, tmp_path):
