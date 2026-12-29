@@ -4430,7 +4430,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              parsed=None, record=True, comment_records=None,
                              current_pr_head=None, verify_execute_start=None,
                              admitted_receipt=None, branch=None, rebuild_facts=None,
-                             pr_states=None, allow_pr_state_lookup=False):
+                             pr_states=None, allow_pr_state_lookup=False, verified_snapshot=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -4443,8 +4443,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     grant = context.get("technical_extra_round")
     terminal_round = isinstance(grant, dict) and grant.get("grant_kind") == "terminal_cause_round"
     rebuild_round = _is_design_rebuild(context)
+    tier3 = "tier3_decision_id" in context
     if (verified_owner and "replaces_task_id" not in context
-            and not terminal_round and not rebuild_round):
+            and not terminal_round and not rebuild_round and not tier3):
         return
     issue = issue_number if type(issue_number) is int and issue_number > 0 else None
     pr = pr_number if type(pr_number) is int and pr_number > 0 else None
@@ -4640,6 +4641,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if (not corrective and not terminal_round and not rebuild_round
             and grant.get("grant_kind") != "technical_extra_round"):
         return deny("invalid_technical_extra_round:grant_kind")
+    if tier3:
+        tier3_id = context["tier3_decision_id"]
+        if (not isinstance(tier3_id, str) or not tier3_id or context.get("risk_tier") != 3
+                or context.get("capability_id") != "lineage_tier3_round"
+                or grant.get("grant_kind") != "technical_extra_round"
+                or "design_reconciliation" in grant or "replaces_task_id" in grant):
+            return deny("tier3_authority:invalid_decision")
     for key, value in expected.items():
         if grant.get(key) != value:
             return deny(f"invalid_technical_extra_round:{key}")
@@ -4844,6 +4852,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             "WHERE event='lineage_extra_round_admitted' ORDER BY event_id"
         )
     ]
+    if tier3 and any(fields.get("tier3_decision_id") == tier3_id
+                     for _, _, fields in all_admitted_events):
+        return deny("tier3_authority:already_used")
     _reconcile_design_history(conn, rows, (e for e in all_admitted_events if e[1] == root))
     # A released (cancelled, never-dispatched) replacement did not use its
     # target (#1365). Its signed decision stays spent through decision_id.
@@ -5065,15 +5076,33 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                 and admissions[-1].get("review_task_id") == review_id):
             return deny("review_not_from_previous_round")
 
+    if tier3:
+        if (predecessor[0]["task_type"] != "review"
+                or (isinstance(identity, dict) and identity.get("capability_id") != "lineage_tier3_round")):
+            return deny("tier3_authority:invalid_decision")
+        if (pr is None or successor_pr_identity(pr, context) != (repo, pr)
+                or _checked_row_pr(*predecessor) != (pr, False)):
+            return deny("tier3_authority:binding_mismatch:pr_number")
+        if any(context.get(key, root) != root for key in root_keys):
+            return deny("tier3_authority:binding_mismatch:root_task_id")
+        if grant.get("task_id", task_id) != task_id:
+            return deny("tier3_authority:binding_mismatch:admitted_task_id")
+        head = _checked_review_sha(predecessor[1], expected_pr=pr)
+        requested, conflict = _checked_test_sha(context)
+        if (not head or conflict or (requested and requested != head)
+                or (current_pr_head and _norm_sha(current_pr_head) != head)):
+            return deny("tier3_authority:binding_mismatch:reviewed_sha")
+
     reason = _lineage_rows_refusal(
         context, shared_rows, by_id, repo=repo, issue=issue, pr=pr,
-        seeds=own_seeds, landed_other_pr=landed_other_pr)
+        seeds=own_seeds, landed_other_pr=landed_other_pr, tier3=tier3)
     if reason:
         return deny(reason)
-    # Only the derived identifier may enter the one-use ledger.
+    # A nested caller field cannot stamp an unverified decision in the ledger.
     grant = dict(grant)
     for key in ("design_decision_id", "replacement_kind", "replaces_admission_event_id",
-                "design_policy_hash", "design_policy_generation"):
+                "design_policy_hash", "design_policy_generation", "tier3_decision_id",
+                "tier3_policy_hash", "tier3_policy_generation", "tier3_binding"):
         grant.pop(key, None)
     grant.pop("corrective_design_task_id", None)
     grant.pop("design_producer_family", None)
@@ -5097,6 +5126,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     elif named_replacement_target is not None:
         extra_replacement_fields["replaces_task_id"] = named_replacement_target
         extra_replacement_fields["replacement_kind"] = "named_post_spawn"
+    if tier3:
+        grant["tier3_decision_id"] = tier3_id
+        grant["tier3_binding"] = {
+            "repo": repo, "issue": issue, "pr_number": pr, "root_task_id": root,
+            "review_task_id": review_id, "reviewed_sha": head, "admitted_task_id": task_id,
+        }
     admission = (root, {
         **grant, "finding": finding, "root_task_id": root,
         "review_task_id": review_id, "admitted_task_id": task_id,
@@ -5104,11 +5139,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         **extra_replacement_fields,
     })
     if not record:
+        if tier3:
+            _signed_round_decision(admission[1], verified_snapshot, "tier3")
         return admission
-    record_lineage_extra_round(conn, admission)
+    record_lineage_extra_round(conn, admission, verified_snapshot=verified_snapshot)
 
 
-def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds, landed_other_pr):
+def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds, landed_other_pr,
+                          tier3=False):
     """The per-row issue, repo, age and technical checks every grant passes."""
     for row, ctx in shared_rows:
         row_issue = ctx.get("issue", ctx.get("issue_number"))
@@ -5149,72 +5187,116 @@ def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds
                 return "nonretroactive_lineage"
             pending.extend(_lineage_links(ctx)[0])
     for ctx in [context] + [ctx for _, ctx in by_id.values()]:
-        reason = _technical_refusal(ctx)
+        reason = _technical_refusal(ctx, tier3=tier3)
         if reason:
             return reason
     return None
+
+
+def _signed_round_decision(fields, snapshot, kind):
+    """Validate producer authority both for tier-3 previews and at the point of use."""
+    from agent_crew.cea.providers import SignatureStatus
+
+    decision_id = fields[f"{kind}_decision_id"]
+    capability = f"lineage_{kind}_round"
+
+    def refuse(reason):
+        raise LineageHumanGateError(fields["review_task_id"], f"{kind}_authority:{reason}")
+
+    if (snapshot is None or not snapshot.available or snapshot.rollback_status
+            or snapshot.signature is not SignatureStatus.VALID):
+        refuse("unverified")
+    if any(decision_id in rev.supersedes for rev in snapshot.decisions):
+        refuse("superseded")
+    matches = [rev for rev in snapshot.in_scope if rev.decision_id == decision_id]
+    if not matches and decision_id in snapshot.expired_in_scope:
+        refuse("expired")
+    if len(matches) != 1:
+        refuse("missing_or_ambiguous")
+    decision = matches[0]
+    now = time.time()
+    if decision.expires_at is not None and decision.expires_at <= now:
+        refuse("expired")
+    if ((kind == "tier3" or fields.get("replacement_kind") == "named_post_spawn")
+            and lineage_authorizers(fields["project"]).isdisjoint(decision.principals)):
+        refuse("invalid_principal")
+    if (decision.authority_kind != "technical_self_approval"
+            or capability not in decision.capabilities
+            or decision.scope_capability_id not in (None, capability)
+            or fields["project"] not in decision.projects
+            or decision.project not in (None, fields["project"])
+            or decision.expires_at is None):
+        refuse("invalid_decision")
+    if kind == "tier3":
+        # effective_at belongs to the signed record. Refreshing the snapshot
+        # must never restart the 48-hour window.
+        if (decision.effective_at is None or decision.effective_at > now
+                or decision.expires_at - decision.effective_at > 48 * 3600):
+            refuse("invalid_decision")
+        # The existing producer signs the ID verbatim. Keep the seven parts
+        # distinct so refusals identify the mismatched field.
+        parts = decision_id.split("|")
+        binding = fields["tier3_binding"]
+        if len(parts) != 8 or parts[0] != "D-17983-T3":
+            refuse("invalid_decision")
+        for key, part in zip(("repo", "issue", "pr_number", "root_task_id", "review_task_id",
+                              "reviewed_sha", "admitted_task_id"), parts[1:]):
+            if not part or part != str(binding[key]):
+                refuse(f"binding_mismatch:{key}")
 
 
 def record_lineage_extra_round(conn, admission, *, verified_snapshot=None):
     """Write the admission event :func:`admit_lineage_extra_round` decided; return its id."""
     root, fields = admission
     if "design_reconciliation" in fields or fields.get("replacement_kind") == "named_post_spawn":
-        decision_id = fields["design_decision_id"]
-
-        def refuse(reason):
-            raise LineageHumanGateError(fields["review_task_id"], f"design_authority:{reason}")
-
-        if verified_snapshot is None:
-            refuse("unverified")
-        if any(decision_id in rev.supersedes for rev in verified_snapshot.decisions):
-            refuse("superseded")
-        matches = [rev for rev in verified_snapshot.in_scope if rev.decision_id == decision_id]
-        if not matches and decision_id in verified_snapshot.expired_in_scope:
-            refuse("expired")
-        if len(matches) != 1:
-            refuse("missing_or_ambiguous")
-        decision = matches[0]
-        if decision.expires_at is not None and decision.expires_at <= time.time():
-            refuse("expired")
-        if (fields.get("replacement_kind") == "named_post_spawn"
-                and lineage_authorizers(fields["project"]).isdisjoint(decision.principals)):
-            refuse("invalid_principal")
-        if (decision.authority_kind != "technical_self_approval"
-                or "lineage_design_round" not in decision.capabilities
-                or decision.scope_capability_id not in (None, "lineage_design_round")
-                or fields["project"] not in decision.projects
-                or decision.project not in (None, fields["project"])
-                or decision.expires_at is None):
-            refuse("invalid_decision")
+        _signed_round_decision(fields, verified_snapshot, "design")
         fields = dict(fields, design_policy_hash=verified_snapshot.hash,
                       design_policy_generation=verified_snapshot.generation)
+    if "tier3_decision_id" in fields:
+        _signed_round_decision(fields, verified_snapshot, "tier3")
+        # The precheck scanned all admissions. The verified ID pins this
+        # root, so the locked recheck can use the task_id index.
+        if conn.execute(
+            "SELECT 1 FROM task_exec_events WHERE task_id=? AND event='lineage_extra_round_admitted' "
+            "AND json_extract(fields, '$.tier3_decision_id')=? LIMIT 1",
+            (root, fields["tier3_decision_id"]),
+        ).fetchone():
+            raise LineageHumanGateError(fields["review_task_id"], "tier3_authority:already_used")
+        fields = dict(fields, tier3_policy_hash=verified_snapshot.hash,
+                      tier3_policy_generation=verified_snapshot.generation)
     return conn.execute(
         "INSERT INTO task_exec_events (task_id, event, at, fields) VALUES (?, ?, ?, ?)",
         (root, "lineage_extra_round_admitted", time.time(), json.dumps(fields)),
     ).lastrowid
 
 
-def _technical_refusal(context: dict) -> str | None:
+def _technical_refusal(context: dict, *, tier3=False) -> str | None:
     declaration = risk_declaration("", context)
     cascade = context.get("cea_cascade")
-    if (context.get("risk_tier") == 3
-            or declaration.get("human_gate_required") is True
-            or context.get("human_gate_required") is True
-            or context.get("requires_human_gate") is True
-            or context.get("owner_conflict")
+    if (context.get("owner_conflict")
             or (isinstance(cascade, dict) and cascade.get("human_gate_required") is True)
             or any(context.get(key) in ("HOLD", "STOP", "PARK", "HUMAN_GATE", "HELD")
                    for key in ("owner_gate", "owner_status"))):
         return "owner_gate"
-    if (declaration.get("safety_or_live_change") is True
-            or context.get("external_impact") is True
-            or context.get("irreversible") is True):
+    if not tier3 and (context.get("risk_tier") == 3
+                      or declaration.get("human_gate_required") is True
+                      or context.get("human_gate_required") is True
+                      or context.get("requires_human_gate") is True):
+        return "owner_gate"
+    if (context.get("external_impact") is True or context.get("irreversible") is True
+            or (not tier3 and declaration.get("safety_or_live_change") is True)):
         return "excluded_capability"
-    # Positive technical classification is required; absent/heuristic facts
-    # cannot establish that the lineage is outside the owner-only classes.
-    if (declaration.get("declaration_source") != "explicit"
-            or declaration.get("safety_or_live_change") is not False
-            or declaration.get("human_gate_required") is not False):
+    # risk_declaration can infer explicit facts from a tier alone. A signed
+    # exception requires the actual declaration on every row.
+    if tier3:
+        raw = context.get("risk_declaration")
+        if (not isinstance(raw, dict) or raw.get("declaration_source") != "explicit"
+                or type(raw.get("safety_or_live_change")) is not bool
+                or type(raw.get("human_gate_required", raw.get("requires_human_gate"))) is not bool):
+            return "unknown_capability"
+    elif (declaration.get("declaration_source") != "explicit"
+          or declaration.get("safety_or_live_change") is not False
+          or declaration.get("human_gate_required") is not False):
         return "unknown_capability"
     for key in ("capability_tags", "capabilities", "capability_class", "capability"):
         if key not in context:

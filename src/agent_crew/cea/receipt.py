@@ -129,6 +129,7 @@ class DecisionRev:
     scope_work_class: Optional[str] = None
     scope_repo: Optional[str] = None
     authority_kind: Optional[str] = None  # Signed snapshot only, never caller provenance.
+    effective_at: float | None = None  # Original record time, independent of snapshot refresh.
 
 
 @dataclass(frozen=True)
