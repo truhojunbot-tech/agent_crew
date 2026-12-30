@@ -52,7 +52,7 @@ def _pull(number, head, *, state='closed', merged_at=None, merge_commit=None, bo
 @pytest.fixture
 def gh(monkeypatch, trace):
     """GitHub REST for the live shape; a test changes ``pulls`` before it enqueues."""
-    api = SimpleNamespace(calls=[], fail=set(), ancestors=set(), pulls={
+    api = SimpleNamespace(calls=[], fail=set(), ancestors=set(), carried=set(SHAS.values()), pulls={
         INTEGRATION: _pull(INTEGRATION, HEAD, body='Batch\n\n' + _line(1767, DROPPED, 1771)),
         BATCH: _pull(BATCH, BATCH_HEAD, merged_at=LANDED_AT, merge_commit=BATCH_MERGE,
                      body=_line(1767, 1771)),
@@ -70,7 +70,8 @@ def gh(monkeypatch, trace):
             return {'name': rest, 'commit': {'sha': TIP}}
         if kind == 'compare':
             base, head = rest.split('...')
-            carried = head == BATCH_HEAD and base in api.pulls[BATCH]['body']
+            carried = (head == BATCH_HEAD and base in api.pulls[BATCH]['body']
+                       or head == api.pulls[INTEGRATION]['head']['sha'] and base in api.carried)
             ahead = carried or (base, head) in api.ancestors | {(BATCH_MERGE, TIP)}
             return {'status': 'ahead' if ahead else 'diverged', 'base_commit': {'sha': base},
                     'merge_base_commit': {'sha': base if ahead else 'f' * 40}}
@@ -230,6 +231,7 @@ def test_case_11_unusable_integration_line_blocks(q, gh, body):
 
 @pytest.mark.parametrize('path', [
     f'pulls/{INTEGRATION}', 'branches/main', 'pulls/1767', 'pulls/1771', f'pulls/{DROPPED}',
+    f'compare/{SHAS[1767]}...{HEAD}', f'compare/{SHAS[DROPPED]}...{HEAD}',
     f'commits/{SHAS[1771]}/pulls', f'commits/{BATCH_MERGE}/pulls', f'compare/{BATCH_MERGE}...{TIP}',
 ])
 def test_case_12_failed_read_blocks_and_keeps_slots(q, gh, path):
@@ -284,3 +286,75 @@ def test_case_16_switch_off_keeps_todays_results(q, gh, monkeypatch):
     assert not {'pulls/1767', 'pulls/1771', f'pulls/{DROPPED}'} & set(gh.calls)
     monkeypatch.setenv('AGENT_CREW_REPLACED_INTEGRATION_LANDS', '1')  # read at each enqueue
     assert q.enqueue(_root()) == NEW
+
+
+def _claim_integration_head(q, gh, monkeypatch, _):
+    """The snapshot's head is not the head of the pull whose line is read."""
+    meta = {'state': 'closed', 'head_sha': OTHER, 'pull': gh.pulls[INTEGRATION]}
+    read = {'deadline': float('inf')}
+    assert github.replaced_integration_at(REPO, INTEGRATION, meta, 'main', TIP, **read) is None
+    meta['head_sha'] = HEAD
+    assert github.replaced_integration_at(REPO, INTEGRATION, meta, 'main', TIP, **read) == LANDED_AT
+
+
+def _claim_listed_sha(q, gh, monkeypatch, number):
+    """The line names a commit that the integration never held."""
+    _integration(q)
+    gh.carried.discard(SHAS[number])
+    _blocks(q)
+
+
+def _claim_open_constituent(q, gh, monkeypatch, _):
+    _integration(q)
+    gh.pulls[DROPPED]['head']['sha'] = OTHER
+    _blocks(q)
+
+
+def _claim_carrier(q, gh, monkeypatch, _):
+    """The later integration names #1767 but does not hold its commit."""
+    _integration(q)
+    monkeypatch.setattr(github, 'commit_contains', lambda repo, head, sha, real=github.commit_contains, **kw: (
+        (head, sha) != (BATCH_HEAD, SHAS[1767]) and real(repo, head, sha, **kw)))
+    _blocks(q)
+
+
+def _claim_approval_repo(q, gh, monkeypatch, repo):
+    """An approval that states no repository is not one of this PR's."""
+    _review(q, 'int-refused', REFUSED_AT, 'request_changes', sha=OTHER)
+    _review(q, 'int-approved', APPROVED_AT, 'approve', repo=repo)
+    _blocks(q)
+
+
+def _claim_slot_repo(q, gh, monkeypatch, repo):
+    """Request and slots agree on having no repository: nothing is looked up."""
+    guessed = []
+    monkeypatch.setattr(github, 'get_repo', lambda cwd=None: guessed.append(cwd) or REPO)
+    _integration(q)
+    for number in (1781, 1782):
+        _row(q, f'slot-{number}', 'implement', number, APPROVED_AT + 10, issue=ISSUE, repo=repo,
+             cap_inherited_from={'root_task_ids': ['int-refused'], 'pr_numbers': [INTEGRATION]})
+    with q._connect() as conn:
+        parsed = gate._project_rows(conn, 'agent_crew')
+        context, states = {'repo': repo, 'issue': ISSUE}, {}
+        gate._read_replacement_slots(conn, parsed, context, {'int-refused'}, states,
+                                     tips={}, deadline=float('inf'))
+        by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+        counted = gate._replacement_root_count(
+            conn, parsed, by_id, {'int-refused'}, context, pr_states=states)
+    assert (guessed, gh.calls, states, counted) == ([], [], {}, 2)
+
+
+@pytest.mark.parametrize('claim, value', [
+    pytest.param(_claim_integration_head, None, id='integration-head'),
+    pytest.param(_claim_listed_sha, 1767, id='listed-sha-landed'),
+    pytest.param(_claim_listed_sha, DROPPED, id='listed-sha-open'),
+    pytest.param(_claim_open_constituent, None, id='open-constituent-head'),
+    pytest.param(_claim_carrier, None, id='later-integration-line'),
+    pytest.param(_claim_approval_repo, None, id='approval-repo-none'),
+    pytest.param(_claim_approval_repo, '', id='approval-repo-empty'),
+    pytest.param(_claim_slot_repo, None, id='slot-repo-none'),
+    pytest.param(_claim_slot_repo, '', id='slot-repo-empty'),
+])
+def test_unproven_claim_never_counts_as_landed(q, gh, monkeypatch, claim, value):
+    """A PR body line or a stored row is a claim; each place proves it or keeps blocking."""
+    claim(q, gh, monkeypatch, value)

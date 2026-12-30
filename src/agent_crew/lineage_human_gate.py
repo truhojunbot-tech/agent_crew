@@ -1633,9 +1633,13 @@ def design_only_root(row, ctx, repo, facts, *, parsed, request=None, own=None, l
 
 
 def _slot_prs(ctx, repo):
-    """The PRs a replacement root was admitted to replace, if all are readable."""
+    """The PRs a replacement root was admitted to replace, if all are readable.
+
+    None without a repository: a lookup would guess one from the working directory.
+    """
     numbers = ctx["cap_inherited_from"]["pr_numbers"]
-    if (not isinstance(numbers, list) or ctx.get("repo") != repo
+    if (not isinstance(repo, str) or not repo or ctx.get("repo") != repo
+            or not isinstance(numbers, list)
             or any(type(n) is not int or n <= 0 for n in numbers)):
         return ()
     return numbers

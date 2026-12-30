@@ -514,14 +514,16 @@ def replaced_integration_at(repo, number, meta, branch, tip, *, deadline, timeou
     At least one constituent must have landed at exactly its listed sha, and
     every other one must be an open pull at the listed sha or a later one. The
     earliest landing is returned, so that an approval older than it is older
-    than all of them. ``None`` for anything else, including a read that failed
-    or was not started before ``deadline`` (``time.monotonic()``).
+    than all of them. The body line can be edited, so every listed sha must be
+    in the history of the integration's final head. ``None`` for anything else,
+    including a read that failed or a constituent whose reads were not started
+    before ``deadline`` (``time.monotonic()``).
     """
     slug = _repo_slug(repo)
     pull = meta.get("pull")
     identity = _pull_identity(pull, slug, number)
-    if (not slug or not tip or not identity or identity[3] != branch
-            or meta["state"] != "closed" or pull.get("merged") is not False):
+    if (not slug or not tip or not identity or identity[0] != meta["head_sha"]
+            or identity[3] != branch or meta["state"] != "closed" or pull.get("merged") is not False):
         return None
     listed = [token[1:].split("@") for token in _integration_entries(pull.get("body"))]
     parts = {int(part): sha for part, sha in listed}
@@ -530,6 +532,8 @@ def replaced_integration_at(repo, number, meta, branch, tip, *, deadline, timeou
     landed = []
     for part, sha in parts.items():
         if time.monotonic() >= deadline:
+            return None
+        if not commit_contains(slug, identity[0], sha, timeout=timeout):
             return None
         found = pr_landing_metadata(part, slug, timeout=timeout)
         if found["state"] == "open":
