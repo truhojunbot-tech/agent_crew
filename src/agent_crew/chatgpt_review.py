@@ -43,7 +43,7 @@ import subprocess
 import time
 from contextlib import closing
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Callable, List, Optional
 
 from agent_crew import github as _github
@@ -63,7 +63,10 @@ PROVIDER_NAME = "chatgpt"
 DISPATCH_CHANNEL = "chatgpt_review"
 REQUEST_PREFIX = "[REVIEW REQUEST]"
 REPLY_PREFIX = "[CHATGPT][CREW-REVIEW]"
+EVIDENCE_PREFIX = "[CHATGPT][REVIEW-EVIDENCE]"
 EDITED_REPLY_NOTICE = "chatgpt_review_reply_edited"
+EVIDENCE_NOTICE = "chatgpt_review_evidence_requested"
+NO_VERDICT_NOTICE = "chatgpt_review_reply_without_verdict"
 VERDICTS = ("approve", "request_changes")
 
 _ENV_CARRIER = "AGENT_CREW_CHATGPT_REVIEW_CARRIER"
@@ -238,6 +241,7 @@ def reply_header(task_id: str, sha: str, rid=None) -> str:
 def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: int, pr_url: str,
                           head_sha: str, base_sha: str, issue_link: str, acceptance: str,
                           files: list[str], suite_counts: list[str], root_task_id: str = "",
+                          deadline_at: float | None = None,
                           correction: Optional[list[str]] = None,
                           coordinator_scope: Optional[tuple[str, str]] = None) -> str:
     """``correction`` is the body of "This correction" (#1008 / alfred#405
@@ -251,8 +255,11 @@ def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: in
         "",
         f"PR: {pr_url}",
         f"Issue: {issue_link or '(none recorded)'}",
-        "",
     ]
+    if deadline_at is not None:
+        deadline = datetime.fromtimestamp(deadline_at, timezone.utc)
+        lines.append(f"This assignment is valid until {deadline:%Y-%m-%dT%H:%M:%SZ}.")
+    lines.append("")
     if coordinator_scope is not None:
         lines += [f"## Coordinator scope for this review (task {coordinator_scope[0]})",
                   coordinator_scope[1].strip() or "(empty)", ""]
@@ -643,8 +650,10 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     coordinator = _coordinator_scope(task)
     issue = _issue_link(task, task_repo)
     base = pull["base"]["sha"]
+    deadline_at = now + timeout_seconds()
     template = build_request_comment(
         rid=_SLOT, project=task.project or "", task_id=task.task_id, pr_number=pr_number,
+        deadline_at=deadline_at,
         pr_url=pull.get("html_url") or f"https://github.com/{task_repo}/pull/{pr_number}",
         head_sha=sha, base_sha=base, issue_link=issue, acceptance=acceptance,
         root_task_id=lineage.root.task_id if lineage.root else "", correction=correction,
@@ -661,7 +670,7 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     return _seal(dict(task_id=task.task_id, sha=sha, pr_number=pr_number, repo=task_repo,
                       kind=artifact["kind"], scope=artifact["scope"], base_sha=base,
                       thread=thread, producer=producer, project=task.project or "",
-                      requested_at=now, deadline_at=now + timeout_seconds(),
+                      requested_at=now, deadline_at=deadline_at,
                       lineage=evidence, semantic_scope=scope), template)
 
 
@@ -1056,6 +1065,32 @@ def _unedited(row):
     return _created_epoch(row) is not None and _updated(row) == _created_epoch(row)
 
 
+def _replies_without_verdict(queue, task, read: ReviewRead, later) -> ChatGPTOutcome | None:
+    """Only consider other headers after direct and sibling verdicts had their chance."""
+    request = read.request
+    expected = {f"task={task.task_id}", f"sha={request['sha']}", f"req={request['rid']}"}
+    no_verdict_link = ""
+    for row in later:
+        first = str(row.get("body") or "").partition("\n")[0]
+        if not first.startswith("[CHATGPT]") or first.startswith((REPLY_PREFIX, DISPOSITION_PREFIX)):
+            continue
+        fields = [word for word in first.split() if word.startswith(("task=", "sha=", "req="))]
+        if len(fields) != 3 or set(fields) != expected:
+            continue
+        observed = _observed(row, read.thread)
+        if observed["thread"] != read.thread or observed["created_at"] < read.binding["created_at"]:
+            continue
+        link = row.get("html_url") or f"comment {row['id']}"
+        if first.startswith(EVIDENCE_PREFIX):
+            _notice(queue, task.task_id, f"{EVIDENCE_NOTICE}:{row['id']}", link)
+        elif not no_verdict_link:
+            no_verdict_link = link
+    if no_verdict_link:
+        return _end(queue, task, "needs_human", NO_VERDICT_NOTICE,
+                    f"ChatGPT replied without a review verdict ({no_verdict_link})")
+    return None
+
+
 def reconcile_chatgpt_review(
     queue: TaskQueue, task: TaskRequest, *, submit_review_result_fn=None,
     gh: Optional[GhClient] = None, now: Optional[float] = None,
@@ -1164,6 +1199,7 @@ def reconcile_chatgpt_review(
         later = [row for row in comments if isinstance(row, dict)
                  and isinstance(row.get("id"), int) and row["id"] > request_id
                  and (created := _created_epoch(row)) is not None and created <= deadline]
+        edit_hold = ""
         for row in ([] if hold else later):
             parsed = parse_reply(str(row.get("body") or ""), task_id=task.task_id, sha=sha,
                                  rid=request["rid"] if request else None)
@@ -1175,10 +1211,10 @@ def reconcile_chatgpt_review(
                             f"legacy review {parsed.verdict or parsed.reason} ({link})")
             if not _unedited(row):
                 if _updated(row) is None:
-                    hold = "reply edit state unknown"
+                    edit_hold = "reply edit state unknown"
                     break
                 # Keep the hold unless a later unedited reply answers this request.
-                hold = "edited review reply"
+                edit_hold = "edited review reply"
                 _notice(queue, task.task_id, f"{EDITED_REPLY_NOTICE}:{row['id']}", link)
                 continue
             if parsed.kind == "rejected":
@@ -1193,7 +1229,7 @@ def reconcile_chatgpt_review(
             if outcome is not None:
                 return outcome
             break
-        if request and not hold:
+        if request and not hold and not edit_hold:
             with closing(queue._connect()) as conn:
                 conn.execute("BEGIN")
                 adopted, legacy = _adoptable_sibling_reply(conn, task, read)
@@ -1205,6 +1241,12 @@ def reconcile_chatgpt_review(
                     submit_review_result_fn=submit_review_result_fn, now=now, adopted=adopted, read=read)
                 if outcome is not None:
                     return outcome
+        # An edited reply blocks adoption, but cannot hide a separate question.
+        if request and not hold:
+            outcome = _replies_without_verdict(queue, task, read, later)
+            if outcome is not None:
+                return outcome
+        hold = hold or edit_hold
     if (request and not timed_out and comments is not None and not hold
             and now - requested_at >= repost_seconds()
             and "chatgpt_reposted_at" not in context):

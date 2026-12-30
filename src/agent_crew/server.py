@@ -320,6 +320,8 @@ COORDINATOR_NOTICE_CLASS: dict[str, str] = {
     "same_base_publication_blocked": "actionable",
     "merge_test_pass_missing": "actionable",
     "chatgpt_review_missing_pinned_pr_or_sha": "actionable",
+    _chatgpt_review.EVIDENCE_NOTICE: "actionable",
+    _chatgpt_review.NO_VERDICT_NOTICE: "actionable",
     "dispatcher_idle_timeout": "actionable",
     "dispatcher_timeout": "actionable",
     "cascade_enqueue_locked_review": "actionable",
@@ -521,9 +523,10 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         # Internal lease keys distinguish outcomes. The external kind is a
         # stable coordinator routing contract; keep reasons in the body.
         notice_kind = kind
-        if kind.startswith(_chatgpt_review.EDITED_REPLY_NOTICE + ":"):
-            # Each edited comment has its own lease, including on delivery retry.
-            notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
+        if kind.startswith((_chatgpt_review.EDITED_REPLY_NOTICE + ":",
+                            _chatgpt_review.EVIDENCE_NOTICE + ":")):
+            # Each comment has its own lease, including on delivery retry.
+            notice_kind = kind.partition(":")[0]
         elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
             notice_kind = _notice_policy.MERGE_RECHECK_FAILED
         elif config_notice:
