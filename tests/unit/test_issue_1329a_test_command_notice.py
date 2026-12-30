@@ -178,21 +178,32 @@ def test_case7_nothing_to_say_is_silent(crew, setup, caplog):
 
 
 def test_unchanged_files_are_not_parsed_again(crew, monkeypatch):
-    """#1431: later ticks only stat the two files."""
+    """#1431: later ticks of this check only stat the two files.
+
+    The post-review step of the same tick reads test_scope.json for its own switch,
+    so the check is observed at its parser and at state.json, which only it opens.
+    """
     crew.command(BAD)
     tick = crew.start()
     tick(1.0)
     opened, real_open = [], builtins.open
+    parsed, real_parse = [], server._unreadable_test_command
 
     def spy(path, *args, **kwargs):
         opened.append(str(path))
         return real_open(path, *args, **kwargs)
 
+    def parse(*args, **kwargs):
+        parsed.append(args)
+        return real_parse(*args, **kwargs)
+
     monkeypatch.setattr(builtins, "open", spy)
+    monkeypatch.setattr(server, "_unreadable_test_command", parse)
     tick(2.0)
-    assert not {str(crew.state), str(crew.scope)} & set(opened)
+    assert not parsed and str(crew.state) not in opened
     crew.scope.write_text('{"full_suite": false }')
     tick(3.0)
+    assert len(parsed) == 1
     assert {str(crew.state), str(crew.scope)} <= set(opened)
 
 
