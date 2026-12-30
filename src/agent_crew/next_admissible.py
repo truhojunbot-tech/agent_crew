@@ -52,6 +52,7 @@ class _Rows:
     """The project's rows by id, and children by ``prev_task_id``."""
 
     def __init__(self, conn, project, parsed=None):
+        self.parsed = parsed
         self.by_id, self.children = {}, {}
         if parsed is not None:
             entries = ((dict(row), ctx) for row, ctx, *_ in parsed)
@@ -89,7 +90,7 @@ class _Rows:
                 if self.by_id[c][0]["status"] != "cancelled"]
 
 
-def ladder_state(conn, rows: _Rows, root, *, repo=None, design_prs=None):
+def ladder_state(conn, rows: _Rows, root, *, repo=None, design_prs=None, request=None):
     """Effective admissions on ``root`` after releases, plus inherited usage."""
     released = set(released_admissions(conn))
     admissions = [
@@ -100,7 +101,8 @@ def ladder_state(conn, rows: _Rows, root, *, repo=None, design_prs=None):
     ]
     row, ctx = rows.by_id.get(root, ({}, {}))
     inherited = ctx.get("cap_inherited_from")
-    if not isinstance(inherited, dict) or design_only_root(row, ctx, repo, design_prs):
+    if not isinstance(inherited, dict) or (rows.parsed is not None and design_only_root(
+            row, ctx, repo, design_prs, parsed=rows.parsed, request=request)):
         inherited = {}
     extra = inherited.get("extra_rounds", 0)
     total = (extra if type(extra) is int else 0) + len(admissions)
@@ -192,7 +194,8 @@ def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
     if not isinstance(prev, str) or prev not in rows.by_id:
         return None
     root = rows.root(prev)
-    state = ladder_state(conn, rows, root, repo=context.get("repo"), design_prs=design_prs)
+    state = ladder_state(conn, rows, root, repo=context.get("repo"), design_prs=design_prs,
+                         request=(None, context))
 
     if reason in ("review_already_used", "durable_refusal_required", "fix_budget_exhausted"):
         # Only a drafted grant whose predecessor moves to an already-refused,

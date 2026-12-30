@@ -1521,7 +1521,7 @@ def _lineage_root_task_id(tasks_by_id: dict, task) -> str:
 FIX_ROUND_GRANT_KEY = "fix_round_grant"
 
 
-def lineage_inherited_fix_rounds(tasks_by_id: dict, task, *, repo="") -> int:
+def lineage_inherited_fix_rounds(tasks_by_id: dict, task, *, repo="", queue=None, pr_number=None) -> int:
     """Fix rounds the lineage root inherited from the PR it supersedes (#1216).
 
     Admission stamps ``cap_inherited_from`` on a superseding root; the rounds
@@ -1529,9 +1529,6 @@ def lineage_inherited_fix_rounds(tasks_by_id: dict, task, *, repo="") -> int:
     cap so a fresh root is not a cap reset. The automatic cascade checks the
     root PR before enqueue, outside the writer, for the #1510 exception.
     """
-    from agent_crew.github import pr_changes_only_design
-    from agent_crew.lineage_human_gate import replacement_pr
-
     review_repo = task.context.get("repo") if isinstance(task.context, dict) else None
     current = task
     seen: set = set()
@@ -1544,8 +1541,8 @@ def lineage_inherited_fix_rounds(tasks_by_id: dict, task, *, repo="") -> int:
             if type(rounds) is not int or rounds < 0:
                 raise MalformedStoredRow(
                     f"malformed cap_inherited_from for task {current.task_id}")
-            key = replacement_pr(current.pr_number, ctx, review_repo)
-            if rounds and key and (not repo or repo == review_repo) and pr_changes_only_design(*key):
+            if (rounds and queue is not None and review_repo and (not repo or repo == review_repo)
+                    and queue.design_only_fix_root(current, task, pr_number)):
                 return 0
             return rounds
         prev = ctx.get("prev_task_id")
@@ -2379,7 +2376,8 @@ def auto_enqueue_fix(
         if fix_round_grant is not None:
             baseline_cap = min(baseline_cap, fix_round_grant)
         # #1216: a superseding root counts against the lineage it replaced.
-        inherited_rounds = lineage_inherited_fix_rounds(tasks_by_id, review_task, repo=repo)
+        inherited_rounds = lineage_inherited_fix_rounds(
+            tasks_by_id, review_task, repo=repo, queue=queue, pr_number=pr_number)
         if inherited_rounds:
             baseline_cap = max(0, baseline_cap - inherited_rounds)
         # A prior evaluation may already have held this lineage at the canary

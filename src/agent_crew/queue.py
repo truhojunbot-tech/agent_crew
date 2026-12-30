@@ -3570,6 +3570,33 @@ class TaskQueue:
             pass
         return None
 
+    def design_only_fix_root(self, root, review, pr_number) -> bool:
+        """Check the automatic fix against the project after the GitHub read.
+
+        The cascade's ancestor walk alone misses siblings and other PR owners.
+        Only a positive diff needs the project snapshot.
+        """
+        from agent_crew.github import pr_changes_only_design
+        from agent_crew.lineage_human_gate import (
+            _project_rows,
+            design_only_root,
+            replacement_pr,
+            successor_pr_identity,
+        )
+
+        repo = review.context.get("repo")
+        key = replacement_pr(root.pr_number, root.context, repo)
+        request = (pr_number, review.context)
+        if not key or successor_pr_identity(*request) != key or not pr_changes_only_design(*key):
+            return False
+        with contextlib.closing(self._connect()) as conn:
+            parsed = _project_rows(conn, review.project)
+        for row, ctx, *_ in parsed:
+            if row["task_id"] == root.task_id:
+                return (ctx.get("cap_inherited_from") == root.context["cap_inherited_from"]
+                        and design_only_root(row, ctx, repo, {key: True}, parsed=parsed, request=request))
+        return False
+
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, parsed,
                                    work_intent=None, admitted_receipt=None, comment_records=None,

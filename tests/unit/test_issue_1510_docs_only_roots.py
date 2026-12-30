@@ -185,9 +185,9 @@ def test_code_added_after_x1_restores_both_charges(q, pulls):
 
     through_x1(q, pulls)
     original = q.get_task('r1')
-    assert lineage_inherited_fix_rounds({}, original) == 0
+    assert lineage_inherited_fix_rounds({}, original, queue=q, pr_number=1513) == 0
     pulls[1513].append(CODE)
-    assert lineage_inherited_fix_rounds({}, original) == 1
+    assert lineage_inherited_fix_rounds({}, original, queue=q, pr_number=1513) == 1
     denied(q, plain('x2', 'after-x1', 'c622', 1513), 'extra_rounds_exhausted')
     q.enqueue(replacement('r2', 1513, 'after-x1'))
     denied(q, replacement('r3', OLD_PR, 'review2'), EXHAUSTED)
@@ -261,3 +261,128 @@ def test_preview_refresh_and_locked_write_share_one_read(q, pulls, monkeypatch):
     assert len(writes) == 1 and previews == writes
     assert [path for path in reads if '/files?' in path] == [
         f'repos/{REPO}/pulls/1513/files?per_page=100&page=1']
+
+
+@pytest.mark.parametrize(('site', 'case'), [
+    ('slots', 'same'), ('slots', 'external'), ('slots', 'child'),
+    ('auto', 'same'), ('auto', 'external'), ('auto', 'child'), ('auto', 'sibling'),
+    ('auto', 'late-owner'), ('queue', 'late-owner'), ('slots', 'missing-child'),
+    ('extra', 'same'), ('extra', 'external'), ('extra', 'target'),
+    ('extra', 'missing'), ('extra', 'conflict'), ('extra', 'child'), ('extra', 'code-rounds'),
+    ('ladder', 'child'), ('prefetch', 'same'),
+    ('queue', 'retry'), ('cli', 'retry'),
+])
+def test_design_exemption_binding(q, pulls, monkeypatch, tmp_path, capsys, site, case):
+    """A GitHub file fact applies only to its own new, single-PR lineage."""
+    import json
+    from dataclasses import asdict
+
+    from agent_crew import design_decision_id
+    from agent_crew.next_admissible import _Rows, ladder_state
+    from tests.unit.test_issue_1081cr_lineage_admission import decision_id, design, task
+    from tests.unit.test_issue_1216_supersede_rca_gate import finish, two_rounds_spent
+
+    pr = OLD_PR if case == 'same' else 1513
+    pulls[pr] = [DOC]
+    pulls[1599] = [CODE]
+    if case == 'external':
+        q.enqueue(root('other'))
+        finish(q, 'other', pr)
+    two_rounds_spent(q)
+    q.patch_context('extra2', {'fix_round': 1})
+    request = replacement('r1', OLD_PR, 'review3')
+    if case == 'retry':
+        # A root-linked RCA keeps the inherited counter active under #1420.
+        rca = request.context['failure_rca']
+        del rca['superseded_pr']
+        rca['lineage_root_task_id'] = 'root'
+    if site == 'auto':
+        del request.context['fix_round_grant']
+    q.enqueue(request)
+    finish(q, 'r1', pr)
+    review_pr = 1599 if case == 'child' else pr
+    q.enqueue(task('rc', 'review', prev_task_id='r1', pr_number=review_pr,
+                   fix_round_grant=1 if site == 'auto' else 0))
+    finish(q, 'rc', review_pr, 'request_changes')
+    if case == 'sibling':
+        q.enqueue(task('elsewhere', 'review', prev_task_id='r1', pr_number=1599))
+        finish(q, 'elsewhere', 1599, 'request_changes')
+
+    if case == 'missing-child':
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET pr_number=NULL, context=json_remove(context, '$.pr_number') "
+                         "WHERE task_id='rc'")
+
+    reads = []
+    api = github._landing_api
+
+    def race(path, timeout):
+        if '/files?' in path:
+            reads.append(path)
+            if case == 'late-owner':
+                q.patch_context('root', {'pr_number': pr})
+            else:
+                q.record_exec_event('r1', 'concurrent_update')
+        return api(path, timeout)
+
+    if site == 'auto':
+        if case == 'late-owner':
+            monkeypatch.setattr(github, '_landing_api', race)
+        assert fix_after(q, 'rc') is None
+        assert 'fix_rounds_exhausted' in q.get_task('rc').context['lineage_terminal_reason']
+        if case == 'late-owner':
+            assert len(reads) == 1
+        return
+    if site == 'slots':
+        q.enqueue(replacement('r2', OLD_PR, 'review3'))
+        denied(q, replacement('r3', OLD_PR, 'review3'), EXHAUSTED)
+        return
+    if site in ('ladder', 'prefetch'):
+        with q._connect() as conn:
+            parsed = gate._project_rows(conn, 'agent_crew')
+            facts = {}
+            gate.read_design_only_prs(parsed, request.context, {'root'}, facts)
+            if site == 'prefetch':
+                assert (REPO, OLD_PR) not in facts
+            else:
+                rows = _Rows(conn, 'agent_crew', parsed)
+                state = ladder_state(conn, rows, 'r1', repo=REPO, design_prs=facts)
+                assert state['inherited_extra'] == 2
+        return
+
+    refuse(q, 'rc')
+    if case in ('same', 'external'):
+        denied(q, plain('x1', 'rc', 'c611', pr), 'extra_rounds_exhausted')
+        return
+    # The ordinary #1420 x1 is still available, even on a different new PR.
+    x1_pr = 1599 if case == 'code-rounds' else pr
+    assert q.enqueue(plain('x1', 'rc', 'c611', x1_pr)) == 'x1'
+    review_of(q, 'x1', 'rc2', x1_pr)
+    refuse(q, 'rc2')
+    target = {'target': 1599, 'missing': None}.get(case, x1_pr)
+    x2 = plain('x2', 'rc2', 'c622', target)
+    if case == 'conflict':
+        q.patch_context('rc', {'pr_number': 1599})
+    if site == 'extra':
+        denied(q, x2, 'extra_rounds_exhausted')
+        return
+    if site == 'queue':
+        monkeypatch.setattr(github, '_landing_api', race)
+        if case == 'late-owner':
+            denied(q, x2, 'extra_rounds_exhausted')
+        else:
+            assert q.enqueue(x2) == 'x2'
+    else:
+        q.enqueue(x2)
+        review_of(q, 'x2', 'rc3', pr)
+        refuse(q, 'rc3')
+        third = design('third', 'rc3')
+        third.context['pr_number'] = pr
+        third.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'rc3'
+        path = tmp_path / 'design.json'
+        path.write_text(json.dumps(asdict(third)))
+        monkeypatch.setattr(github, '_landing_api', race)
+        design_decision_id.main([str(q.db_path), str(path)])
+        assert capsys.readouterr().out.strip() == decision_id(
+            REPO, '1081', 'r1', 'rc3', '333', 'third', '7671297929')
+    assert len(reads) == 1

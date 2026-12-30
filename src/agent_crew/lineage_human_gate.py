@@ -1514,9 +1514,12 @@ def _replacement_graph(by_id, declared, context):
 def replacement_pr(pr_number, ctx, repo):
     """Only the stamped root's own PR can establish the #1510 exception."""
     stamp = ctx.get("cap_inherited_from")
-    if not isinstance(stamp, dict) or not stamp.get("pr_numbers") or ctx.get("repo") != repo:
+    prior = stamp.get("pr_numbers") if isinstance(stamp, dict) else None
+    if (not isinstance(prior, list) or not prior or ctx.get("repo") != repo
+            or any(type(p) is not int or p <= 0 for p in prior)):
         return None
-    return successor_pr_identity(pr_number, ctx)
+    key = successor_pr_identity(pr_number, ctx)
+    return key if key and key[1] not in prior else None
 
 
 def read_design_only_prs(parsed, context, declared, facts):
@@ -1526,16 +1529,16 @@ def read_design_only_prs(parsed, context, declared, facts):
     by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
     nodes, replacements, _ = _replacement_graph(by_id, declared, context)
     for node in nodes & replacements:
-        design_only_root(*by_id[node], context.get("repo"), facts, lookup=True)
+        row, ctx = by_id[node]
+        key = replacement_pr(row["pr_number"], ctx, context.get("repo"))
+        if key:
+            _design_diff(key, facts, lookup=True)
 
 
-def design_only_root(row, ctx, repo, facts, *, lookup=False):
-    """Read once in the preview. Rechecks use only the same repo/PR facts."""
+def _design_diff(key, facts, *, lookup):
+    """Cache only the file fact. PR ownership can change on a snapshot retry."""
     from agent_crew.github import pr_changes_only_design
 
-    key = replacement_pr(row["pr_number"], ctx, repo)
-    if not key:
-        return False
     if facts is None:
         return lookup and pr_changes_only_design(*key)
     if lookup and key not in facts:
@@ -1543,12 +1546,33 @@ def design_only_root(row, ctx, repo, facts, *, lookup=False):
     return facts.get(key) is True
 
 
+def design_only_root(row, ctx, repo, facts, *, parsed, request=None, own=None, lookup=False):
+    """The entire stored lineage must own one new PR, including the proposed round."""
+    key = replacement_pr(row["pr_number"], ctx, repo)
+    if not key or (request is not None and successor_pr_identity(*request) != key):
+        return False
+    if not _design_diff(key, facts, lookup=lookup):
+        return False
+    root = row["task_id"]
+    if own is None:
+        members, error = _resolved_chain(parsed, {root})
+        if error:
+            return False
+        own = {r["task_id"]: (r, c) for r, c in members}
+    if any(successor_pr_identity(r["pr_number"], c) != key for r, c in own.values()):
+        return False
+    # A join to a second root cannot make its PR part of this root's allowance.
+    return (all(_parsed_root(own, node) == root for node in own)
+            and _fresh_replacement_cap(root, own, ctx["cap_inherited_from"], key[1], parsed))
+
+
 def _replacement_root_count(conn, parsed, by_id, declared, context, *, design_prs=None):
     """Count admitted implement roots across the issue and its replacement graph."""
     nodes, replacements, candidates = _replacement_graph(by_id, declared, context)
     # Keep the full graph for reachability and nested admission boundaries.
     reachable = {node for node in replacements & nodes
-                 if not design_only_root(*by_id[node], context.get("repo"), design_prs)}
+                 if not design_only_root(*by_id[node], context.get("repo"), design_prs,
+                                         parsed=parsed)}
     candidates &= reachable
     if not candidates:
         return len(reachable)
@@ -5041,7 +5065,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return deny("UNKNOWN_LINEAGE:cap_history")
     # Ignore usage only for this root's local ladder. superseded_cap_history
     # still carries the original stamp forward once to a later code root.
-    if design_only_root(root_row, root_ctx, repo, design_prs,
+    if design_only_root(root_row, root_ctx, repo, design_prs, parsed=parsed, own=by_id,
+                        request=(pr, context),
                         lookup=allow_pr_state_lookup and not record and not conn.in_transaction):
         inherited = {}
     inherited = inherited or {}
