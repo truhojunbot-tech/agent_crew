@@ -21,6 +21,72 @@ from typing import Literal, NamedTuple
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
+from agent_crew.task_state import TERMINAL_STATUSES
+
+_CLEARED_HUMAN_GATE_STATES = frozenset({"NOT_REQUIRED", "APPROVED"})
+_LIVE_HUMAN_GATE_STATES = frozenset({"PENDING", "DENIED"})
+_LIVE_RUNTIME_STATES = frozenset({"HOLD", "STOP", "PARK"})
+_CEA_GRANT_KEYS = frozenset({"state", "decision_id"})
+
+
+def _reject_duplicate_json_keys(pairs):
+    """JSON ``object_pairs_hook`` that rejects duplicate object member names."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonstandard_json_constant(constant: str):
+    raise ValueError(f"non-standard JSON constant: {constant!r}")
+
+
+def _parse_human_gate_state(raw_json: str):
+    """Parse ``human_gate_state`` JSON strictly, rejecting duplicate object keys."""
+    return json.loads(
+        raw_json,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_nonstandard_json_constant,
+    )
+
+
+def _is_live_human_gate_state(parsed_gate) -> bool:
+    """Return True when ``human_gate_state`` records a live PENDING/DENIED hold."""
+    if isinstance(parsed_gate, str):
+        return parsed_gate in _LIVE_HUMAN_GATE_STATES
+    if isinstance(parsed_gate, dict):
+        state = parsed_gate.get("state")
+        return isinstance(state, str) and state in _LIVE_HUMAN_GATE_STATES
+    return False
+
+
+def _is_cleared_human_gate_state(parsed_gate) -> bool:
+    """Return True iff a terminal ``HUMAN_GATE`` receipt's gate state is cleared.
+
+    #1428 allows ``NOT_REQUIRED`` / ``APPROVED`` (string or object form).
+    ``GRANTED`` clears only with the CEA §3 object shape
+    ``{"state": "GRANTED", "decision_id": "<nonempty>"}`` (cea/receipt.py,
+    cea/engine.py::_gate_json); scalar ``"GRANTED"`` or missing/null/empty/
+    wrong-type/extra-key objects fail closed.
+    """
+    if isinstance(parsed_gate, str):
+        return parsed_gate in _CLEARED_HUMAN_GATE_STATES
+    if isinstance(parsed_gate, dict):
+        state = parsed_gate.get("state")
+        if not isinstance(state, str):
+            return False
+        if state in _CLEARED_HUMAN_GATE_STATES:
+            return True
+        if state == "GRANTED":
+            decision_id = parsed_gate.get("decision_id")
+            return (
+                set(parsed_gate.keys()) == _CEA_GRANT_KEYS
+                and isinstance(decision_id, str)
+                and bool(decision_id.strip())
+            )
+    return False
 
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -4665,21 +4731,49 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # human_gate_state is TEXT NOT NULL with no JSON CHECK, so the batch must
     # not json_extract a row the ordered loop may never reach: classify each
     # receipt version here and let the loop raise the first refusal it meets.
-    receipt_verdicts = {}
+    # #1428: a receipt holds only while its owner gate is still live:
+    # human_gate_state PENDING/DENIED (JSON string or object), runtime_state
+    # HOLD/STOP/PARK, or decision='HUMAN_GATE' on a non-terminal row. A
+    # terminal row's HUMAN_GATE receipt clears only for unique-key
+    # NOT_REQUIRED/APPROVED or a unique-key CEA GRANTED object with a valid
+    # nonempty string decision_id; duplicate JSON object keys (including
+    # escaped names decoding to the same key) are rejected as corrupt/held and
+    # every other shape fails closed.
+    open_receipt_verdicts = {}
+    terminal_receipt_verdicts = {}
     for r in conn.execute(
-        "SELECT receipt_id, json_valid(human_gate_state) AS gate_valid, "
-        "decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
-        "OR CASE WHEN json_valid(human_gate_state) "
-        "THEN json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED') END AS held "
+        "SELECT receipt_id, decision, runtime_state, "
+        "json_valid(human_gate_state) AS gate_valid, "
+        "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
         "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
         (json.dumps([row["receipt_id"] for row, _ in authority_rows
                      if row["receipt_id"] is not None]),),
     ):
+        rid = r["receipt_id"]
+        gate_valid = bool(r["gate_valid"])
+        parsed_gate = None
+        if gate_valid:
+            try:
+                parsed_gate = _parse_human_gate_state(r["gate_json"])
+            except (ValueError, TypeError, RecursionError):
+                gate_valid = False
+        live_hold = (
+            r["runtime_state"] in _LIVE_RUNTIME_STATES
+            or (gate_valid and _is_live_human_gate_state(parsed_gate))
+        )
+        human_gate = r["decision"] == "HUMAN_GATE"
         # Any held version holds the receipt, as the per-row EXISTS did.
-        if r["held"]:
-            receipt_verdicts[r["receipt_id"]] = "owner_gate:receipt"
-        elif not r["gate_valid"]:
-            receipt_verdicts.setdefault(r["receipt_id"], "owner_gate:receipt_corrupt")
+        if live_hold or human_gate:
+            open_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            open_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+
+        if live_hold:
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            terminal_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+        elif human_gate and not _is_cleared_human_gate_state(parsed_gate):
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
     canary_held = {r["task_id"] for r in conn.execute(
         "SELECT task_id FROM tokenomics_shadow_receipts "
         "WHERE task_id IN (SELECT value FROM json_each(?)) "
@@ -4687,10 +4781,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         (json.dumps([row["task_id"] for row, _ in authority_rows]),),
     )}
     for row, _ in authority_rows:
-        verdict = (receipt_verdicts.get(str(row["receipt_id"]))
-                   if row["receipt_id"] is not None else None)
-        if verdict:
-            return deny(verdict)
+        if row["receipt_id"] is not None:
+            verdicts = (terminal_receipt_verdicts
+                        if row["status"] in TERMINAL_STATUSES
+                        else open_receipt_verdicts)
+            verdict = verdicts.get(str(row["receipt_id"]))
+            if verdict:
+                return deny(verdict)
         if row["task_id"] in canary_held:
             return deny("owner_gate:canary_HELD")
     if blocker is None and "technical_extra_round" not in context:
