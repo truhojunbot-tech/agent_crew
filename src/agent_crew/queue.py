@@ -931,6 +931,11 @@ _DDL_TASK_EXEC_EVENTS_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_task_exec_events_task ON task_exec_events(task_id, event_id)"
 )
 
+#: #1329/#1431: the watchdog lists open events by name on every tick.
+_DDL_TASK_EXEC_EVENTS_NAME_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_task_exec_events_event ON task_exec_events(event, event_id)"
+)
+
 _DDL_ATTRIBUTION = """
 CREATE TABLE IF NOT EXISTS task_attribution (
     task_id          TEXT PRIMARY KEY,
@@ -1964,6 +1969,7 @@ class TaskQueue:
                 pass  # column already exists
         conn.execute(_DDL_TASK_EXEC_EVENTS)
         conn.execute(_DDL_TASK_EXEC_EVENTS_INDEX)
+        conn.execute(_DDL_TASK_EXEC_EVENTS_NAME_INDEX)
         try:
             conn.execute(_DDL_MIGRATE_CLAIM_SOURCE)
         except Exception as exc:
@@ -5781,7 +5787,8 @@ class TaskQueue:
         the product.
         """
         task.__post_init__()  # Catch context mutations after construction.
-        from agent_crew.union_tests import validate as validate_constituents
+        from agent_crew.union_tests import fill, validate as validate_constituents
+        task, constituents_unread = fill(self, task)
         validate_constituents(self, task, task.context)
         if ingress is not None:
             if provenance is not None:
@@ -5901,6 +5908,9 @@ class TaskQueue:
                 _capacity_predecessor=capacity_predecessor,
                 _successor_provenance=_successor_provenance,
                 _work_intent=_work_intent, _intent_from=_intent_from)
+            if constituents_unread:
+                self.record_exec_event(admitted_id, "constituents_unread",
+                                       pr=task.pr_number or task.context.get("pr_number"))
             # The promotion denominator is natural, admitted project ingress.
             # Cascades/retries, lineage children, and even shadow-admitted
             # project refusals must not count toward that floor.
@@ -11717,8 +11727,67 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def record_post_review_outcome(self, review_task_id: str, event: str, **fields) -> bool:
+        """Record why an approved review gets no test row; False if it already is (#1329).
+
+        ``fields['union_task_id']`` is part of the identity: a second union may
+        cover the review after the first one failed. The check, the STOP gate
+        (as for the row this replaces) and the write share one transaction.
+        Raises on failure, so the caller reports a lost cascade as today.
+        """
+        def _write_once() -> bool:
+            with contextlib.closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if self._stop_active_in_txn(
+                            conn, point=_cea_validator.ValidationPoint.ENQUEUE):
+                        raise PausedError(
+                            f"{event} blocked by runtime STOP (task_id={review_task_id})")
+                    known = conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? "
+                        "AND json_extract(fields, '$.union_task_id') IS ?",
+                        (review_task_id, event, fields.get("union_task_id"))).fetchone()
+                    if known is None:
+                        self._append_exec_event_on(
+                            conn, review_task_id, event, time.time(), **fields)
+                    conn.commit()
+                    return known is None
+                except Exception:
+                    conn.rollback()
+                    raise
+
+        return retry_on_sqlite_lock(_write_once)
+
+    def list_exec_events(self, event: str, *, without: str = "") -> List[dict]:
+        """Every event of one name, oldest first, through the index on the name.
+
+        ``without`` leaves out tasks that also have an event of that name.
+        """
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT e.task_id, e.at, e.fields FROM task_exec_events e WHERE e.event=? "
+                "AND NOT EXISTS (SELECT 1 FROM task_exec_events c "
+                "WHERE c.task_id=e.task_id AND c.event=?) ORDER BY e.event_id",
+                (event, without)).fetchall()
+        return [{**json.loads(row["fields"] or "{}"), "task_id": row["task_id"], "at": row["at"]}
+                for row in rows]
+
+    def union_test_ids(self) -> List[str]:
+        """Pending, running and passed test rows that declare constituents, newest first."""
+        with contextlib.closing(self._connect()) as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT task_id FROM tasks WHERE task_type='test' "
+                "AND status IN ('pending', 'in_progress', 'completed') AND quarantine_field='' "
+                "AND CASE WHEN json_valid(context) THEN "
+                "json_array_length(context, '$.constituent_prs') END > 0 ORDER BY rowid DESC")]
+
     def has_successor(self, task_id: str) -> bool:
-        """Check direct lineage edges without loading the task table."""
+        """Check direct lineage edges without loading the task table.
+
+        A review whose test is owed to a batch, or covered by a union test that
+        has not failed, is finished too (#1329): a recovery pass must not
+        create the row after all.
+        """
         conn = self._connect()
         try:
             row = conn.execute(
@@ -11727,9 +11796,16 @@ class TaskQueue:
                 "json_extract(context, '$.original_task_id') = ?) LIMIT 1",
                 (task_id, task_id),
             ).fetchone()
-            return row is not None
+            if row is not None:
+                return True
+            outcomes = conn.execute(
+                "SELECT json_extract(fields, '$.union_task_id') FROM task_exec_events "
+                "WHERE task_id=? AND event IN ('awaiting_batch', 'covered_by_union')",
+                (task_id,)).fetchall()
         finally:
             conn.close()
+        from agent_crew.union_tests import is_lost
+        return any(union_id is None or not is_lost(self, union_id) for (union_id,) in outcomes)
 
     @staticmethod
     def _has_live_successor_on(conn, task_id: str) -> bool:
