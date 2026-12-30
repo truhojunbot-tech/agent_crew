@@ -321,6 +321,17 @@ def _no_pr_labels(monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _no_merged_pr_times(request, monkeypatch):
+    """Report no PR as merged (#1414): admission of a new root would otherwise
+    ask real `gh` about fake repos. Tests of the lookup patch ``subprocess.run``
+    and mark themselves ``real_merged_pr_times``."""
+    if "real_merged_pr_times" not in request.keywords:
+        from agent_crew import github
+        monkeypatch.setattr(github, "merged_pr_times", lambda *a, **k: {})
+    yield
+
+
 @pytest.fixture
 def admit_crew_run(monkeypatch):
     """Opt-in: admit `crew run` without the #44 trigger (#1006).
