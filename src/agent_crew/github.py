@@ -289,7 +289,8 @@ def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
     snapshot. ``head_sha`` is the PR branch's source HEAD commit, never the
     squash/merge commit SHA on the base branch. Fails closed to
     ``{"state": "unknown", "head_sha": "", "merged_at": None}`` on any error
-    or missing/contradictory payload.
+    or missing/contradictory payload. Closed snapshots include the REST pull
+    for verification against the landing commit and target branch.
     """
     unknown = {"state": "unknown", "head_sha": "", "merged_at": None}
     if type(pr_number) is not int or pr_number <= 0 or not check_gh_installed():
@@ -327,14 +328,187 @@ def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
         if (merged_flag is not True or raw_state not in ("CLOSED", "MERGED")
                 or merged_at is None or not head_sha):
             return unknown
-        return {"state": "merged", "head_sha": head_sha, "merged_at": merged_at}
+        return {"state": "merged", "head_sha": head_sha, "merged_at": merged_at, "pull": data}
     if merged_flag not in (False, None):
         return unknown
     if raw_state == "OPEN":
         return {"state": "open", "head_sha": head_sha, "merged_at": None}
     if raw_state == "CLOSED":
-        return {"state": "closed", "head_sha": head_sha, "merged_at": None}
+        return {"state": "closed", "head_sha": head_sha, "merged_at": None, "pull": data}
     return unknown
+
+
+def _landing_api(path, timeout):
+    try:
+        result = subprocess.run(["gh", "api", path], capture_output=True, text=True,
+                                timeout=timeout, check=True)
+        return json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
+def commit_contains(repo, head, ancestor, *, timeout=5.0):
+    """Verify the direction of a comparison between two immutable GitHub commits."""
+    slug = _repo_slug(repo)
+    if not slug or not all(isinstance(s, str) and re.fullmatch("[0-9a-f]{40}", s)
+                           for s in (ancestor, head)):
+        return False
+    if head == ancestor:
+        return True
+    data = _landing_api(f"repos/{slug}/compare/{ancestor}...{head}?per_page=1", timeout)
+    if not isinstance(data, dict) or data.get("status") != "ahead":
+        return False
+    return all(isinstance(data.get(key), dict) and data[key].get("sha") == ancestor
+               for key in ("base_commit", "merge_base_commit"))
+
+
+def _integration_lists(body, number, sha):
+    """Accept the auto_batch trailer only with a single, unambiguous leaf binding."""
+    if not isinstance(body, str):
+        return False
+    lines = [line for line in body.splitlines() if line.startswith("Integration-of:")]
+    if len(lines) != 1:
+        return False
+    entries = lines[0].removeprefix("Integration-of:").split()
+    if not all(re.fullmatch(r"#[1-9][0-9]*@[0-9a-fA-F]{40}", token) for token in entries):
+        return False
+    prefix = f"#{number}@"
+    return [token.lower() for token in entries if token.startswith(prefix)] == [prefix + sha]
+
+
+def landing_base_tip(repo, branch, *, timeout=5.0):
+    """Pin the requested branch by name, including for non-default targets."""
+    slug = _repo_slug(repo)
+    if not slug or not isinstance(branch, str) or not branch:
+        return None
+    data = _landing_api(f"repos/{slug}/branches/{quote(branch, safe='')}", timeout)
+    if not isinstance(data, dict) or data.get("name") != branch:
+        return None
+    commit = data.get("commit")
+    return commit.get("sha") if isinstance(commit, dict) else None
+
+
+def _pull_identity(pull, repo, number):
+    if (not isinstance(pull, dict) or pull.get("number") != number
+            or pull.get("state") != "closed"):
+        return None
+    base, head = pull.get("base"), pull.get("head")
+    target = base.get("repo") if isinstance(base, dict) else None
+    if (not isinstance(target, dict) or target.get("full_name") != repo
+            or not isinstance(base.get("ref"), str) or not base["ref"]
+            or not isinstance(head, dict)):
+        return None
+    source = head.get("sha")
+    if not isinstance(source, str) or not re.fullmatch("[0-9a-f]{40}", source):
+        return None
+    return source, pull.get("merge_commit_sha"), pull.get("merged_at"), base["ref"]
+
+
+def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
+    """Join the reviewed source to a merged pull and its commit on the pinned base.
+
+    A squash has no parent edge to its source. Require GitHub's association
+    *from the landed commit* to agree with the pull snapshot on the complete
+    source/target binding. A trailer only selects a possible containing pull.
+    A direct merge into another branch lands once its merge commit is in the
+    requested branch's history (#1495); ``tip`` pins that branch. A batch must
+    still target ``branch``, as must the leaf pull it carries.
+    """
+    slug = _repo_slug(repo)
+    leaf = meta.get("pull")
+    identity = _pull_identity(leaf, slug, number)
+    if not slug or not tip or not identity or identity[0] != meta["head_sha"]:
+        return None
+    sha = identity[0]
+    if meta["state"] == "merged":
+        pull = leaf
+    elif (meta["state"] == "closed" and leaf.get("merged") is False
+            and identity[3] == branch):
+        associated = _landing_api(f"repos/{slug}/commits/{sha}/pulls", timeout)
+        if not isinstance(associated, list):
+            return None
+        matches = [item for item in associated if isinstance(item, dict)
+                   and _integration_lists(item.get("body"), number, sha)]
+        if len(matches) != 1:
+            return None
+        carrier = matches[0].get("number")
+        if type(carrier) is not int or carrier <= 0 or carrier == number:
+            return None
+        pull = _landing_api(f"repos/{slug}/pulls/{carrier}", timeout)
+        identity = _pull_identity(pull, slug, carrier)
+        if (not identity or identity[3] != branch
+                or identity != _pull_identity(matches[0], slug, carrier)
+                or not _integration_lists(pull.get("body"), number, sha)
+                or not commit_contains(slug, identity[0], sha, timeout=timeout)):
+            return None
+        number = carrier
+    else:
+        return None
+
+    _, landed, timestamp, _ = identity
+    at = _parse_github_iso_timestamp(timestamp)
+    if (pull.get("merged") is not True or not at
+            or not isinstance(landed, str) or not re.fullmatch("[0-9a-f]{40}", landed)):
+        return None
+    introduced = _landing_api(f"repos/{slug}/commits/{landed}/pulls", timeout)
+    if not isinstance(introduced, list):
+        return None
+    bindings = [p for p in introduced if isinstance(p, dict) and p.get("number") == number]
+    if (len(bindings) != 1 or bindings[0].get("merged", True) is not True
+            or _pull_identity(bindings[0], slug, number) != identity):
+        return None
+    return at if commit_contains(slug, tip, landed, timeout=timeout) else None
+
+
+def _pull_changes_text(slug, number, path, timeout):
+    """Whether a pull's own diff changes text of ``path``; ``None`` when unreadable."""
+    for page in range(1, 31):  # GitHub lists at most 3000 files
+        files = _landing_api(
+            f"repos/{slug}/pulls/{number}/files?per_page=100&page={page}", timeout)
+        if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+            return None
+        entry = next((f for f in files if f.get("filename") == path), None)
+        if entry is not None:
+            counts = entry.get("additions"), entry.get("deletions")
+            if any(type(n) is not int or n < 0 for n in counts):
+                return None
+            status = entry.get("status")
+            if status == "removed":
+                return False
+            if status not in ("added", "modified", "renamed", "copied", "changed"):
+                return None
+            return sum(counts) > 0
+        if len(files) < 100:
+            return False
+    return None
+
+
+def design_rebuild_facts(repo, *, design_pr, artifact_path, refused_pr, branch,
+                         base_branch="main", timeout=20.0):
+    """The GitHub reads a design rebuild round is judged on (#1515).
+
+    Called before the queue takes its write lock. A read that failed is
+    ``None`` (``design_state`` ``"unknown"``); the gate refuses on it.
+    """
+    facts = {"design_state": "unknown", "design_head": "", "landed_at": None,
+             "text_changed": None, "refused_ref": None, "branch_has_pr": None}
+    slug = _repo_slug(repo)
+    if not slug:
+        return facts
+    meta = pr_landing_metadata(design_pr, slug, timeout=timeout)
+    facts["design_state"], facts["design_head"] = meta["state"], meta["head_sha"]
+    if meta["state"] == "merged":
+        tip = landing_base_tip(slug, base_branch, timeout=timeout)
+        facts["landed_at"] = verified_landing_at(
+            slug, design_pr, meta, base_branch, tip, timeout=timeout)
+    facts["text_changed"] = _pull_changes_text(slug, design_pr, artifact_path, timeout)
+    refused = _landing_api(f"repos/{slug}/pulls/{refused_pr}", timeout)
+    head = refused.get("head") if isinstance(refused, dict) else None
+    if isinstance(head, dict) and refused.get("number") == refused_pr:
+        ref = head.get("ref")
+        facts["refused_ref"] = ref if isinstance(ref, str) and ref else None
+    facts["branch_has_pr"] = branch_has_pr(branch, slug)
+    return facts
 
 
 def pr_closure_metadata(pr_number: int, repo: Optional[str] = None,

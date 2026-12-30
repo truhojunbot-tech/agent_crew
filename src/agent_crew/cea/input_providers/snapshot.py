@@ -236,6 +236,7 @@ class CanonicalPolicySnapshotReader:
             #   cannot say yes is not a verifier.
             rev = DecisionRev(decision_id=str(d["decision_id"]), body_hash=str(d["body_hash"]),
                               authority_kind=d.get("authority_kind"),
+                              effective_at=_epoch(d.get("effective_at")),
                               supersedes=_strs(d.get("supersedes")),
                               principals=_strs(d.get("principals")),
                               build_commits=_strs(d.get("build_commits")),

@@ -28,12 +28,24 @@ def main(argv=None):
             parser.error('expected a lineage_design_round implement request')
         with closing(sqlite3.connect(args.database.resolve().as_uri() + '?mode=ro', uri=True)) as conn:
             conn.row_factory = sqlite3.Row
-            conn.execute('BEGIN')
-            _, fields = admit_lineage_extra_round(
-                conn, project=task['project'], task_id=task['task_id'], task_context=context,
+            admission = dict(
+                project=task['project'], task_id=task['task_id'], task_context=context,
                 issue_number=context.get('issue', context.get('issue_number')),
                 pr_number=normalize_pr_number(task.get('pr_number') or context.get('pr_number')),
-                record=False)
+                record=False, pr_states={})
+            # As in queue admission, never hold a read lock across GitHub.
+            # On a racing commit, decide again with only the cached evidence.
+            version = conn.execute('PRAGMA data_version').fetchone()[0]
+            refusal = None
+            try:
+                _, fields = admit_lineage_extra_round(conn, **admission, allow_pr_state_lookup=True)
+            except LineageHumanGateError as exc:
+                refusal = exc
+            if conn.execute('PRAGMA data_version').fetchone()[0] != version:
+                conn.execute('BEGIN')
+                _, fields = admit_lineage_extra_round(conn, **admission, allow_pr_state_lookup=False)
+            elif refusal is not None:
+                raise refusal
             print(fields['design_decision_id'])
     except (OSError, sqlite3.Error, LineageHumanGateError, KeyError, ValueError, TypeError) as exc:
         parser.error(str(exc))

@@ -390,7 +390,7 @@ def _rerun_runner(calls, node, base_workers):
 @pytest.mark.usefixtures("xdist_present", "waive_any_failure")
 def test_isolated_reruns_keep_the_configured_command(project, tmp_path):
     repo, head = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
-    node, calls = "tests/test_b.py::test_two", []
+    node, calls = "tests/test_a.py::test_one", []
     command, cache = f"{PYTEST} --numprocesses=8", str(tmp_path / "cache")
     base_sha, state = _git_rev(repo, "origin/main"), {"test_command": command}
     runner = _rerun_runner(calls, node, 3)
@@ -406,17 +406,17 @@ def test_isolated_reruns_keep_the_configured_command(project, tmp_path):
     assert record["outcome"] == script_tester.FAILED and record["new_failures"] == [node]
     # Keyed by the observed 3 workers: reused under cap 4, never under cap 2.
     cached, was_cached = script_tester.base_outcome(
-        repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=4)
+        repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=4, node_ids=(node,))
     assert was_cached and cached.worker_cap == record["base"]["worker_cap"]
     _, was_cached = script_tester.base_outcome(
-        repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=2)
+        repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=2, node_ids=(node,))
     assert not was_cached
 
 
 @pytest.mark.usefixtures("xdist_present")
 def test_base_with_more_workers_than_the_cap_is_not_used_for_parity(project, tmp_path):
     repo, head = project(GREEN, {"tests/test_b.py": "def test_two():\n    assert False\n"})
-    node, calls = "tests/test_b.py::test_two", []
+    node, calls = "tests/test_a.py::test_one", []
     command, cache = f"{PYTEST} --numprocesses=8", str(tmp_path / "cache")
     base_sha, state = _git_rev(repo, "origin/main"), {"test_command": command}
     runner = _rerun_runner(calls, node, 8)
@@ -427,7 +427,7 @@ def test_base_with_more_workers_than_the_cap_is_not_used_for_parity(project, tmp
         script_tester.INCOMPLETE, "script_test_base_over_cap")
     assert record["base"]["worker_cap"]["observed_workers"] == 8 and len(calls) == 2
     _, was_cached = script_tester.base_outcome(
-        repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=4)
+        repo, base_sha, command, record["timeout_s"], cache, state, runner, worker_cap=4, node_ids=(node,))
     assert not was_cached                                  # the 8-worker base is not reused
 
 

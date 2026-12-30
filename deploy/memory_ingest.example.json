@@ -1,0 +1,53 @@
+{
+  "memory_db": "/var/lib/agent-crew/memory/adr001_memory.db",
+  "interval_seconds": 900,
+  "batch_size": 100,
+  "task_dbs": [
+    "/var/lib/agent-crew/alpha_engine/tasks.db",
+    "/var/lib/agent-crew/btc-quant-engine/tasks.db",
+    "/var/lib/agent-crew/alfred/tasks.db",
+    "/var/lib/agent-crew/halla/tasks.db",
+    "/var/lib/agent-crew/claude_autonomous_trader/tasks.db",
+    "/var/lib/agent-crew/agent_crew/tasks.db",
+    "/var/lib/agent-crew/apify-forge/tasks.db",
+    "/var/lib/agent-crew/quota-core/tasks.db",
+    "/var/lib/agent-crew/quota-ops/tasks.db"
+  ],
+  "repos": {
+    "truhojun/alpha_engine": "/srv/repos/alpha_engine",
+    "truhojun/btc-quant-engine": "/srv/repos/btc-quant-engine",
+    "truhojunbot-tech/alfred": "/srv/repos/alfred",
+    "truhojunbot-tech/halla": "/srv/repos/halla",
+    "truhojunbot-tech/claude_autonomous_trader": "/srv/repos/claude_autonomous_trader",
+    "truhojunbot-tech/agent_crew": "/srv/repos/agent_crew",
+    "truhojunbot-tech/apify-forge": "/srv/repos/apify-forge",
+    "truhojunbot-tech/quota-core": "/srv/repos/quota-core",
+    "truhojunbot-tech/quota-ops": "/srv/repos/quota-ops"
+  },
+  "doc_patterns": {
+    "truhojunbot-tech/quota-core": [
+      "docs/*.md"
+    ],
+    "truhojunbot-tech/quota-ops": [
+      "docs/*.md"
+    ]
+  },
+  "historic_files": {
+    "truhojun/alpha_engine": [
+      [
+        "CLAUDE.md",
+        "7ab740f2b"
+      ],
+      [
+        "docs/specs/04-l2.md",
+        "7dd1960c5"
+      ]
+    ],
+    "truhojun/btc-quant-engine": [
+      [
+        "CLAUDE.md",
+        "f6822e1"
+      ]
+    ]
+  }
+}

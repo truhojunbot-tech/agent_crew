@@ -8,7 +8,9 @@ import asyncio
 import inspect
 import json
 import os
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -123,6 +125,59 @@ def test_u_dd01_dispatcher_loop_picks_up_discuss_tasks(
     assert "claude" in dispatched_agents, f"claude discuss task not dispatched; got {dispatched_agents}"
     assert "codex" in dispatched_agents, f"codex discuss task not dispatched; got {dispatched_agents}"
     assert "gemini" in dispatched_agents, f"gemini discuss task not dispatched; got {dispatched_agents}"
+
+
+def test_concurrent_protocol_recovery_publishes_only_complete_ports(tmp_path, monkeypatch):
+    """Pause the first writer after opening its file, before writing any bytes."""
+    port_file = tmp_path / "port"
+    opened = threading.Event()
+    resume = threading.Event()
+    fdopen = os.fdopen
+
+    def pause_first_open(target, *args, **kwargs):
+        stream = (fdopen if isinstance(target, int) else open)(target, *args, **kwargs)
+        if not opened.is_set():
+            opened.set()
+            if not resume.wait(5):
+                stream.close()
+                raise TimeoutError("second protocol writer did not finish")
+        return stream
+
+    # Exercise both the original direct open and a staged file descriptor.
+    monkeypatch.setattr(srv_module, "open", pause_first_open, raising=False)
+    monkeypatch.setattr(os, "fdopen", pause_first_open)
+
+    def recover(agent, role):
+        worktree = tmp_path / agent
+        worktree.mkdir()
+        return srv_module._ensure_role_protocol(
+            role, str(worktree), "demo", str(port_file), agent=agent, port=8105)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(recover, "codex", "implementer")
+        try:
+            assert opened.wait(5)
+            assert recover("claude", "reviewer")
+            assert port_file.read_text() == "8105\n"
+        finally:
+            resume.set()
+        assert first.result(timeout=5)
+    assert port_file.read_text() == "8105\n"
+    assert (tmp_path / "claude/.claude/CLAUDE.md").is_file()
+    assert (tmp_path / "codex/AGENTS.md").is_file()
+
+
+def test_failed_port_publication_cleans_up(tmp_path, monkeypatch):
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+
+    def fail_replace(source, destination):
+        raise OSError("cannot publish port")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+    assert not srv_module._ensure_role_protocol(
+        "reviewer", str(tmp_path), "demo", str(state_dir / "port"), agent="claude", port=8105)
+    assert not list(state_dir.iterdir())
 
 
 # ---------------------------------------------------------------------------

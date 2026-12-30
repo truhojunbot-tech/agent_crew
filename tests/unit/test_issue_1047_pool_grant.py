@@ -12,6 +12,9 @@ closed to today's park.
 
 import json
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Event
+from unittest.mock import Mock, patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -20,8 +23,17 @@ from agent_crew import pool_signal
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from tests.unit.test_issue_1033_effective_pool import _eff_body
-from tests.unit.test_issue_1033_pool_hold import (  # noqa: F401 (notices: fixture)
-    CLAUDE_IMPL, _app, _events, _impl, _signal, _wait, notices)
+from tests.unit.test_issue_1033_pool_hold import (
+    CLAUDE_IMPL,
+    _app,
+    _events,
+    _impl,
+    _signal,
+    _wait,
+)
+from tests.unit.test_issue_1033_pool_hold import (
+    notices as notices,  # noqa: PLC0414 (re-export the pytest fixture)
+)
 
 ROOT = "retry-impl-48142056-a1"
 FIX = "fix-review-retry-impl-48142056-a1-r0-r1"
@@ -113,8 +125,7 @@ def test_missing_file_is_no_grants(tmp_path, monkeypatch):
 
 def test_record_use_stops_at_the_cap(tmp_path):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
-    grant = {"grant_id": "g-2", "authority_ref": "bb x", "pool": "claude",
-             "max_dispatches": 2}
+    grant = _grant(grant_id="g-2", max_dispatches=2)
     assert queue.record_pool_grant_use("a", grant) == 1
     assert queue.record_pool_grant_use("b", grant) == 2
     assert queue.record_pool_grant_use("c", grant) is None
@@ -297,3 +308,156 @@ def test_sweep_does_not_resume_on_unknown_or_invalid_signal(tmp_path, monkeypatc
         out = app.state.apply_pool_signal()
     assert pending in out["parked"]
     assert dispatched == [] and queue.count_pool_grant_uses("g-1") == 0
+
+
+# ── #1506: issue-scoped grants ────────────────────────────────────────────
+
+REPO = "truhojunbot-tech/agent_crew"
+
+
+def _issue_grant(**over):
+    """No row fields: only ``issues`` names what the grant covers."""
+    grant = _grant(issues=[f"{REPO}#1495"], max_dispatches=2)
+    del grant["task_id"], grant["include_lineage"]
+    grant.update(over)
+    return grant
+
+
+def _issue_row(queue, task_id, **ctx):
+    queue.enqueue(TaskRequest(task_id, "implement", "work", branch="main",
+                              project="agent_crew", context={"risk_tier": 1, **ctx}))
+    return task_id
+
+
+def test_issue_grant_admits_lineages_of_the_issue_until_the_cap(
+        tmp_path, monkeypatch, notices):
+    _hold(tmp_path, monkeypatch)
+    _grants(tmp_path, monkeypatch, _issue_grant())
+    app, queue, dispatched = _app(tmp_path, monkeypatch, CLAUDE_IMPL)
+    with TestClient(app):
+        _issue_row(queue, "impl-1495-a", repo=REPO, issue=1495)
+        assert _wait(lambda: dispatched == ["impl-1495-a"])
+        _issue_row(queue, "impl-1495-b", repo=REPO.upper(), issue_number=1495)
+        assert _wait(lambda: dispatched == ["impl-1495-a", "impl-1495-b"])
+        _issue_row(queue, "impl-1495-c", repo=REPO, issue=1495)
+        assert _wait(lambda: queue.get_task_status("impl-1495-c") == "waiting_pool")
+        time.sleep(0.2)
+    assert dispatched == ["impl-1495-a", "impl-1495-b"]
+    assert queue.count_pool_grant_uses("g-1") == 2
+
+
+@pytest.mark.parametrize("scope", ["issue", "exact"])
+def test_expiry_while_waiting_for_spend_lock_parks_without_dispatch(
+        tmp_path, monkeypatch, notices, scope):
+    _hold(tmp_path, monkeypatch)
+    grant = _issue_grant() if scope == "issue" else _grant()
+    grant["expires_at"] = time.time() + 60
+    _grants(tmp_path, monkeypatch, grant)
+    app, queue, dispatched = _app(tmp_path, monkeypatch, CLAUDE_IMPL)
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(pool_signal, "time", clock)
+    monkeypatch.setattr("agent_crew.queue.time", clock)
+
+    # Take the writer only after the gate has matched ROOT. Trace the real
+    # spend's BEGIN so the clock advances after any pre-lock time sample.
+    holder = queue._connect()
+    attempted = Event()
+    record = TaskQueue.record_pool_grant_use
+
+    def trace(sql):
+        if sql == "BEGIN IMMEDIATE":
+            attempted.set()
+
+    def traced_connect():
+        conn = queue._connect()
+        conn.set_trace_callback(trace)
+        return conn
+
+    def delayed_spend(self, task_id, matched):
+        if task_id != ROOT:
+            return record(self, task_id, matched)
+        holder.execute("BEGIN IMMEDIATE")
+        with patch.object(self, "_connect", traced_connect):
+            return record(self, task_id, matched)
+
+    monkeypatch.setattr(TaskQueue, "record_pool_grant_use", delayed_spend)
+    with TestClient(app):
+        try:
+            if scope == "issue":
+                _issue_row(queue, "first", repo=REPO, issue=1495)
+                assert _wait(lambda: dispatched == ["first"])
+            _issue_row(queue, ROOT, repo=REPO, issue=1495)
+            assert attempted.wait(timeout=5)
+            clock.time.return_value = grant["expires_at"] + (1 if scope == "issue" else 0)
+        finally:
+            holder.close()
+        assert _wait(lambda: ROOT in dispatched or queue.get_task_status(ROOT) == "waiting_pool")
+    assert _used(queue, ROOT) == []
+    assert ROOT not in dispatched
+    assert queue.get_task_status(ROOT) == "waiting_pool"
+    assert queue.count_pool_grant_uses("g-1") == (1 if scope == "issue" else 0)
+
+
+def test_concurrent_lineages_cannot_both_spend_last_slot(tmp_path):
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    grant = _issue_grant()
+    assert queue.record_pool_grant_use("first", grant) == 1
+    ready = Barrier(2)
+
+    def spend(task_id):
+        ready.wait(timeout=5)
+        return queue.record_pool_grant_use(task_id, grant)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        results = list(workers.map(spend, ["second", "third"]))
+    assert results.count(2) == results.count(None) == 1
+    assert queue.count_pool_grant_uses("g-1") == 2
+
+
+@pytest.mark.parametrize("over, ctx", [
+    ({}, {"repo": "truhojunbot-tech/athena", "issue": 1495}),
+    ({}, {"repo": REPO, "issue": 149}),
+    ({}, {"repo": REPO}),
+    ({}, {"issue": 1495}),
+    ({}, {}),
+    ({"expires_at": 1.0}, {"repo": REPO, "issue": 1495}),
+    ({"max_dispatches": 0}, {"repo": REPO, "issue": 1495}),
+    ({"project": "athena"}, {"repo": REPO, "issue": 1495}),
+    ({"pool": "codex"}, {"repo": REPO, "issue": 1495}),
+], ids=["other-repo", "other-issue", "no-issue", "no-repo", "no-context",
+        "expired", "exhausted", "project", "pool"])
+def test_issue_grant_mismatch_parks(tmp_path, monkeypatch, notices, over, ctx):
+    _hold(tmp_path, monkeypatch)
+    _grants(tmp_path, monkeypatch, _issue_grant(**over))
+    app, queue, dispatched = _app(tmp_path, monkeypatch, CLAUDE_IMPL)
+    _issue_row(queue, "impl-x", **ctx)
+    with TestClient(app):
+        assert _wait(lambda: queue.get_task_status("impl-x") == "waiting_pool")
+        time.sleep(0.2)
+    assert dispatched == []
+    assert queue.count_pool_grant_uses("g-1") == 0
+
+
+def test_malformed_issues_reject_only_that_entry(tmp_path, monkeypatch):
+    bad = [_issue_grant(issues=value) for value in (
+        f"{REPO}#1495", None, [], [""], [REPO], [f"{REPO}#"], ["#1495"], [1495],
+        [f"{REPO}#1495", ""])]
+    bad += [_issue_grant(task_id=""), _issue_grant(include_lineage="yes"),
+            _grant(issues="x")]
+    _grants(tmp_path, monkeypatch, *bad, _issue_grant(grant_id="issue"),
+            _grant(grant_id="both", issues=[f"{REPO}#1495"]), _grant(grant_id="row"))
+    grants = pool_signal.load_pool_grants()
+    assert [g["grant_id"] for g in grants] == ["issue", "both", "row"]
+
+
+def test_grant_with_task_id_and_issues_matches_either():
+    grant = pool_signal._valid_grant(_grant(issues=[f"{REPO}#1495"]))
+
+    def match(task_id, ref=None):
+        return pool_signal.match_pool_grant(
+            [grant], project="agent_crew", pool="claude", task_id=task_id,
+            lineage_root=None, uses=lambda _g: 0, issue_ref=ref)
+
+    assert match(ROOT) is grant
+    assert match("other", f"{REPO}#1495") is grant
+    assert match("other") is None

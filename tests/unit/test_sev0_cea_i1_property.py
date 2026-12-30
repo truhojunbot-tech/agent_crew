@@ -367,8 +367,10 @@ def _drive(kind, tmp_path, live):
                   f"{kind}.db")
     elif kind == "cli":
         from agent_crew.cli import crew
+        db = tmp_path / "agent_crew" / "tasks.db"
+        db.parent.mkdir()
         CliRunner().invoke(crew, ["enqueue", "implement", "add a --json flag", "--db", str(db),
-                                  "--task-id", "c1", "--project", "agent_crew",
+                                  "--task-id", "c1", "--project", "agent_crew", "--base", str(tmp_path),
                                   "--risk-tier", "1"])
     elif kind == "loop":
         from agent_crew.loop import enqueue_implement

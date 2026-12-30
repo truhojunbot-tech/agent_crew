@@ -13,6 +13,7 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 from tests.dispatch_provenance import record_dispatch_provenance
 from tests.unit.test_issue_959_replay_merge import merge_case
+from tests.unit.test_issue_1100_publication_boundary import _http_case, STRICT
 from tests.unit.test_issue_1100_suite_receipt import expected, green, run_case
 
 
@@ -221,8 +222,6 @@ def test_quarantined_merge(merge_case, monkeypatch, filtered, quarantined, repla
 
 
 def test_independent_approval_with_matching_receipt(merge_case, run_case, filtered, monkeypatch):
-    from tests.unit.test_issue_1100_publication_boundary import _http_case, STRICT
-
     monkeypatch.setattr(github, "independent_review_for_head", independent)
     monkeypatch.setattr(TaskQueue, "get_attribution", lambda self, key: {
         "agent": "claude" if key == "review-959" else "codex"})

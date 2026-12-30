@@ -258,6 +258,7 @@ TASK_CONTEXT_KEYS = frozenset({
     'target_issue',
     'tdd',
     'technical_extra_round',
+    'tier3_decision_id',
     'test_gate',
     'test_lock_defer_count',
     'test_lock_first_deferred_at',
