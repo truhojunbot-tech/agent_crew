@@ -3573,7 +3573,7 @@ class TaskQueue:
     def _implement_admission_reads(self, conn, task: TaskRequest, context: dict, *,
                                    scope: str, verified_owner: bool, parsed,
                                    work_intent=None, admitted_receipt=None, comment_records=None,
-                                   pr_states=None, allow_pr_state_lookup: bool = False,
+                                   pr_states=None, design_prs=None, allow_pr_state_lookup: bool = False,
                                    current_pr_head: str = "", rebuild_facts=None):
         """The implement gates' decision, writing nothing:
         (grant, survivor, inherit).
@@ -3586,7 +3586,7 @@ class TaskQueue:
         from agent_crew.lineage_human_gate import (
             active_implement_sibling, admit_lineage_extra_round,
             admit_superseding_root, declared_supersession_roots,
-            read_landed_pr_states, _intent_lineage,
+            read_design_only_prs, read_landed_pr_states, _intent_lineage,
         )
         # A system retry may have re-derived agent_override from implementer_agent.
         # Check the parent's durable grant before making any admission writes.
@@ -3599,6 +3599,9 @@ class TaskQueue:
         inherited_roots = declared_supersession_roots(parsed or [], task.description, context)
         # #1092: a fallback reuses only previously fetched PR evidence.
         if allow_pr_state_lookup and parsed:
+            if design_prs is None:
+                design_prs = {}
+            read_design_only_prs(parsed, context, inherited_roots, design_prs)
             pr_states = read_landed_pr_states(
                 conn, parsed, project=scope, context=context,
                 task_id=task.task_id, pr=pr_number, work_intent=work_intent,
@@ -3622,7 +3625,7 @@ class TaskQueue:
                 issue_number=task_context.get("issue", task_context.get("issue_number")),
                 task_context=task_context, task_id=task.task_id,
                 verified_owner=verified_owner, parsed=parsed, record=False,
-                pr_states=pr_states, allow_pr_state_lookup=allow_pr_state_lookup,
+                pr_states=pr_states, design_prs=design_prs, allow_pr_state_lookup=allow_pr_state_lookup,
                 comment_records=comment_records,
                 verify_execute_start=_cea_store.consumed_by_execute_start,
                 current_pr_head=current_pr_head, admitted_receipt=receipt,
@@ -3659,7 +3662,7 @@ class TaskQueue:
                 admit(candidate, receipt)
                 admit_superseding_root(
                     conn, project=scope, description=task.description,
-                    task_context=candidate, task_id=task.task_id, parsed=parsed)
+                    task_context=candidate, task_id=task.task_id, parsed=parsed, design_prs=design_prs)
             except LineageHumanGateError as refusal:
                 return refusal.reason
             if active_implement_sibling(
@@ -3674,17 +3677,17 @@ class TaskQueue:
         except LineageHumanGateError as exc:
             from agent_crew.next_admissible import attach
             raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
-                         parsed=parsed, dry_run=None)  # no hints: PR 1452 r5
+                         parsed=parsed, design_prs=design_prs, dry_run=None)  # no hints: PR 1452 r5
         # Declared supersession needs the same RCA record and inherits that
         # lineage's cap history. Inherited history, never root independence.
         try:
             inherit = admit_superseding_root(
                 conn, project=scope, description=task.description,
-                task_context=context, task_id=task.task_id, parsed=parsed)
+                task_context=context, task_id=task.task_id, parsed=parsed, design_prs=design_prs)
         except LineageHumanGateError as exc:
             from agent_crew.next_admissible import attach
             raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
-                         parsed=parsed)
+                         parsed=parsed, design_prs=design_prs)
         survivor = active_implement_sibling(
             conn, project=task.project, pr_number=pr_number,
             task_context=context, task_id=task.task_id,
@@ -3741,7 +3744,7 @@ class TaskQueue:
             self, conn, task: TaskRequest, context: dict, *, scope: str,
             verified_owner: bool, resolved_review_sha: str, capacity_predecessor: str,
             work_intent=None, admitted_receipt=None, comment_records=None,
-            pr_states=None, current_pr_head: str = "", rebuild_facts=None,
+            pr_states=None, design_prs=None, current_pr_head: str = "", rebuild_facts=None,
             allow_pr_state_lookup: bool = False,
             previous: Optional["_AdmissionSnapshot"] = None) -> Optional["_AdmissionSnapshot"]:
         """#1194: decide admission from one consistent state, before the lock.
@@ -3789,7 +3792,7 @@ class TaskQueue:
                         conn, task, context, scope=scope, verified_owner=verified_owner,
                         parsed=snapshot.parsed,
                         work_intent=work_intent, admitted_receipt=admitted_receipt,
-                        comment_records=comment_records, pr_states=pr_states,
+                        comment_records=comment_records, pr_states=pr_states, design_prs=design_prs,
                         allow_pr_state_lookup=allow_pr_state_lookup,
                         current_pr_head=current_pr_head, rebuild_facts=rebuild_facts))
                 if snapshot.survivor:
@@ -3996,7 +3999,7 @@ class TaskQueue:
                          resolved_review_sha=resolved_review_sha,
                          capacity_predecessor=_capacity_predecessor,
                          work_intent=_work_intent, admitted_receipt=receipt,
-                         comment_records=comment_records, pr_states=pr_states,
+                         comment_records=comment_records, pr_states=pr_states, design_prs={},
                          current_pr_head=resolved_implement_head)
             if task.task_type == "implement":
                 # #1515: GitHub is read here, outside any transaction. The gate
