@@ -27,10 +27,12 @@ from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
+from starlette.types import Receive, Scope, Send
 
 from agent_crew import instructions
 from agent_crew.cea.input_providers.budget import QuotaBudgetProvider
 from agent_crew.port_validation import require_project_port
+from agent_crew.refusal_log import RefusalLog
 from agent_crew import claude_transcript as _claude_transcript
 from agent_crew.anomaly import check_wrong_repo
 from agent_crew import context_pack as _cpack
@@ -3665,6 +3667,46 @@ async def _memory_ingest_loop(
         await sleep_fn(idle_interval)
 
 
+class _CrewApp(FastAPI):
+    """Observe the wire response outside Starlette's error and validation handlers."""
+
+    def __init__(self, db_path: str, **kwargs):
+        super().__init__(**kwargs)
+        self._refusals = RefusalLog(db_path)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"] not in ("/tasks", "/work-intents/admit")
+                or os.getenv("AGENT_CREW_REFUSAL_LOG") == "0"):
+            return await super().__call__(scope, receive, send)
+
+        # Keep references to the wire chunks. Only a refusal needs a second decode.
+        request, response = [], []
+        status = None
+
+        async def observe_request():
+            message = await receive()
+            if message["type"] == "http.request":
+                request.append(message.get("body", b""))
+            return message
+
+        async def observe_response(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and status != 201:
+                response.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    try:
+                        await asyncio.to_thread(self._refusals.record, scope["path"], status,
+                                                request, response)
+                    except Exception as exc:
+                        logger.warning("could not write admission refusal log (%s)", type(exc).__name__)
+            await send(message)
+
+        await super().__call__(scope, observe_request, observe_response)
+
+
 def create_app(
     db_path: str,
     pane_map: Optional[dict] = None,
@@ -4256,7 +4298,7 @@ def create_app(
             if _ranked_memory is not None:
                 await asyncio.to_thread(_ranked_memory.close)
 
-    app = FastAPI(lifespan=lifespan)
+    app = _CrewApp(db_path, lifespan=lifespan)
 
     try:
         slow_request_ms = max(0.0, float(os.getenv("AGENT_CREW_SLOW_REQUEST_MS", "2000")))
