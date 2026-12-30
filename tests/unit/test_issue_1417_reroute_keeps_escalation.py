@@ -7,10 +7,14 @@ from fastapi.testclient import TestClient
 
 from agent_crew import pool_signal, server
 from agent_crew.protocol import TaskRequest
-from agent_crew.queue import TaskQueue
+from agent_crew.queue import PoolRoute, TaskQueue
 from tests.conftest import gemini_pace_signal
 from tests.unit.test_issue_1033_pool_hold import _events, _wait, notices  # noqa: F401
-from tests.unit.test_issue_1081cr_lineage_admission import design, signed_queue, two_plain
+from tests.unit.test_issue_1081cr_lineage_admission import (
+    design,
+    signed_queue,
+    two_plain,
+)
 from tests.unit.test_issue_1171_gemini_implement_projects import _post
 from tests.unit.test_issue_1216_supersede_rca_gate import corrective, two_rounds_spent
 from tests.unit.test_issue_1301_waiting_pool_reroute import (
@@ -579,3 +583,109 @@ def test_dispatcher_dispatches_parked_corrective_to_own_family_when_hold_lifts(
     assert launched == [(task_id, "codex", "implementer")]
     assert _events(q, task_id, "provider_rerouted") == []
     assert len(_events(q, task_id, "reroute_refused:model_escalation")) == 1
+
+
+@pytest.mark.parametrize(
+    "case,expected_code,expected_target,expected_parks",
+    [
+        ("single_family_gemini_hold", pool_signal.GEMINI_HOLD, None, 1),
+        ("multi_family_no_open_route", "POOL_HOLD", None, 1),
+        ("disallowed_route_target", "POOL_HOLD", "claude", 1),
+        ("repark_after_resume", "POOL_HOLD", None, 2),
+    ],
+)
+def test_refusal_event_after_park_preserves_park_event_lookup(
+        tmp_path, monkeypatch, case, expected_code, expected_target, expected_parks):
+    """Trailing reroute_refused:model_escalation never masks pool_hold_parked lookups."""
+    task_id = f"park-order-{case}"
+    if case == "single_family_gemini_hold":
+        pace("open", "open", .033)
+        app, q = setup_crew(tmp_path, monkeypatch)
+        with TestClient(app) as client:
+            resp = _post(client, PROJECT, task_id, "implement", {
+                "agent_override": "gemini",
+                "implementer_agent": "gemini",
+                "reviewer_agent": "codex",
+                "failure_rca": GEMINI_RCA,
+                "model_escalation": GEMINI_ESCALATION,
+            })
+            assert resp.status_code == 201, resp.text
+            app.state.apply_pool_signal()
+    elif case == "multi_family_no_open_route":
+        _pace_with_chatgpt(codex="hold", claude="open", chatgpt="open", gemini=.033)
+        app, q = _setup_crew_with_roles(
+            tmp_path,
+            monkeypatch,
+            role_agents={"implementer": "claude", "reviewer": "chatgpt", "tester": "script"},
+        )
+        q.enqueue(TaskRequest(
+            task_id, "implement", "escalated work", project=PROJECT,
+            context={
+                "risk_tier": 1,
+                "agent_override": "codex",
+                "implementer_agent": "codex",
+                "reviewer_agent": "chatgpt",
+                "failure_rca": MULTI_RCA,
+                "model_escalation": MULTI_ESCALATION,
+            },
+        ))
+        with TestClient(app):
+            for _ in range(2):
+                app.state.apply_pool_signal()
+    elif case == "disallowed_route_target":
+        q = TaskQueue(str(tmp_path / "tasks.db"))
+        q.pool_route = lambda _task, _pool: PoolRoute("claude", "chatgpt", {})
+        q.enqueue(TaskRequest(
+            task_id, "implement", "escalated work", project=PROJECT,
+            context={
+                "risk_tier": 1,
+                "agent_override": "codex",
+                "implementer_agent": "codex",
+                "reviewer_agent": "chatgpt",
+                "failure_rca": MULTI_RCA,
+                "model_escalation": MULTI_ESCALATION,
+            },
+        ))
+        assert q.park_pool_hold(
+            task_id, reason="codex hold", rule=pool_signal.HOLD,
+            code="POOL_HOLD", pool="codex",
+        )
+        assert q.reroute_stale_provider_bindings("codex", (), parked_task_id=task_id) == []
+    else:
+        assert case == "repark_after_resume"
+        pace("hold", "open", .9)
+        app, q = setup_crew(tmp_path, monkeypatch)
+        q.enqueue(TaskRequest(
+            task_id, "implement", "escalated work", project=PROJECT,
+            context={
+                "risk_tier": 1,
+                "agent_override": "codex",
+                "implementer_agent": "codex",
+                "reviewer_agent": "claude",
+                "failure_rca": CODEX_RCA,
+                "model_escalation": CODEX_ESCALATION,
+            },
+        ))
+        with TestClient(app):
+            app.state.apply_pool_signal()
+            pace("open", "open", .9)
+            assert task_id in app.state.apply_pool_signal()["resumed"]
+            pace("hold", "open", .9)
+            assert task_id in app.state.apply_pool_signal()["parked"]
+            app.state.apply_pool_signal()
+
+    assert q.get_task_status(task_id) == "waiting_pool"
+    events = q.get_exec_state(task_id)["events"]
+    assert events[-1]["event"] != "pool_hold_parked"
+    assert "code" not in events[-1]
+
+    parked_events = [e for e in events if e["event"] == "pool_hold_parked"]
+    refusal_events = [e for e in events if e["event"] == "reroute_refused:model_escalation"]
+    assert len(parked_events) == expected_parks
+    assert len(refusal_events) == expected_parks
+    assert parked_events[-1]["code"] == expected_code
+    assert refusal_events[-1]["event_id"] > parked_events[-1]["event_id"]
+    assert refusal_events[-1]["park_event_id"] == parked_events[-1]["event_id"]
+    assert refusal_events[-1].get("target") == expected_target
+    assert task_id in {t.task_id for t in q.waiting_pool_rows_by_park_code(expected_code)}
+    assert _events(q, task_id, "provider_rerouted") == []
