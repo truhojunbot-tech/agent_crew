@@ -123,12 +123,39 @@ def test_outside_request(queue, gh, review, messages):
     assert not messages
 
 
-def test_edited_review_does_not_hide_evidence(queue, gh, review, messages):
-    _comment(gh, review, APPROVE)["updated_at"] = _iso(1201)
-    evidence = _comment(gh, review, EVIDENCE, at=1202)
-    assert _poll(queue, gh).detail == "edited review reply"
-    assert len(messages) == 2
-    assert f"kind={ASK} " in messages[-1] and evidence["html_url"] in messages[-1]
+@pytest.mark.parametrize("edited,unknown,body", [
+    pytest.param(False, True, TECH, id="unknown-technical"),
+    pytest.param(False, True, EVIDENCE, id="unknown-evidence"),
+    pytest.param(True, False, EVIDENCE, id="edited-evidence"),
+    pytest.param(True, True, EVIDENCE, id="edited-then-unknown"),
+])
+def test_review_edit_hold(queue, gh, review, messages, monkeypatch, edited, unknown, body):
+    monkeypatch.setattr(cr, "_adoptable_sibling_reply",
+                        lambda *_: pytest.fail("edit hold must block sibling adoption"))
+    if edited:
+        _comment(gh, review, APPROVE)["updated_at"] = _iso(1201)
+    other = _comment(gh, review, body, at=1202)
+    if unknown:
+        reply = _comment(gh, review, APPROVE, at=1203)
+        del reply["updated_at"]
+
+    outcome = _poll(queue, gh, 3100)
+    assert outcome.action == "still_waiting"
+    assert queue.get_task(review["task_id"]).status == "in_progress"
+    assert len(gh.posted) == 1
+    if edited:
+        assert "kind=chatgpt_review_reply_edited " in messages[0]
+    if unknown:
+        assert outcome.detail == "reply edit state unknown"
+        assert len(messages) == int(edited)
+        reply["updated_at"] = reply["created_at"]
+        assert _poll(queue, gh, 3400).action == "review_completed"
+        assert queue.get_result(review["task_id"]).verdict == "approve"
+        assert len(messages) == int(edited)
+    else:
+        assert outcome.detail == "edited review reply"
+        assert len(messages) == 2
+        assert f"kind={ASK} " in messages[-1] and other["html_url"] in messages[-1]
 
 
 def test_deadline_in_frozen_request(gh, review):

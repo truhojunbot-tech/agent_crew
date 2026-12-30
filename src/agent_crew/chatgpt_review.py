@@ -1211,7 +1211,8 @@ def reconcile_chatgpt_review(
                             f"legacy review {parsed.verdict or parsed.reason} ({link})")
             if not _unedited(row):
                 if _updated(row) is None:
-                    edit_hold = "reply edit state unknown"
+                    # This may be a valid verdict. Defer all fallback handling.
+                    hold = "reply edit state unknown"
                     break
                 # Keep the hold unless a later unedited reply answers this request.
                 edit_hold = "edited review reply"
