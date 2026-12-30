@@ -4,6 +4,7 @@ import os
 import sqlite3
 import subprocess
 from dataclasses import replace
+from itertools import product
 
 import pytest
 
@@ -1030,3 +1031,217 @@ def test_replay_lists_both_outcomes_with_blocker(tmp_path):
     report = (tmp_path/"lineage.md").read_text()
     assert "| `saved-7` | admitted |" in report
     assert "| `second` | sibling_active | first |" in report
+
+
+def small_histories():
+    """All prefixes of length 0–3 after the initial change. Reserve row 5 for a probe.
+
+    Names follow takeover order. Landings are facts between rows. A hold
+    can be applied to any live row by the property test below.
+    """
+    actions = ("work", "auto", "coord", "idle-auto", "idle-coord", "review", "approve",
+               "free", "idle-free", "takeover", "idle-takeover", "land")
+    for length in range(4):
+        for word in product(actions, repeat=length):
+            rows, landings = [work(head="root")], []
+            builds = ["root"]
+            live = ["root"]
+            step, unspent = 1, False
+            for i, action in enumerate(word, 1):
+                at = 10 + 10*i
+                idle = action.startswith("idle-")
+                kind = action.removeprefix("idle-")
+                if kind == "land":
+                    if not step or unspent:
+                        break
+                    landings.append(replace(BATCH, pr=40+len(builds), head=builds[-1], at=at))
+                    live, step = [builds[-1]], 0
+                    continue
+                if kind == "takeover":
+                    if len(builds) == 3 or unspent:
+                        break
+                    builds.append(f"build{i}")
+                    live.append(builds[-1])
+                    step, unspent = 3, idle
+                elif unspent and kind not in ("review", "approve"):
+                    break
+                build = builds[-1]
+                pr = 40+len(builds)
+                if kind in ("review", "approve"):
+                    row = REVIEW if kind == "review" else approval()
+                    rows.append(replace(row, id=f"r{i}", pr=pr, build=build, head=build,
+                                        end=at, finding=f"cause{i}"))
+                    continue
+                row = work(step, id=build if kind == "takeover" else f"w{i}", build=build,
+                           parents=(builds[-2],) if kind == "takeover" else (), pr=pr,
+                           admitted=at-1, end=at, head=build, start_head=build if idle else "old",
+                           after="a" if idle else "b", automatic=kind == "auto",
+                           coordinator=kind in ("coord", "takeover", "free"),
+                           free_pair=(build, "tip") if kind == "free" else None, incorporated=True)
+                rows.append(row)
+                if not idle and kind != "free":
+                    step += 1
+            else:
+                facts = merge_facts(head=builds[-1], landings=tuple(landings), independent=True,
+                                    earlier_head=builds[-1], heads={b: (b, 10) for b in builds})
+                yield word, rows, facts, live, unspent
+
+
+def test_generated_lineage_properties():
+    counts, failures, examples = {}, {}, {}
+
+    def verify(prop, ok, detail, actual):
+        counts[prop] = counts.get(prop, 0) + 1
+        if not ok:
+            failures[prop] = failures.get(prop, 0) + 1
+            examples.setdefault(prop, (word, detail, actual))
+
+    histories = 0
+    for word, rows, facts, live, unspent in small_histories():
+        histories += 1
+        build, pr = rows[-1].build, rows[-1].pr
+        reviews = [r for r in rows if r.kind == "review" and r.build == build]
+        prev = reviews[-1].id if reviews else None
+        manual = replace(Q, pr=pr, prev=prev, design=replace(D, takeover=build))
+        auto = replace(manual, automatic=True)
+        automatic = replace(facts, coordinator=False)
+        for q, observation in ((manual, facts), (auto, automatic)):
+            expected = decide(q, rows, observation)
+            # P1. Same repository and tip, separate PR. Check both ways the
+            # reader can supply the reservation, even when it is unsettled.
+            if len(facts.heads) < 3:
+                for state, outside in product(("pending", "failed", "spent", "held"), (True, False)):
+                    active = state == "pending"
+                    pair = (build if state == "spent" else "else", "tip")
+                    other = work(4, id="other", build="other", pr=99, free_pair=pair,
+                                 active=active, settled=not active,
+                                 hold="owner" if state == "held" else "", design_id=D.id,
+                                 incorporated=None if active else state == "spent")
+                    extra = [] if outside else [other]
+                    observed = replace(observation, prior=(other,)) if outside else observation
+                    actual = decide(q, rows+extra, observed)
+                    verify("P1", actual == expected, (state, outside, expected), actual)
+
+            # P3. Equal digests release the pair and do not charge a step
+            # or affect automatic limits. Keep the declaration of a takeover.
+            for i, row in enumerate(rows):
+                if row.kind == "implement" and row.before == row.after and not row.parents:
+                    reduced = rows[:i]+rows[i+1:]
+                    without = decide(q, reduced, observation)
+                    verify("P3", expected == without, (row.id, without), expected)
+                    if q.automatic and row.coordinator and not unspent:
+                        fresh = replace(REVIEW, id="fresh", build=build, pr=pr, head=build, finding="new")
+                        retry = replace(q, prev=fresh.id)
+                        actual = decide(retry, rows+[fresh], observation)
+                        without = decide(retry, reduced+[fresh], observation)
+                        verify("P3", actual == without, ("fresh", without), actual)
+
+        # P2. Land the latest changed takeover, then vary each side in turn.
+        if len(live) > 1 and not unspent:
+            event = replace(BATCH, pr=pr, head=build, at=50)
+            landed = replace(facts, landings=(*facts.landings, event))
+            for side, other in product(live, repeat=2):
+                if side == other:
+                    continue
+                side_pr = next(r.pr for r in rows if r.build == side)
+                other_pr = next(r.pr for r in rows if r.build == other)
+                q = replace(R, pr=side_pr)
+                expected = decide(q, rows, landed)
+                for step, held in ((0, ""), (1, ""), (0, "owner")):
+                    after = work(step, id="later", pr=other_pr, build=other, head="new",
+                                 admitted=55, end=60, hold=held)
+                    actual = decide(q, rows+[after], landed)
+                    verify("P2", actual == expected, (side, other, step, held, expected), actual)
+
+        if unspent:
+            parent = live[-2]
+            eligible = [r for r in rows if r.build == parent and r.adverse]
+            if eligible:
+                right = eligible[-1].id
+                # P3. The declaration survives a failed takeover but cannot
+                # authorize an automatic first change.
+                actual = decide(replace(auto, prev=right), rows, automatic)
+                verify("P3", actual.code == "round_needs:coordinator", "idle takeover", actual)
+                # P4. A citation on the destination must not select its head.
+                for repeat in ((), (parent,)):
+                    for citation in (None, right, *(r.id for r in reviews)):
+                        q = replace(manual, prev=citation, supersedes=repeat)
+                        actual = decide(q, rows, facts)
+                        ok = actual.step == 3 if citation in (None, right) else (
+                            actual.code == "round_needs:finding" and actual.block == right)
+                        verify("P4", ok, (citation, right), actual)
+
+        # P5. Exercise each position in the live chain, including a cited
+        # approval with no independent PR or root link on the new request.
+        for i, row in enumerate(rows):
+            if row.build not in live:
+                continue
+            held = rows.copy()
+            held[i] = replace(row, hold="unreadable")
+            queries = [replace(R, pr=pr)]
+            if row.verdict == "approve" and row.build == build:
+                queries.append(replace(R, prev=row.id))
+            for q in queries:
+                actual = decide(q, held, facts)
+                verify("P5", actual.code == "held" and actual.block == row.id, (row.id, q.pr), actual)
+
+    print(f"{histories} histories, checks {counts}, failures {failures}")
+    assert histories == 1594
+    assert set(counts) == {"P1", "P2", "P3", "P4", "P5"}
+    assert not examples, "\n".join(f"{p} {examples[p]}" for p in sorted(examples))
+
+
+def test_replay_reads_prior_pairs_only_for_requested_pr(tmp_path, monkeypatch):
+    from scripts.replay_lineage_rule import History
+
+    h = History(tmp_path, "main", 200, repo="repo")
+    monkeypatch.setattr(h.git, "tip", lambda *_: "tip")
+    for pr in (41, 99):
+        tid = f"merge-{pr}"
+        h.decisions[tid] = Decision(step=3, build=tid, free_pair=("old", "tip"))
+        h.add({"task_id": tid, "task_type": "implement", "created_at": 10,
+               "context": {"repo": "repo", "risk_tier": 2, "pr_number": pr}}, True)
+    reads = []
+
+    def observe(record, at):
+        reads.append(record["task_id"])
+        return work(id=record["task_id"], build=record["build"], pr=record["context"]["pr_number"])
+
+    monkeypatch.setattr(h, "row", observe)
+    for pr in (41, 99):
+        reads.clear()
+        h.evaluate({"task_id": "follow", "context": {"repo": "repo", "risk_tier": 2,
+                    "pr_number": pr}}, 100, False)
+        assert reads == [f"merge-{pr}"]
+
+
+def test_replay_after_landing_counts_only_the_requested_side(tmp_path):
+    from scripts.replay_lineage_rule import History
+
+    h = History(tmp_path, "main", 200, repo="repo", landings=finish().landings)
+
+    def add(tid, pr, at, decision):
+        h.decisions[tid] = decision
+        h.deltas[tid] = ("a", "b")
+        h.add({"task_id": tid, "task_type": "implement", "created_at": at,
+               "context": {"repo": "repo", "risk_tier": 2, "pr_number": pr, "result_commit": "h"},
+               "dispatch_agent": "codex", "automatic": False, "status": "completed",
+               "result_posted_at": at+1, "status_changed_at": at+1}, True)
+
+    add("root", 41, 10, Decision(step=0, build="root"))
+    add("second", 42, 20, Decision(step=3, build="second", parents=("root",)))
+    add("later", 41, 60, Decision(step=1, build="root"))
+    payload = {"task_id": "follow", "context": {"repo": "repo", "risk_tier": 2, "pr_number": 42}}
+    assert h.evaluate(payload, 100, False) == (True, "step 0", 0)
+    h.deltas["later"] = ("a", None)
+    assert h.evaluate(payload, 100, False) == (True, "step 0", 0)
+    payload["context"]["pr_number"] = 41
+    assert h.evaluate(payload, 100, False)[0] is None
+
+
+def test_no_work_does_not_return_admitted_coverage():
+    grant = work(3, coordinator=True)
+    review = replace(REVIEW, finding="cause")
+    attempt = work(4, after="a", start_head="h", automatic=True, coverage=grant.id, prev=review.id)
+    rows = history(2)[:-1]+[grant, review, attempt]
+    check(replace(Q, automatic=True), rows, "round_needs:coordinator", replace(F, coordinator=False))

@@ -94,6 +94,10 @@ class Row:
     free_pair: tuple[str, str] | None = None
     incorporated: bool | None = None
 
+    @property
+    def no_work(self) -> bool:
+        return self.settled and not self.active and bool(self.before) and self.before == self.after
+
 
 @dataclass(frozen=True)
 class Landing:
@@ -186,21 +190,24 @@ def periods(rows, f):
             successor = any(r.build in a.parents and a.build not in finished
                             and (a.admitted is None or a.admitted <= x.at) for a in rows)
             if r.build in earlier and not successor:
-                chain = ancestors(r.build, earlier) | {r.build}
+                chain = linked_builds({r.build}, earlier)
                 finished.update(chain)
                 reset.update(dict.fromkeys(chain, x.at))
     parents = {r.build: r.parents for r in rows if r.parents and r.build not in finished}
     return reset, parents
 
 
-def ancestors(build, parents):
-    seen, todo = set(), [build]
-    while todo:
-        for parent in parents.get(todo.pop(), ()):
-            if parent not in seen:
-                seen.add(parent)
-                todo.append(parent)
-    return seen
+def linked_builds(seeds, parents, *, both_ways=False):
+    """Follow active declarations to predecessors, or throughout the chain for shared guards."""
+    members = set(seeds)
+    while True:
+        size = len(members)
+        for build, links in parents.items():
+            if build in members or (both_ways and members.intersection(links)):
+                members.add(build)
+                members.update(links)
+        if len(members) == size:
+            return members
 
 
 def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
@@ -299,14 +306,16 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         winners = [r for r in reviews if r.end == last]
         return winners[0] if len(winners) == 1 else None
 
-    prior = [r for r in work + list(f.prior) if r.id != q.id and r.repo == q.repo]
-    reserved = [r for r in prior if r.active or not r.settled or not r.before or r.before != r.after
-                or not (r.start_head and r.start_head == r.head == f.head)]
-    used = {r.prev for r in reserved if r.prev}
+    # A cited assessment stays reserved even when its successor split off.
+    owners = [r for r in work + list(f.prior) if r.id != q.id and r.repo == q.repo]
+    reservations = [r for r in owners
+                    if not (r.no_work and r.start_head and r.start_head == r.head == f.head)]
+    used = {r.prev for r in reservations if r.prev}
     assessment = previous and previous.kind in ("review", "test")
     approved = assessment and previous.pr and previous.verdict == "approve" and not previous.adverse
-    split = (approved and not (pr or q.root or q.supersedes or f.joined) and f.independent
-             and q.prev not in used and latest({previous.build}, f.earlier_head) == previous)
+    split = (approved and not previous.hold and f.independent
+             and not (pr or q.root or q.supersedes or f.joined) and q.prev not in used
+             and latest({previous.build}, f.earlier_head) == previous)
     parent_review = assessment and (previous.build in targets or
                                     any(previous.build in parents.get(b, ()) for b in links))
     if previous and previous.kind != "design" and not (parent_review or split):
@@ -315,19 +324,16 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         return conflict(" / ".join(sorted(links)))
     root = next(iter(links), q.id)
     if links and targets:
-        if not targets <= ancestors(root, parents):
+        if root in targets or not targets <= linked_builds({root}, parents):
             return conflict("supersedes")
         targets.clear()
-    if len(targets) > 1 and len(targets - set(f.joined)) > 1:
+    if len(targets - set(f.joined)) > 1:
         return conflict("supersedes")
     declared = tuple(sorted(targets))
-    selected = links | targets | set(f.joined)
-    while True:
-        chain = [r for r in local if r.build in selected or selected.intersection(r.parents)]
-        expanded = selected | {r.build for r in chain} | {p for r in chain for p in r.parents}
-        if expanded == selected:
-            break
-        selected = expanded
+    selected = linked_builds(links | targets | set(f.joined), parents, both_ways=True)
+    chain = [r for r in local if r.build in selected]
+    prior = [r for r in owners if r.build in selected or (pr and r.pr == pr)]
+    reserved = [r for r in reservations if r.build in selected]
     if selected - builds:
         return conflict(min(selected - builds), stored=True)
     closed = {p for b in selected for p in parents.get(b, ())}
@@ -362,7 +368,7 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         return refuse("takeovers_spent", "supersedes", TAKEOVERS)
     if root in closed or targets & closed:
         return conflict("closed predecessor")
-    current, writers, spent = [], [], []
+    writers, spent = [], []
     legacy, originals = {}, {}
     rounds = 0
     for r in implementations:
@@ -371,8 +377,9 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
             continue
         if r.end is None and (f.joined or not takeover and r.build not in closed):
             return evidence(r)
-        changed = r.before != r.after
-        charged = changed and not original and r.step != 0
+        if r.no_work:
+            continue
+        charged = not original and r.step != 0
         if charged and r.build not in closed:
             writers.append(r)
         if r.end is None or r.end < reset.get(r.build, 0):
@@ -380,14 +387,12 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         rounds += charged
         if takeover or r.build in closed:
             continue
-        if r.build == root:
-            current.append(r)
-        if changed:
-            spent.append(r)
-            if r.step is None:
-                legacy[r.build] = min(6, legacy.get(r.build, 0) + int(not original))
+        spent.append(r)
+        if r.step is None:
+            legacy[r.build] = min(6, legacy.get(r.build, 0) + int(not original))
     highest = max([r.step for r in spent if r.step is not None] + list(legacy.values()), default=-1)
-    retry = root in parents and not any(r.build == root for r in spent)
+    current = [r for r in spent if r.build == root]
+    retry = root in parents and not current
     if parent_review and not (retry or takeover):
         return conflict(previous.id)
     first = takeover or retry
@@ -399,7 +404,7 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
             and approved and previous.pr == pr and q.prev not in used
             and latest({root}, f.head) == previous and any(r.pr == pr and r.build == root for r in work))
     for r in prior:
-        if not r.free_pair or r.settled and not r.active and r.before and r.before == r.after:
+        if not r.free_pair or r.no_work:
             continue
         if free and r.free_pair[1] == f.base and (not r.after or not r.head or r.incorporated is None):
             return evidence(r)
@@ -425,17 +430,16 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
     if q.automatic:
         if f.automatic_guard:
             return need(f.automatic_guard, "Correct the automatic fix prerequisite and repost")
-        grant = next((r for r in reversed(current) if r.coordinator and not r.automatic
-                      and r.step and (r.admitted or 0) >= reset.get(root, 0)), None)
         used_grants = {r.coverage for r in prior}
         automatic_count = 1
         for row in reversed(current):
-            if row == grant:
+            if (row.coordinator and not row.automatic and row.step
+                    and (row.admitted or 0) >= reset.get(root, 0)):
+                if (not first and automatic_count == 1 and row.id not in used_grants
+                        and (not own or own.coverage == row.id)):
+                    coverage = row.id
                 break
             automatic_count += row.automatic
-        if (grant and automatic_count == 1 and grant.id not in used_grants
-                and (not own or own.coverage == grant.id)):
-            coverage = grant.id
         ceiling = min(f.limits, default=2)
         if automatic_count > ceiling or (not coverage and step > min(2, ceiling)):
             return need("coordinator", "Review the attached assessment and submit the correction")
@@ -446,7 +450,8 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
                        "from this project's coordinator session", "project coordinator")
     head = f.head
     if first:
-        target = previous.build if assessment else min(review_builds)
+        cited = assessment and previous.build in review_builds
+        target = previous.build if cited else min(review_builds)
         head = heads.get(target, (f.head if len(review_builds) == 1 else None,))[0]
     newest = previous if free else latest(review_builds, head, True)
     review = newest.id if newest and retry and not q.prev else q.prev
@@ -469,7 +474,7 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
     finding = newest.finding if coverage and newest else q.finding
     if coverage and not finding:
         return need("finding", "Supply what failed and why")
-    repeated = [r for r in reserved if r in implementations and finding and finding == r.finding]
+    repeated = [r for r in reserved if finding and finding == r.finding]
     if step == 4 and any(r.step == 3 and r in spent for r in repeated):
         step = 5
     elif repeated:

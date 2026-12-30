@@ -23,7 +23,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from agent_crew.lineage import Facts, Landing, Request, Row, decide, digest, periods
+from agent_crew.lineage import (
+    Facts,
+    Landing,
+    Request,
+    Row,
+    decide,
+    digest,
+    linked_builds,
+    periods,
+)
 from agent_crew.lineage_human_gate import (
     _is_cleared_human_gate_state,
     _is_live_human_gate_state,
@@ -360,7 +369,7 @@ class History:
             if decision and decision.code not in ("lineage_conflict", "unknown_reference"):
                 build, parents = decision.build, decision.parents
                 if decision.free_pair:
-                    self.pairs[decision.free_pair[1]].append(tid)
+                    self.pairs[repo, pr, decision.free_pair[1]].append(tid)
             if parents and in_window:
                 self.takeovers[tid] = set(parents)
             if prev:
@@ -469,7 +478,8 @@ class History:
                          key=lambda r: (r.get("created_at", 0), r["task_id"]))
         rows = [self.row(r, at) for r in records]
         previous = next((r for r in rows if r.id == q.prev), None)
-        approved = previous and previous.kind == "review" and previous.verdict == "approve"
+        approved = (previous and previous.kind == "review" and previous.verdict == "approve"
+                    and not previous.hold)
         head = x.get("admission_head_sha") if stored else None
         base = self.git.tip(self.default, at)
         heads, branches = {}, {}
@@ -487,7 +497,7 @@ class History:
         elif approved and not (q.root or q.supersedes):
             independent = self.git.independent(payload.get("branch"), head,
                                                branches.get(previous.build), earlier, base)
-        extras = set(self.reservations[q.prev]) | set(self.pairs[base])
+        extras = set(self.reservations[q.prev]) | set(self.pairs[q.repo, pr, base])
         prior = tuple(self.row(self.ids[tid], at) for tid in extras if self.ids[tid]["build"] not in builds)
         # A server-stamped head is not proof that the PR was open. Only
         # trusted admission observations may establish that state.
@@ -509,7 +519,12 @@ class History:
             self.decisions[q.id] = answer
             if q.automatic and previous:
                 payload["finding"] = previous.finding
-        reset, _ = periods([r for r in rows if r.kind == "implement"], facts)
+        reset, parents = periods([r for r in rows if r.kind == "implement"], facts)
+        # Raw edges are needed for validation, but a finished chain no longer
+        # shares a round total or depends on the other side's later evidence.
+        selected = linked_builds(answer.parents or (answer.build,), parents, both_ways=True)
+        rows = [r for r in rows if r.build in selected]
+        records = [r for r in records if r["build"] in selected]
         rounds = sum(r.kind == "implement" and not r.free_pair and r.before != r.after
                      and r.end is not None and r.end >= reset.get(r.build, 0) and
                      (r.id != self.first_impl[r.build] or bool(r.parents)) for r in rows)
