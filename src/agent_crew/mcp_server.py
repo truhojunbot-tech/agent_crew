@@ -360,7 +360,7 @@ def build_mcp_server(
         # transport, because a guard on one transport is a guard an agent walks
         # around by changing how it reports (#123 exists for this reason).
         _task_ctx = queue.get_task_context(task_id)
-        result, mismatch = hold_mismatched_pr_result(task_id, result, _task_ctx)
+        result, mismatch = hold_mismatched_pr_result(task_id, result, _task_ctx, queue)
         _artifact_held = None
         _task = queue.get_task(task_id)
         # #1025: same discuss worktree capture as the HTTP transport.
@@ -410,7 +410,8 @@ def build_mcp_server(
                 validate_review=True,
                 # #1050: the worker-facing entry point.
                 worker_entry=True)
-            capture_result_best_effort(queue.db_path, task_id, result)
+            capture_result_best_effort(queue.db_path, task_id, result,
+                                       own_project=queue.queue_project)
         except RebaseRestoreError as exc:
             return {"acknowledged": False, "error": str(exc)}
         except AdmissionRefused as exc:

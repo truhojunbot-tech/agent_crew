@@ -111,8 +111,12 @@ def test_payload_fetch_happens_after_bounded_rowid_selection(store, query):
         store._candidates(db, SCOPE, query)
     ranked = [sql for sql in statements if sql.startswith("SELECT") and "ORDER BY" in sql]
     assert ranked
-    assert all(sql.startswith("SELECT m.rowid FROM ") for sql in ranked)
-    assert all("LIMIT 96" in sql for sql in ranked)
+    # #1485: the recent read is a lazy index walk per scope; its merge stops at
+    # the limit (test_issue_1485_candidate_scope_index), so only FTS has LIMIT.
+    walks = [sql for sql in ranked if sql.startswith("SELECT m.created,m.rowid,CASE")]
+    fts = [sql for sql in ranked if sql not in walks]
+    assert walks and bool(fts) == bool(query)
+    assert all(sql.startswith("SELECT m.rowid FROM ") and "LIMIT 96" in sql for sql in fts)
     assert any("WHERE rowid IN (" in sql for sql in statements)
 
 

@@ -454,9 +454,10 @@ def round_pool(task_type: object, agent: object) -> Optional[str]:
 # ── #1047: Quota per-task pool grants ─────────────────────────────────────
 #
 # Under a hold Quota can let one named task (and optionally its auto fix
-# rounds) run anyway. Quota owns and atomically writes the grants file; the
-# crew only reads it. Fail closed: anything but a valid, matching, unexpired,
-# under-cap entry leaves the hold in force.
+# rounds), or every row of the listed ``issues`` (#1506), run anyway. Quota
+# owns and atomically writes the grants file; the crew only reads it. Fail
+# closed: anything but a valid, matching, unexpired, under-cap entry leaves
+# the hold in force.
 
 POOL_GRANTS_ENV = "AGENT_CREW_POOL_GRANTS_PATH"
 DEFAULT_POOL_GRANTS_PATH = "~/alfred/quota/pool_grants.json"
@@ -473,10 +474,27 @@ def _nonempty_str(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+_ISSUE_REF_RE = re.compile(r"[^\s/#]+/[^\s/#]+#[1-9][0-9]*")
+
+
+def issue_ref(repo: object, number: Optional[int]) -> Optional[str]:
+    """``owner/repo#N`` (lower case) as grants list it, else ``None`` (#1506)."""
+    if not _nonempty_str(repo) or number is None:
+        return None
+    ref = f"{str(repo).strip()}#{number}".lower()
+    return ref if _ISSUE_REF_RE.fullmatch(ref) else None
+
+
 def _valid_grant(entry: object) -> Optional[dict]:
     if not isinstance(entry, dict):
         return None
-    for key in ("grant_id", "authority_ref", "project", "task_id"):
+    issues = entry.get("issues", [])
+    if not isinstance(issues, list) or not all(
+            isinstance(ref, str) and _ISSUE_REF_RE.fullmatch(ref.strip()) for ref in issues):
+        return None
+    # An issue grant (#1506) may omit the row fields; present ones must be valid.
+    issue_only = bool(issues) and "task_id" not in entry
+    for key in ("grant_id", "authority_ref", "project", *(() if issue_only else ("task_id",))):
         if not _nonempty_str(entry.get(key)):
             return None
     if entry.get("pool") not in POOLS:
@@ -488,13 +506,16 @@ def _valid_grant(entry: object) -> Optional[dict]:
     cap = entry.get("max_dispatches")
     if isinstance(cap, bool) or not isinstance(cap, int) or cap < 0:
         return None
-    if not isinstance(entry.get("include_lineage"), bool):
+    include_lineage = entry.get("include_lineage", False if issue_only else None)
+    if not isinstance(include_lineage, bool):
         return None
     return {"grant_id": entry["grant_id"].strip(),
             "authority_ref": entry["authority_ref"].strip(),
-            "project": entry["project"].strip().lower(), "task_id": entry["task_id"].strip(),
+            "project": entry["project"].strip().lower(),
+            "task_id": None if issue_only else entry["task_id"].strip(),
+            "issues": [ref.strip().lower() for ref in issues],
             "pool": entry["pool"], "expires_at": float(expires), "max_dispatches": cap,
-            "include_lineage": entry["include_lineage"]}
+            "include_lineage": include_lineage}
 
 
 def load_pool_grants(path: Optional[str] = None) -> list:
@@ -523,12 +544,14 @@ def grant_may_apply(signal: dict) -> bool:
 
 
 def match_pool_grant(grants: list, *, project: object, pool: str, task_id: str,
-                     lineage_root: Optional[str], uses, now: Optional[float] = None
-                     ) -> Optional[dict]:
+                     lineage_root: Optional[str], uses, now: Optional[float] = None,
+                     issue_ref: Optional[str] = None) -> Optional[dict]:
     """The first grant that lets this round through, else ``None``.
 
     ``project`` must be the trusted server identity, never ``task.project``.
     ``uses(grant_id)`` returns the ``pool_grant_used`` count so far.
+    ``issue_ref`` names the row's own repo and issue; a grant listing it in
+    ``issues`` covers every lineage of that issue (#1506).
     """
     if not _nonempty_str(project):
         return None
@@ -539,7 +562,8 @@ def match_pool_grant(grants: list, *, project: object, pool: str, task_id: str,
             continue
         if not (grant["task_id"] == task_id
                 or (grant["include_lineage"] and lineage_root
-                    and grant["task_id"] == lineage_root)):
+                    and grant["task_id"] == lineage_root)
+                or (issue_ref and issue_ref in grant["issues"])):
             continue
         if grant["expires_at"] <= now:
             continue

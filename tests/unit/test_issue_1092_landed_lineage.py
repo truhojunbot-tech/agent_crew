@@ -28,6 +28,8 @@ import json
 import sqlite3
 import subprocess
 import time
+from dataclasses import asdict
+from datetime import datetime, timezone
 
 import pytest
 
@@ -37,10 +39,15 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
 
 from tests.unit.test_issue_1081cr_lineage_admission import (  # noqa: F401
-    RCA, REPO, bind_intent, denied, exhausted, extra, finish, q, refuse, review, task,
+    RCA, REPO, bind_intent, denied, design, exhausted, extra, finish, q as q, refuse, review,
+    signed_queue, task,
 )
-from tests.unit.test_issue_1194_lock_hold_r2 import begins, trace  # noqa: F401
+from tests.unit.test_issue_1194_lock_hold_r2 import begins, trace as trace
 from tests.unit.test_issue_1216_rev3 import intent
+from tests.unit.test_issue_1216_supersede_rca_gate import corrective
+from tests.unit.test_issue_1515_design_rebuild_round import (
+    MERGE, chain, gh as gh, pull, rebuild,
+)
 
 
 ATHENA_REPO = 'truhojunbot-tech/athena'
@@ -126,7 +133,16 @@ def _new_root(name='impl-new-root', *, repo=ATHENA_REPO, issue=UMBRELLA_ISSUE, *
     return _athena_task(name, repo=repo, issue=issue, pr_number=None, **context)
 
 
-def _mock_pr_metadata(monkeypatch, records):
+def _mock_target_landing(monkeypatch, ancestors=()):
+    # The synthetic review rounds in _live_lineage precede HEAD_A.
+    graph = {(f'{prefix}{i:039x}', HEAD_A) for prefix in ('0', '1') for i in range(3)}
+    graph.update(ancestors)
+    monkeypatch.setattr(github, 'commit_contains', lambda repo, head, base: (base, head) in graph)
+    monkeypatch.setattr(github, 'landing_base_tip', lambda *_: SQUASH_SHA)
+    monkeypatch.setattr(github, 'verified_landing_at', lambda repo, pr, meta, *_: meta['merged_at'])
+
+
+def _mock_pr_metadata(monkeypatch, records, *, ancestors=()):
     calls = []
 
     def fake_pr_landing_metadata(pr_number, repo=None, timeout=20.0, cwd=None):
@@ -137,7 +153,205 @@ def _mock_pr_metadata(monkeypatch, records):
         return value
 
     monkeypatch.setattr(github, 'pr_landing_metadata', fake_pr_landing_metadata)
+    _mock_target_landing(monkeypatch, ancestors)
     return calls
+
+
+@pytest.fixture
+def rollback_journal(monkeypatch):
+    # Shared queues where WAL sidecars cannot carry the DB's ACL (#1410).
+    monkeypatch.setattr('agent_crew.queue._wal_sidecars_shareable', lambda path: False)
+
+
+@pytest.mark.parametrize('case, refusal', [
+    ('athena-618-x1', None),
+    ('open', 'nonretroactive_lineage'),
+    ('closed', 'nonretroactive_lineage'),
+    ('unknown', 'nonretroactive_lineage'),
+    ('unverified', 'nonretroactive_lineage'),
+    ('other-base', 'nonretroactive_lineage'),
+    ('cold-fallback', 'nonretroactive_lineage'),
+    ('conflicting-pr', 'nonretroactive_lineage'),
+    ('same-pr', 'nonretroactive_lineage'),
+    ('old-after-landing', 'nonretroactive_lineage'),
+    ('repo', 'conflicting_lineage_repo'),
+    ('issue', 'conflicting_lineage_issue'),
+    ('held', 'owner_gate'),
+    ('capability', 'excluded_or_unknown_capability'),
+    ('inherited', 'extra_rounds_exhausted'),
+    ('spent', 'extra_rounds_exhausted'),
+    ('corrective', None),
+    ('design', None),
+    ('design-torn-refusal', None),
+    ('design-rebuild', None),
+])
+def test_authority_age_stops_only_at_verified_other_pr(
+        rollback_journal, q, monkeypatch, tmp_path, case, refusal, gh, trace):
+    """Athena #618: the Nov 21 review is the required parent of the Dec 29 build."""
+    landed = datetime(2026, 11, 21, 12, tzinfo=timezone.utc).timestamp()
+    current = datetime(2026, 12, 29, tzinfo=timezone.utc).timestamp()
+    if case == 'design-rebuild':
+        # This grant starts a new branch without a PR. Its design landing is
+        # already verified by the rebuild gate.
+        chain(q)
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET created_at=? WHERE task_id='design-1'", (landed,))
+        assert q.enqueue(rebuild()) == 'rebuild'
+        return
+
+    old_pr = 1754 if case == 'same-pr' else 619
+    root, approval = _live_lineage(q, issue=618, pr_number=old_pr, rounds=0)
+    target = dict(repo=ATHENA_REPO, issue=618, pr_number=1754)
+    q.enqueue(_athena_task('build', prev_task_id=approval, **target))
+
+    def refused_review(parent, name):
+        _complete(q, parent, pr_number=1754)
+        q.enqueue(_athena_task(name, 'review', prev_task_id=parent, **target))
+        _complete(q, name, pr_number=1754, verdict='request_changes')
+        refuse(q, name)
+
+    def grant(request):
+        request.context.update(target)
+        request.context['technical_extra_round']['issue'] = f'{ATHENA_REPO}#618'
+        return request
+
+    refused_review('build', 'review')
+    request = grant(extra('x1'))
+    is_design = case in ('design', 'design-torn-refusal')
+    if is_design or case in ('corrective', 'spent'):
+        q.enqueue(request)
+        refused_review('x1', 'review2')
+        q.enqueue(grant(extra('x2', 'review2', 'c222')))
+        refused_review('x2', 'review3')
+        request = grant(extra('x3', 'review3', 'c333'))
+        if case == 'corrective':
+            request = grant(corrective(model_escalation={'claude': 'claude-fable-5-1'}))
+        if is_design:
+            request = grant(design('third', 'review3'))
+            binding = (ATHENA_REPO, '618', root, 'review3', '333', 'third', '7671297929')
+            q = signed_queue(q, tmp_path, binding=binding)
+
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=?", (current,))
+        conn.executemany("UPDATE tasks SET created_at=?, result_posted_at=?, status_changed_at=? "
+                         "WHERE task_id=?", [(landed - 60, landed - 50, landed - 50, root),
+                                             (landed - 40, landed - 30, landed - 30, approval)])
+        if case == 'old-after-landing':
+            conn.execute("UPDATE tasks SET created_at=? WHERE task_id='build'", (landed + 60,))
+    changes = {
+        'repo': {'repo': REPO}, 'issue': {'issue': 617}, 'held': {'owner_gate': 'HOLD'},
+        'capability': {'capability_tags': ['orders']},
+        'inherited': {'cap_inherited_from': dict(fix_rounds=1, extra_rounds=2, corrective_rounds=0)},
+    }
+    if case in changes:
+        q.patch_context(root, changes[case])
+    q.patch_context(approval, {'pr_state': 'merged', 'landed_at': landed})
+    if case == 'conflicting-pr':
+        q.patch_context(approval, {'pr_number': 620})
+    if case == 'other-base':
+        request.context['base_branch'] = 'release'
+    if case == 'cold-fallback':
+        monkeypatch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
+    if case == 'design-torn-refusal':
+        q.patch_context(root, {'owner_gate': 'HOLD'})
+
+    # Exercise verified_landing_at, including the merge association and pinned base.
+    old = pull(old_pr, HEAD_A, 'agent/618', merged=case not in ('open', 'closed'))
+    if old['merged']:
+        old['merged_at'] = '2026-11-21T12:00:00Z'
+    if case == 'closed':
+        old['state'] = 'closed'
+    if case != 'unknown':
+        gh[f'repos/{ATHENA_REPO}/pulls/{old_pr}'] = old
+    if case != 'unverified':
+        gh[f'repos/{ATHENA_REPO}/commits/{MERGE}/pulls'] = [old]
+    calls = []
+    metadata = github.pr_landing_metadata
+
+    def read(pr, repo, **kwargs):
+        calls.append((repo, pr, trace.write_open()))
+        if is_design and len(calls) == 1:
+            # A writer can commit during the CLI lookup. The refreshed
+            # decision must reuse this verified landing.
+            with sqlite3.connect(q.db_path, timeout=0) as other:
+                if case == 'design-torn-refusal':
+                    # The unlocked pass still sees HOLD in its parsed rows.
+                    other.execute("UPDATE tasks SET context=json_remove(context, '$.owner_gate') "
+                                  "WHERE task_id=?", (root,))
+                else:
+                    other.execute("INSERT INTO task_exec_events (task_id, event, at, fields) "
+                                  "VALUES ('elsewhere', 'probe', 0, '{}')")
+        return metadata(pr, repo=repo, **kwargs)
+
+    monkeypatch.setattr(github, 'pr_landing_metadata', read)
+    if is_design:
+        from agent_crew.design_decision_id import main
+        path = tmp_path / 'request.json'
+        path.write_text(json.dumps(asdict(request)))
+        trace.statements.clear()
+        main([str(q.db_path), str(path)])
+        assert calls == [(ATHENA_REPO, 619, False)]
+        assert 'BEGIN' in trace.statements
+    if refusal:
+        denied(q, request, refusal)
+    else:
+        assert q.enqueue(request) == request.task_id
+    if case == 'athena-618-x1':
+        assert calls == [(ATHENA_REPO, 619, False)]
+    if case in ('same-pr', 'cold-fallback', 'old-after-landing', 'conflicting-pr'):
+        assert calls == []
+
+
+@pytest.mark.parametrize('history, parents, destination, allowed', [
+    pytest.param([('root', 100, 20, None), ('build', 100, 40, 'root'),
+                  ('sibling', 200, 41, 'root')], ['build'], 100, False, id='merged-sibling'),
+    pytest.param([('prior', 619, 21, None), ('build', 1754, 22, 'prior'),
+                  ('sibling', 1800, 40, 'prior')], ['build'], 1754, False, id='sibling-after-landing'),
+    pytest.param([('root', 1754, 20, None), ('child', 619, 21, 'root')],
+                 ['root'], 1754, False, id='merged-child'),
+    pytest.param([('root', 1754, 20, None), ('mid', 620, 40, 'root')],
+                 ['mid'], 1754, False, id='return-to-old-pr'),
+    pytest.param([('z-approval', 619, 21, None), ('a-build', 1754, 21, 'z-approval')],
+                 ['a-build'], 1754, False, id='tied-child'),
+    pytest.param([('prior', 619, 21, None), ('post619', 619, 22, 'prior')],
+                 ['post619'], 1754, False, id='after-merge'),
+    pytest.param([('root', 100, 20, None), ('child', 619, 21, 'root')],
+                 ['root'], 1754, False, id='child-of-unmerged-ancestor'),
+    pytest.param([('root', 100, 20, None), ('left', 619, 21, 'root'),
+                  ('right', 101, 20, 'root')], ['left', 'right'], 1754, False, id='uncovered-parent'),
+    pytest.param([('root', 100, 20, None), ('left', 619, 21, 'root'),
+                  ('right', 620, 40, 'root')], ['left', 'right'], 1754, True, id='both-landed'),
+    pytest.param([('root', 100, 20, None), ('at-merge', 619, 21, 'root')],
+                 ['at-merge'], 1754, True, id='exact-merge-time'),
+])
+def test_age_requires_a_landing_on_each_parent_path(
+        q, monkeypatch, history, parents, destination, allowed):
+    """Days count from Nov 1. Only 619 (Nov 21) and the December side PRs landed."""
+    def day(n):
+        return datetime(2026, 11, 1, tzinfo=timezone.utc).timestamp() + (n - 1) * 86400
+
+    for name, pr, _, parent in history:
+        links = {'prev_task_id': parent} if parent else {}
+        q.enqueue(task(name, pr_number=pr, **links))
+        _complete(q, name, pr_number=pr)
+    links = dict(zip(('prev_task_id', 'parent_task_id'), parents))
+    q.enqueue(task('review', 'review', pr_number=destination, **links))
+    _complete(q, 'review', pr_number=destination, verdict='request_changes')
+    refuse(q, 'review')
+    with q._connect() as conn:
+        conn.executemany('UPDATE tasks SET created_at=? WHERE task_id=?',
+                         [(day(created), name) for name, _, created, _ in history])
+    calls = _mock_pr_metadata(monkeypatch, {
+        (REPO, pr): _merged(merged_at=day(21 if pr == 619 else 42))
+        for pr in (619, 620, 200, 1800)
+    })
+    request = extra('x1', pr_number=destination)
+    if allowed:
+        assert q.enqueue(request) == 'x1'
+        assert {number for _, number in calls} == {pr for _, pr, _, _ in history if pr != 100}
+    else:
+        denied(q, request, 'nonretroactive_lineage')
+    assert all(number not in (200, 1800, destination) for _, number in calls)
 
 
 # ── PR metadata helper unit tests (squash merge source head, fail-closed) ─────
@@ -427,6 +641,7 @@ def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeyp
     q.enqueue(task('root'))
     review(q, 'root', 'review', verdict='request_changes')
     refuse(q, 'review')
+    q.patch_context('review', {'reviewed_sha': '0' * 40})
     # Extra round admitted on L1, then merged.
     assert q.enqueue(extra('extra1', parent='review', finding='c7207904048')) == 'extra1'
     if cancelled:
@@ -438,10 +653,12 @@ def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeyp
     intent(q, 'l1-intent', ['root'])
     calls = _mock_pr_metadata(monkeypatch, {(REPO, 1090): _merged(HEAD_A)})
 
-    # 1. Bound via prev_task_id (omitting pr_number) still hits L1's durable refusal.
+    # 1. Bound via prev_task_id (omitting pr_number) still hits L1's durable refusal,
+    # unless that parent is the PR's later approval (sibling-build rule, below).
     bound_prev = task('bound-prev', prev_task_id='rev2')
     bound_prev.context.pop('pr_number')
-    denied(q, bound_prev, 'fix_budget_exhausted')
+    if cancelled:
+        denied(q, bound_prev, 'fix_budget_exhausted')
 
     # 2. Bound via lineage_root_task_id (omitting prev_task_id & pr_number) still hits L1's cap.
     bound_root = task('bound-root', lineage_root_task_id='root')
@@ -467,6 +684,8 @@ def test_3e_bound_requests_to_landed_lineage_keep_durable_cap_history(q, monkeyp
     fresh.context.pop('pr_number')
     assert q.enqueue(fresh) == 'fresh-root-after-land'
     assert calls == [(REPO, 1090)]
+    if not cancelled:
+        assert q.enqueue(bound_prev) == 'bound-prev'
 
 
 def test_3e_bound_requests_to_landed_lineage_keep_legacy_cap_receipts(q, monkeypatch):
@@ -486,11 +705,7 @@ def test_3e_bound_requests_to_landed_lineage_keep_legacy_cap_receipts(q, monkeyp
     intent(q, 'legacy-intent', ['root'])
     _mock_pr_metadata(monkeypatch, {(REPO, 1090): _merged(HEAD_A)})
 
-    # Bound via prev_task_id, lineage_root_task_id, same PR, and work_intent all stay refused.
-    bound_prev = task('legacy-bound-prev', prev_task_id='rev2')
-    bound_prev.context.pop('pr_number')
-    denied(q, bound_prev, 'fix_budget_exhausted')
-
+    # Bound via lineage_root_task_id, same PR, and work_intent all stay refused.
     bound_root = task('legacy-bound-root', lineage_root_task_id='root')
     bound_root.context.pop('pr_number')
     denied(q, bound_root, 'fix_budget_exhausted')
@@ -505,6 +720,11 @@ def test_3e_bound_requests_to_landed_lineage_keep_legacy_cap_receipts(q, monkeyp
     fresh = task('legacy-fresh-root')
     fresh.context.pop('pr_number')
     assert q.enqueue(fresh) == 'legacy-fresh-root'
+
+    # A row whose parent is the PR's later approval no longer owes the old refusal.
+    bound_prev = task('legacy-bound-prev', prev_task_id='rev2')
+    bound_prev.context.pop('pr_number')
+    assert q.enqueue(bound_prev) == 'legacy-bound-prev'
 
 
 def test_owner_gate_canary_hold_on_landed_lineage_still_refuses_new_root(q, monkeypatch):
@@ -756,7 +976,7 @@ def test_f2_multi_pr_same_root_older_closed_newer_merged_after_approve_is_landed
     calls = _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _closed(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
     assert q.enqueue(_new_root('after-pr2-merged')) == 'after-pr2-merged'
     assert calls == [(ATHENA_REPO, 1299)]
 
@@ -802,7 +1022,7 @@ def test_f2_superseding_root_reversed_completion_order_refuses(q, monkeypatch):
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _closed(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B, merged_at=50.0),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
     denied(q, _new_root('super-earlier-result-refused'), 'UNKNOWN_LINEAGE:work_intent_unresolved')
 
 
@@ -829,7 +1049,8 @@ def _approved_successor(q):
 @pytest.mark.parametrize('merged_at', [35, 40, 50])
 def test_successor_merge_must_follow_approval(q, monkeypatch, merged_at):
     _approved_successor(q)
-    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, merged_at)})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, merged_at)},
+                              ancestors={(HEAD_A, HEAD_B)})
     if merged_at > 40:
         assert q.enqueue(_new_root('after-approval')) == 'after-approval'
     else:
@@ -852,7 +1073,8 @@ def test_successor_requires_each_declared_predecessor_pr(q, monkeypatch, prs, va
     ctx['cap_inherited_from']['pr_numbers'] = prs
     with q._connect() as conn:
         conn.execute("UPDATE tasks SET context=? WHERE task_id='super-root'", (json.dumps(ctx),))
-    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, 50)})
+    calls = _mock_pr_metadata(monkeypatch, {(ATHENA_REPO, 1299): _merged(HEAD_B, 50)},
+                              ancestors={(HEAD_A, HEAD_B)})
     if valid:
         assert q.enqueue(_new_root('valid-pr')) == 'valid-pr'
         assert calls == [(ATHENA_REPO, 1299)]
@@ -901,7 +1123,7 @@ def test_f2_superseding_root_older_failed_newer_merged_after_approve_is_landed(q
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _closed(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
     # A request bound to the superseding lineage (by prev_task_id or same PR) still does
     # NOT take the unbound new-root exception.
     denied(q, _new_root('bound-to-super-prev', prev_task_id='super-approve'),
@@ -918,7 +1140,7 @@ def test_f2_unresolved_member_or_contradictory_supersession_binding_fails_closed
     _mock_pr_metadata(monkeypatch, {
         (ATHENA_REPO, 1298): _merged(HEAD_A),
         (ATHENA_REPO, 1299): _merged(HEAD_B),
-    })
+    }, ancestors={(HEAD_A, HEAD_B)})
 
     # 1. Unresolved/malformed child attached to l1-root taints l1-root.
     with q._connect() as conn:
@@ -1058,6 +1280,7 @@ def test_pr_metadata_lookup_runs_outside_write_lock_even_on_refresh(
         observed.append((repo, int(pr_number), trace.write_open()))
         return _merged(HEAD_A)
 
+    _mock_target_landing(monkeypatch)
     monkeypatch.setattr(github, 'pr_landing_metadata', guarded_pr_metadata)
 
     # 1. Normal path: lookup runs before BEGIN IMMEDIATE, never inside it.

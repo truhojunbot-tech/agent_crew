@@ -167,8 +167,8 @@ def test_lifespan_only_starts_valid_schedule(tmp_path, monkeypatch, caplog, mode
     started = threading.Event()
     calls = []
 
-    async def periodic(path, interval):
-        calls.append((path, interval))
+    async def periodic(path, interval, *, own_project):
+        calls.append((path, interval, own_project))
         started.set()
         await asyncio.Event().wait()
 
@@ -181,14 +181,14 @@ def test_lifespan_only_starts_valid_schedule(tmp_path, monkeypatch, caplog, mode
                                watchdog_disabled=True, anomaly_disabled=True)):
         if mode == "valid":
             assert started.wait(3)
-    assert calls == ([(config, 60)] if mode == "valid" else [])
+    assert calls == ([(config, 60, "agent_crew")] if mode == "valid" else [])
     assert ("memory ingest schedule configuration invalid" in caplog.text) == (mode == "invalid")
 
 
 def test_periodic_caller_logs_failed_tick_and_retries(monkeypatch, caplog):
     calls = []
 
-    def fail(path):
+    def fail(path, *, own_project, task_stamps):
         calls.append(path)
         raise RuntimeError("ingest failure")
 
@@ -222,14 +222,14 @@ def test_server_merge_refreshes_published_doc_unless_disabled(tmp_path, monkeypa
     monkeypatch.setenv("AGENT_CREW_AUTO_MERGE", "1")
     monkeypatch.setattr(conformance_gate, "_conformance_gate_allows_merge", lambda *a, **kw: True)
     # Only the merge path can deliver the new commit in this test.
-    async def no_tick(*args):
+    async def no_tick(*args, **kwargs):
         pass
 
     monkeypatch.setattr(memory_ingest, "periodic_ingest", no_tick)
     workers = []
     launch = memory_ingest.launch_postmerge_ingest
     monkeypatch.setattr(memory_ingest, "launch_postmerge_ingest",
-                        lambda path: workers.append(launch(path)))
+                        lambda path, **kwargs: workers.append(launch(path, **kwargs)))
     _, calls = _submit_test(tmp_path, monkeypatch, title="add widget",
                             change_type="modify", pr_status="merged" if status == "merged" else "open")
     for worker in workers:

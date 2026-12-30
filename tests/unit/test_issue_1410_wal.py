@@ -103,6 +103,19 @@ def test_read_only_queue_reads_a_wal_db(tmp_db, monkeypatch):
     assert TaskQueue(tmp_db, read_only=True).get_task_status("ro-visible") == "pending"
 
 
+def test_read_only_queue_reopens_without_write_access(tmp_path):
+    db = tmp_path / "tasks #1?.db"
+    TaskQueue(str(db))
+    reader = TaskQueue(str(db), read_only=True)
+    with closing(reader._connect()) as conn:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            conn.execute("CREATE TABLE unexpected (id INTEGER)")
+    db.unlink()
+    with pytest.raises(sqlite3.OperationalError):
+        reader.get_task("p1")
+    assert not db.exists()
+
+
 def test_snapshot_carries_uncheckpointed_wal_commits(tmp_path):
     live = tmp_path / "tasks.db"
     writer = sqlite3.connect(live)

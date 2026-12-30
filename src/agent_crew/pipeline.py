@@ -35,17 +35,24 @@ from agent_crew.fallback import (
     default_agent_for_role,
 )
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
-from agent_crew.lineage_human_gate import DESIGN_ARTIFACT_KIND, LineageHumanGateError
+from agent_crew.lineage_human_gate import (
+    DESIGN_ARTIFACT_KIND,
+    LineageHumanGateError,
+    design_rebuild_stamp,
+)
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
 from agent_crew.protocol import (
     DefaultPriority,
     GateRequest,
+    RESULT_BRANCH_CONTEXT_KEY,
+    RESULT_COMMIT_CONTEXT_KEY,
     TaskRequest,
     TaskResult,
     normalize_pr_number,
 )
-from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, ResultBeforeCommit,
+from agent_crew.queue import (TaskQueue, PausedError, TaskAlreadyExistsError, WorkIntentBindingError,
+                              ResultBeforeCommit,
                               DuplicateReviewError, MalformedStoredRow, AdmissionRefused,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
                               retry_on_sqlite_lock, risk_declaration)
@@ -863,8 +870,25 @@ def pr_number_mismatch(reported, requested) -> Optional[tuple]:
     return None if a == b else (a, b)
 
 
+def _hold_rebuild_on_lineage_pr(task_id: str, result: TaskResult, ctx: Optional[dict],
+                                queue) -> tuple:
+    """#1515: a design rebuild builds a new PR, never one its lineage already had."""
+    reported = _as_pr_number(result.pr_number)
+    if queue is None or reported is None or design_rebuild_stamp(ctx) is None:
+        return (result, None)
+    if reported not in queue.design_rebuild_prior_prs(task_id):
+        return (result, None)
+    note = (f"{PR_MISMATCH_MARKER}: this design rebuild must open a new PR, but the result "
+            f"reports PR #{reported}, which is already in its lineage. The reported status "
+            f"was {result.status!r}; held for a human (#1515).")
+    logger.error("task %s: %s", task_id, note)
+    return (replace(result, status="needs_human",
+                    summary=f"{note}\n\n{result.summary or ''}".rstrip()),
+            (None, reported))
+
+
 def hold_mismatched_pr_result(task_id: str, result: TaskResult,
-                              ctx: Optional[dict]) -> tuple:
+                              ctx: Optional[dict], queue=None) -> tuple:
     """``(result, mismatch)`` — swap in a held result when the PRs disagree.
 
     The result is **stored, never rejected**. A 4xx would leave the row to time
@@ -880,7 +904,7 @@ def hold_mismatched_pr_result(task_id: str, result: TaskResult,
     mismatch = pr_number_mismatch(result.pr_number,
                                   (ctx or {}).get("pr_number") if isinstance(ctx, dict) else None)
     if mismatch is None:
-        return (result, None)
+        return _hold_rebuild_on_lineage_pr(task_id, result, ctx, queue)
     requested, reported = mismatch
     logger.error(
         f"{PR_MISMATCH_MARKER}: task {task_id} was dispatched for PR #{requested} "
@@ -1268,6 +1292,16 @@ def _review_round_cap(queue: TaskQueue, predecessor: TaskRequest, review_id: str
     return outcome
 
 
+# What one review row records about its own run. A re-review that inherits it
+# misbehaves (tests/unit/test_issue_1509_rereview_keeps_pins.py).
+_REVIEW_RUN_STATE_PREFIXES = ("chatgpt_", "cloud_", "provider_capacity_", "push_")
+_REVIEW_RUN_STATE_KEYS = frozenset({
+    RESULT_BRANCH_CONTEXT_KEY, RESULT_COMMIT_CONTEXT_KEY, "retry_attempt",
+    "risk_tier_shadow", "review_publication", "review_publication_reason",
+    "lineage_terminal_reason", "cascade_outcome",
+})
+
+
 def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, head: str,
                            ctx, *, project: str, reviewer_provider: str = "",
                            coordinator_notify_fn=None) -> str | ReviewRoundCapReached | None:
@@ -1282,24 +1316,33 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
       on one commit. A head that moves again is a genuinely different review
       and gets its own id.
 
-    Returns the successor id, or ``None`` if it could not be enqueued. A STOP
+    Returns the successor id, or ``None`` if it could not be enqueued. The
+    successor joins the work intent the predecessor has at enqueue; if that is
+    unbound, missing or closed, it is refused and the predecessor records why. A STOP
     reopens the parent's outbox and re-raises, so replay restores it.
     """
     new_id = stale_review_task_id(pr_number, head)
     base = ctx if isinstance(ctx, dict) else {}
-    context = {k: v for k, v in base.items()
-               if k in ("pr_number", "repo", "project", "no_tester",
-                        "coordinator_managed", "checklist_layers",
-                        "findings_only", "agent_override", "reviewer_agent", "implementer_agent",
-                        "lineage_root_task_id")}
+    # #1509: every input carries over; only the predecessor's own run state is
+    # dropped. The old include list lost each field nobody had added to it.
+    context = {k: v for k, v in successor_context(base).items()
+               if k not in _REVIEW_RUN_STATE_KEYS
+               and not k.startswith(_REVIEW_RUN_STATE_PREFIXES)}
     # Keep the origin of a temporary Codex preference so the dispatcher can
     # revisit it at the new head instead of treating it as an explicit pin.
-    binding = base.get("independent_review_binding")
+    binding = context.pop("independent_review_binding", None)
     if isinstance(binding, dict) and binding.get("replaced") == "chatgpt":
         context["independent_review_binding"] = binding
+    # ``ctx`` may predate a rebind; enqueue reads the predecessor's own intent.
+    context.pop("external_operation_id", None)
     context.update({"pr_number": int(pr_number), "superseded_review": review_task_id,
-                    "expected_head_sha": head, "prev_task_id": review_task_id})
-    inherited_tier = base.get("risk_tier")
+                    "reviewed_sha": head, "expected_head_sha": head,
+                    "prev_task_id": review_task_id})
+    if "head_sha" in context:  # an old head here conflicts with reviewed_sha
+        context["head_sha"] = head
+    if isinstance(context.get("design_binding"), dict):
+        context["design_binding"] = {**context["design_binding"], "head_sha": head}
+    inherited_tier = context.pop("risk_tier", None)
     if (isinstance(inherited_tier, int) and not isinstance(inherited_tier, bool)
             and 0 <= inherited_tier <= 3):
         context["risk_tier"] = inherited_tier
@@ -1320,13 +1363,13 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             task_type="review",
             description=f"Review PR #{pr_number} at {head[:12]} "
                         f"(re-dispatched: {review_task_id} reviewed an older head)",
-            branch=base.get("branch") or "main",
+            branch=predecessor.branch or "main",
             context=context,
             # s4j: a re-dispatched review is the same project as the review
             # it supersedes.
             project=project,
         ),
-                      ingress="watchdog.stale_review",
+                      ingress="watchdog.stale_review", _intent_from=review_task_id,
                       _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE)
         logger.info(
             f"requeue_review_at_head: enqueued {new_id} for PR #{pr_number} at "
@@ -1337,6 +1380,15 @@ def requeue_review_at_head(queue: TaskQueue, review_task_id: str, pr_number, hea
             f"requeue_review_at_head: {new_id} already exists — another result "
             f"observed the same head; not duplicating it (#304)")
         return new_id
+    except WorkIntentBindingError as exc:
+        # The predecessor's admission no longer covers new work. Only an
+        # explicit rebind (TaskQueue.unbind_work_intent) may move the lineage;
+        # a review without its intent would bypass that decision (#1509).
+        _record_successor_refused(
+            queue, review_task_id, exc.reason,
+            f"external_operation_id={exc.op_id} "
+            f"pr_number={pr_number} head_sha={head}", coordinator_notify_fn)
+        return None
     except PausedError:
         # #314 §4 P0: STOP race — reopen the parent (review) outbox so a
         # result-carrying replay after resume recovers this re-dispatch.
@@ -2593,6 +2645,16 @@ def auto_enqueue_fix(
             f"\nCommit to the SAME branch {cascade_branch!r} — do not open a "
             f"new PR. Reproduce each finding before fixing it, and say so if one "
             f"does not reproduce."
+        )
+        # #1518: fix the cause, not only the listed lines.
+        parts.append(
+            "\nFix the shared cause, not only the listed lines:\n"
+            "1. Name the shared cause behind the findings in one line.\n"
+            "2. List EVERY place in the changed code (the PR diff) with the same "
+            "cause, and mark each one safe (with why) or fixed.\n"
+            "3. Cover the list with ONE table-driven test, one row per place, "
+            "instead of one test per finding.\n"
+            "4. Put that list (place / safe or fixed / test row) in the PR body."
         )
         # #1040: the root's acceptance and test gate ride along verbatim and
         # untruncated. Every round reads the ROOT, so r2+ do not duplicate it.

@@ -44,7 +44,7 @@ from agent_crew.memory import (
     shadow_telemetry,
 )
 from agent_crew import memory_ingest as _memory_ingest
-from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, task_lineage
+from agent_crew.memory_capture import capture_result_best_effort, capture_merge_best_effort, project_refusals, task_lineage
 from agent_crew.memory_runtime import (CHECKPOINT_RETENTION_ENV,
                                        SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS,
                                        SHADOW_RETRIEVAL_MAX_ROWS,
@@ -106,7 +106,7 @@ from agent_crew.queue import (AdmissionRefused, CompletedReviewRejected, Duplica
                               retry_on_sqlite_lock,
                               PoolRoute, TaskQueue, WorkIntentTargetConflict, QUEUE_SCHEMA_VERSION,
                               _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
-                              validate_http_root_risk, validate_local_inputs,
+                              task_issue_number, validate_http_root_risk, validate_local_inputs,
                               claim_lease_seconds,
                               _ROLE_TO_TYPE, _TYPE_TO_ROLE,
                               RequestSqliteTiming, request_sqlite_timing)
@@ -1059,8 +1059,17 @@ def _ensure_role_protocol(
         # server already owns the authoritative bound port.
         if not os.path.exists(port_file):
             require_project_port(port, project)
-            with open(port_file, "w") as f:
-                f.write(f"{port}\n")
+            # Concurrent workers may all recover the same bound port. Publish
+            # only after close so instructions.write never reads an empty file.
+            fd, staged = tempfile.mkstemp(dir=os.path.dirname(port_file), prefix=".port-")
+            try:
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    f.write(f"{port}\n")
+                os.replace(staged, port_file)
+            except BaseException:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(staged)
+                raise
         created = instructions.write(
             role, worktree_path, project, port_file, agent=agent, delivery="dispatcher",
             base_branch=base_branch,
@@ -4184,7 +4193,9 @@ def create_app(
             try:
                 interval = _memory_ingest.load_config(ingest_config).get("interval_seconds", 900)
                 background_tasks.append(asyncio.create_task(
-                    _memory_ingest.periodic_ingest(ingest_config, interval)))
+                    _memory_ingest.periodic_ingest(
+                        ingest_config, interval,
+                        own_project=_server_identity()["project"])))
             except Exception:
                 logger.exception("memory ingest schedule configuration invalid")
         if _ranked_memory is not None:
@@ -4503,9 +4514,9 @@ def create_app(
         """#1047: the Quota grant that lets this gated round through a
         verified explicit hold, else ``None`` (never on UNKNOWN or an invalid
         ``admissions_effective``). Matched on the server identity (never ``task.project``),
-        the round's pool, the row id or (``include_lineage``) its lineage
-        root, expiry and the ``pool_grant_used`` count. Any failure is no
-        grant: the hold stays in force."""
+        the round's pool, the row id, (``include_lineage``) its lineage
+        root or its context issue (#1506), expiry and the ``pool_grant_used``
+        count. Any failure is no grant: the hold stays in force."""
         if not _pool_signal.grant_may_apply(signal):
             return None
         try:
@@ -4518,7 +4529,8 @@ def create_app(
                 grants, project=_server_identity()["project"], pool=pool,
                 task_id=task.task_id,
                 lineage_root=root if isinstance(root, str) and root else None,
-                uses=q().count_pool_grant_uses)
+                uses=q().count_pool_grant_uses,
+                issue_ref=_pool_signal.issue_ref(ctx.get("repo"), task_issue_number(task)))
         except Exception:
             logger.exception("pool grant lookup failed for %s; no grant", task.task_id)
             return None
@@ -5849,6 +5861,7 @@ def create_app(
     # #202: append-only context lifecycle event stream, separate from
     # attribution.jsonl (see context_identity.record_context_event).
     _context_events_path = os.path.join(os.path.dirname(db_path), "context_events.jsonl")
+    project_refusals.reset()  # /health counts from this server's start (#1504).
     _attr_jsonl_path = os.path.join(os.path.dirname(db_path), "attribution.jsonl")
     # context_key → seen since this process started. A resume that's read
     # from a context_state row already present in the DB (i.e. NOT created
@@ -5958,7 +5971,8 @@ def create_app(
                 elif status == "failed":
                     _lineage_end_notice(task_id)
                 capture_result_best_effort(db_path, task_id, TaskResult(
-                    task_id=task_id, status=status, summary=summary))
+                    task_id=task_id, status=status, summary=summary),
+                    own_project=_server_identity()["project"])
                 _attr = q().get_attribution(task_id)
                 record_context_event(
                     _context_events_path,
@@ -9386,11 +9400,13 @@ def create_app(
             return close_superseded(mq, _batch_task, _any_worktree_path())
 
         def capture_merged():
-            capture_merge_best_effort(db_path, review_task_id)
+            own_project = _server_identity()["project"]
+            capture_merge_best_effort(db_path, review_task_id, own_project=own_project)
             ingest_config = os.getenv("AGENT_CREW_MEMORY_INGEST_CONFIG", "").strip()
             if ingest_config:
                 try:
-                    _memory_ingest.launch_postmerge_ingest(ingest_config)
+                    _memory_ingest.launch_postmerge_ingest(
+                        ingest_config, own_project=own_project)
                 except Exception:
                     logger.exception("memory ingest launch failed after merge")
 
@@ -9874,6 +9890,7 @@ def create_app(
                               "startup_fallback_count": _ranked_startup_fallback_count,
                               **ranked_health(_ranked_memory),
                               **({"vectors": _ranked_memory.cached_vector_status()} if _ranked_memory else {})},
+            "memory_capture": project_refusals.snapshot(),
             "dispatcher_tick_age_s": (
                 max(0.0, time.monotonic() - app.state.dispatcher_last_tick_monotonic)
                 if app.state.dispatcher_last_tick_monotonic is not None else None
@@ -9884,6 +9901,7 @@ def create_app(
             "build": {
                 "commit": snap["commit"],
                 "commit_short": snap["commit_short"],
+                **({"commit_unknown": snap["commit_unknown"]} if "commit_unknown" in snap else {}),
                 "ref": snap["ref"],
                 "dirty": snap["dirty"],
                 "code_fingerprint": snap["code_fingerprint"],
@@ -10709,7 +10727,7 @@ def create_app(
         # disagreement, not a clean `completed` that quietly renamed its
         # target. Both numbers survive: `requested` in the context, `reported`
         # on the row.
-        result, _pr_mismatch = hold_mismatched_pr_result(task_id, result, ctx)
+        result, _pr_mismatch = hold_mismatched_pr_result(task_id, result, ctx, q())
         # #1025: copy the discuss worktree's uncommitted files into findings
         # before the row is written; the next dispatch prep wipes them.
         _discuss_missing: list = []
@@ -10787,7 +10805,8 @@ def create_app(
                 credit_result(q(), task_id, _nonce)
             except Exception:
                 logger.exception("dispatcher: delivery credit failed for %s", task_id)
-            capture_result_best_effort(db_path, task_id, result)
+            capture_result_best_effort(db_path, task_id, result,
+                                       own_project=_server_identity()["project"])
             # #750: quota-core's configured atomic publisher runs off-thread.
             # A failed or slow emitter cannot change result admission or latency.
             try:
