@@ -42,7 +42,8 @@ from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import notice_policy, pool_signal
 from agent_crew.lineage_human_gate import (
-    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
+    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route,
+    check_tier3_round, design_route_binding,
     _LINK_KEYS as _LINEAGE_LINK_KEYS,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
@@ -3467,6 +3468,7 @@ class TaskQueue:
                 or not (tier3 or "design_reconciliation" in extra or "replaces_task_id" in extra)):
             return False
         if tier3:
+            check_tier3_round(task.task_id, context)
             # Inheritance and the enqueue cascade replace these fields. An
             # explicit refusal on the submitted row must survive both steps.
             submitted = task.context or {}
@@ -3547,6 +3549,13 @@ class TaskQueue:
             return None
         intent = intent_for_task(task, context=context, queue_identity=scope)
         try:
+            if "tier3_decision_id" in context and intent.identity.capability_id == "lineage_design_round":
+                # Only the companion decision uses the tier capability. Keep
+                # the receipt and the design decision scoped to the row.
+                identity = replace(intent.identity, capability_id="lineage_tier3_round")
+                return reader.current(intent, decision_intents={
+                    context["tier3_decision_id"]: replace(intent, identity=identity),
+                })
             return reader.current(intent)
         except Exception:
             return None

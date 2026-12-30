@@ -995,13 +995,52 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     and may also use the dispatch baseline on rows predating admission stamps.
     """
     row, ctx = child
-    allowed_statuses = ("failed", "timed_out") if named else ("failed",)
+    allowed_statuses = ("failed", "timed_out", "needs_human") if named else ("failed",)
     if row["status"] not in allowed_statuses:
         return "not_failed"
     reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
     if reason:
         return reason
+    if row["status"] == "needs_human":
+        # A worker stop can legitimately carry a result and repeat the
+        # admission head. It cannot use a review alone as its baseline.
+        head = _norm_sha(ctx.get("admission_head_sha"))
+        if not head:
+            return "unknown_or_moved_pr_head"
+        return _stopped_child_refusal(conn, row["task_id"], ctx, head)
     return _replacement_execution_refusal(conn, row, ctx, mode="named" if named else "void")
+
+
+def _stopped_child_refusal(conn, task_id, ctx, head):
+    """Allow result evidence only when every recorded commit is the admitted head."""
+    def other_commit(fields, summary):
+        if any(fields.get(key) not in (None, "") and _norm_sha(fields[key]) != head
+               for key in _COMMIT_KEYS):
+            return True
+        return summary is not None and (
+            not isinstance(summary, str)
+            or any(not head.startswith(sha.lower()) for sha in _SUMMARY_COMMIT_RE.findall(summary)))
+
+    row = conn.execute("SELECT summary FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    if row is None:
+        return "unproved_failure"
+    if other_commit(ctx, row["summary"]):
+        return "commit_recorded"
+    for event in conn.execute("SELECT event, fields FROM task_exec_events WHERE task_id=?", (task_id,)):
+        try:
+            fields = json.loads(event["fields"])
+        except (TypeError, ValueError, RecursionError):
+            return "invalid_event_fields"
+        if not isinstance(fields, dict):
+            return "invalid_event_fields"
+        if event["event"] in ("commit", "commit_recorded"):
+            if "sha" in fields and _norm_sha(fields["sha"]) != head:
+                return "commit_recorded"
+            if not any(fields.get(key) for key in (*_COMMIT_KEYS, "sha")):
+                return "invalid_or_commit_event"
+        if other_commit(fields, fields.get("summary")):
+            return "commit_recorded"
+    return None
 
 
 def _root_snapshot_refusal(snapshot, claim, dispatch, windows, attempts, posted):
@@ -1264,7 +1303,7 @@ def _evidence_ref_resolves(conn, members, roots, value, *, allowed_failed_child=
     if ref in by_id:
         row, ctx = by_id[ref]
         if (allowed_failed_child is not None and ref == allowed_failed_child
-                and row["status"] in ("failed", "timed_out")):
+                and row["status"] in ("failed", "timed_out", "needs_human")):
             return True
         return (_is_failed_gate(row, ctx) or durable_cap_refusal(conn, ref) is not None
                 or has_not_run_refusal(conn, row, ctx))
@@ -2278,7 +2317,52 @@ def design_route_binding(conn, task_id):
     return binding
 
 
+def check_tier3_round(task_id, context):
+    """A tier decision accompanies the grant without changing its row identity."""
+    grant = context.get("technical_extra_round")
+    decision = context.get("tier3_decision_id")
+    if (not isinstance(grant, dict)
+            or grant.get("grant_kind") not in ("technical_extra_round", "corrective_round")
+            or not isinstance(decision, str) or not decision or context.get("risk_tier") != 3):
+        raise LineageHumanGateError(task_id, "tier3_authority:invalid_decision")
+    design = "design_reconciliation" in grant or "replaces_task_id" in grant
+    capability = "lineage_design_round" if design else "lineage_tier3_round"
+    if context.get("capability_id") != capability:
+        raise LineageHumanGateError(task_id, "tier3_authority:invalid_decision")
+
+
+def _check_tier3_route(conn, task_id, context):
+    """Match the effective route to the spent decision without refreshing authority."""
+    check_tier3_round(task_id, context)
+    decision = context["tier3_decision_id"]
+    parts = decision.split("|")
+    invalid = LineageHumanGateError(task_id, "tier3_authority:invalid_decision")
+    if len(parts) not in (8, 9):
+        raise invalid
+    # The signed root selects the same indexed history as the locked recheck.
+    row = conn.execute(
+        "SELECT fields FROM task_exec_events WHERE task_id=? AND event='lineage_extra_round_admitted' "
+        "AND json_extract(fields, '$.admitted_task_id')=? AND json_extract(fields, '$.tier3_decision_id')=?",
+        (parts[4], task_id, decision)).fetchone()
+    fields = _parse_context(row["fields"]) if row else {}
+    grant = context["technical_extra_round"]
+    if (not fields.get("tier3_policy_hash") or fields.get("grant_kind") != grant["grant_kind"]
+            or fields.get("design_reconciliation") != grant.get("design_reconciliation")):
+        raise invalid
+    design = context["capability_id"] == "lineage_design_round"
+    if design != bool(fields.get("design_decision_id")):
+        raise invalid
+    if design and (fields.get("design_policy_hash") != fields["tier3_policy_hash"]
+                   or fields.get("replaces_task_id") != grant.get("replaces_task_id")):
+        raise invalid
+    reason = _technical_refusal(context, tier3=True)
+    if reason:
+        raise LineageHumanGateError(task_id, reason)
+
+
 def check_design_route(conn, task_id, context, agent):
+    if "tier3_decision_id" in context:
+        _check_tier3_route(conn, task_id, context)
     binding = design_route_binding(conn, task_id)
     if binding:
         reason = _design_route_refusal(context, binding["failure_rca"], agent)
@@ -4812,12 +4896,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             and grant.get("grant_kind") != "technical_extra_round"):
         return deny("invalid_technical_extra_round:grant_kind")
     if tier3:
+        check_tier3_round(task_id, context)
         tier3_id = context["tier3_decision_id"]
-        if (not isinstance(tier3_id, str) or not tier3_id or context.get("risk_tier") != 3
-                or context.get("capability_id") != "lineage_tier3_round"
-                or grant.get("grant_kind") != "technical_extra_round"
-                or "design_reconciliation" in grant or "replaces_task_id" in grant):
-            return deny("tier3_authority:invalid_decision")
     for key, value in expected.items():
         if grant.get(key) != value:
             return deny(f"invalid_technical_extra_round:{key}")
@@ -5253,8 +5333,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("review_not_from_previous_round")
 
     if tier3:
-        if (predecessor[0]["task_type"] != "review"
-                or (isinstance(identity, dict) and identity.get("capability_id") != "lineage_tier3_round")):
+        if predecessor[0]["task_type"] != "review":
+            return deny("tier3_authority:invalid_decision")
+        if admitted_receipt is not None and (
+                not isinstance(identity, dict) or identity.get("capability_id") != context["capability_id"]):
             return deny("tier3_authority:invalid_decision")
         if (pr is None or successor_pr_identity(pr, context) != (repo, pr)
                 or _checked_row_pr(*predecessor) != (pr, False)):
@@ -5317,6 +5399,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if not record:
         if tier3:
             _signed_round_decision(admission[1], verified_snapshot, "tier3")
+            if decision_id:
+                _signed_round_decision(admission[1], verified_snapshot, "design")
         return admission
     record_lineage_extra_round(conn, admission, verified_snapshot=verified_snapshot)
 
@@ -5411,8 +5495,18 @@ def _signed_round_decision(fields, snapshot, kind):
         # distinct so refusals identify the mismatched field.
         parts = decision_id.split("|")
         binding = fields["tier3_binding"]
-        if len(parts) != 8 or parts[0] != "D-17983-T3":
+        if (len(parts) not in (8, 9) or parts[0] != "D-17983-T3"
+                or fields.get("grant_kind") not in ("technical_extra_round", "corrective_round")):
             refuse("invalid_decision")
+        suffix = []
+        if "design_reconciliation" in fields:
+            suffix = ["design_round"]
+        elif fields.get("replacement_kind") == "named_post_spawn":
+            suffix = ["named_replacement"]
+        elif fields["grant_kind"] == "corrective_round":
+            suffix = ["corrective_round"]
+        if parts[8:] != suffix:
+            refuse("binding_mismatch:grant_kind")
         for key, part in zip(("repo", "issue", "pr_number", "root_task_id", "review_task_id",
                               "reviewed_sha", "admitted_task_id"), parts[1:]):
             if not part or part != str(binding[key]):
