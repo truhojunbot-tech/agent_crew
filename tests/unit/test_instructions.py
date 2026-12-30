@@ -248,3 +248,17 @@ def test_u_i11_tester_warns_against_shared_worktree_branch_ref_corruption():
     assert "git fetch origin" in content
     assert "checkout --detach" in content
     assert "FETCH_HEAD" in content
+
+
+@pytest.mark.parametrize("delivery", ["dispatcher", "mcp", "push", "both"])
+def test_codex_implementer_long_commands_avoid_one_second_polls(delivery):
+    content = generate("implementer", "myproject", 8123, agent="codex",
+                       delivery=delivery)
+    assert content.count("yield_time_ms>=30000") == 2
+    assert "write_stdin" in content and "never 1000" in content
+    assert 'tail -n 80 log; exit "$rc"' in content
+    assert "Existing test scope and time bounds still apply." in content
+    assert "yield_time_ms>=30000" not in generate(
+        "implementer", "myproject", 8123, agent="claude", delivery=delivery)
+    assert "yield_time_ms>=30000" not in generate(
+        "reviewer", "myproject", 8123, agent="codex", delivery=delivery)

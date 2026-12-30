@@ -32,6 +32,7 @@ def test_inner_triggers_coordinator_notice(tmp_path):
 def test_outer_notice_cmd_does_not_reach_sink(tmp_path):
     marker = tmp_path / "posted"
     env = {k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"}
+    env.pop("PYTEST_ADDOPTS", None)  # Keep the child out of the parent's JUnit report.
     env.update({
         "AGENT_CREW_COORDINATOR_NOTICE_CMD":
             f"sh -c {shlex.quote(f'cat > {marker}')}",

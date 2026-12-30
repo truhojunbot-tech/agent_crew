@@ -249,3 +249,21 @@ def test_legacy_inherited_history_still_allows_plain_grant(q):
     request = extra('plain', 'review-super', pr_number=NEW_PR)
     request.context['technical_extra_round']['failure_rca']['evidence_ref'] = 'review-super'
     assert q.enqueue(request) == 'plain'
+
+
+def test_terminal_reconciliation_precedes_capability_mismatch(spent):
+    """#1383 x #1391: the RCA category picks the route before the capability check."""
+    q = spent
+    # Design category on the design capability, no reconciliation: the
+    # reconciliation is what is missing.
+    request = terminal(category='DESIGN')
+    del request.context['technical_extra_round']['design_reconciliation']
+    denied(q, request, 'invalid_technical_extra_round:design_reconciliation;')
+    # Plain category with a reconciliation is refused the same way.
+    request = terminal()
+    request.context['technical_extra_round']['design_reconciliation'] = records.REV3[3]
+    denied(q, request, 'invalid_technical_extra_round:design_reconciliation;')
+    # Plain category on the design capability is still the #1383 mismatch.
+    request = terminal()
+    request.context['capability_id'] = 'lineage_design_round'
+    denied(q, request, 'design_capability_mismatch')

@@ -5,23 +5,28 @@ This module only writes observations. It does not promote procedures or enable
 """
 from __future__ import annotations
 
-import json
 import hashlib
+import json
 import logging
 import os
 import re
-import subprocess
-from contextlib import closing, nullcontext
-from pathlib import Path
 import sqlite3
+import subprocess
+import threading
+from contextlib import closing, nullcontext
+from fnmatch import fnmatchcase
+from pathlib import Path
 from time import perf_counter
 from urllib.parse import urlparse
 
+from agent_crew.context_identity import record_context_event
 from agent_crew.memory_runtime import (
-    MemoryRecord, MemoryScope, SQLiteMemoryStorage, ingest_blackboard_entry,
+    MemoryRecord,
+    MemoryScope,
+    SQLiteMemoryStorage,
+    ingest_blackboard_entry,
     shadow_sqlite_timeout_seconds,
 )
-from agent_crew.context_identity import record_context_event
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +83,7 @@ def _project_catalog() -> tuple[frozenset[str], dict[str, str], dict[str, frozen
                                                        for value in values)
         return projects, mapped, choices
     except (KeyError, TypeError, ValueError) as exc:
-        logger.warning("invalid AGENT_CREW_MEMORY_PROJECTS_JSON; using defaults: %s", exc)
+        _warn_failure("invalid AGENT_CREW_MEMORY_PROJECTS_JSON; using defaults", exc)
         return defaults
 
 
@@ -98,8 +103,81 @@ def _optional_issue(value) -> str:
     return str(value).strip()
 
 
-def canonical_project(name: str, *, repo: str = "") -> str:
-    """Resolve one owner/bot name; ambiguous Quota requires a repository."""
+class ProjectRefused(ValueError):
+    """A capture's project name was refused. The text is safe to publish: it
+    names only a plain project name and never the repository value (#1504)."""
+
+    code = "unknown or ambiguous memory project"
+
+    def __init__(self, name: object) -> None:
+        reason, text = self.code, str(name or "")
+        if re.fullmatch(r"[\w./ -]{0,64}", text, re.ASCII) and not _SECRET.search(text):
+            reason += f": {text!r}"
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _failure(exc: Exception, task_id: str = "") -> dict[str, str]:
+    """All that a log line or event in this module may say about a failure.
+
+    Exception text, tracebacks and repository values can hold caller data, so
+    only a fixed code or the exception class and the redacted task id remain.
+    """
+    return {"task_id": _redact(task_id),
+            "reason": exc.code if isinstance(exc, ProjectRefused) else type(exc).__name__}
+
+
+def _warn_failure(what: str, exc: Exception, task_id: str = "") -> None:
+    """The only log call of this module (enforced by a source test)."""
+    failure = _failure(exc, task_id)
+    subject = f"{what} for {failure['task_id']}" if task_id else what
+    logger.warning("%s: %s", subject, failure["reason"])
+
+
+class ProjectRefusals:
+    """Captures refused for their project name since this server started (#1504).
+
+    Process memory only. Every refused attempt counts, so an ingest tick that
+    replays a refused row counts it again.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self._count, self._reason = 0, None
+
+    def add(self, refusal: ProjectRefused) -> None:
+        with self._lock:
+            self._count, self._reason = self._count + 1, refusal.reason
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {"refused_since_start": self._count, "last_refusal_reason": self._reason}
+
+
+project_refusals = ProjectRefusals()
+
+
+def canonical_project(name: str, *, repo: str = "", own_project: str = "") -> str:
+    """Resolve the project of a capture, or refuse the capture and count it."""
+    try:
+        return _resolve_project(name, repo=repo, own_project=own_project)
+    except ProjectRefused as exc:
+        project_refusals.add(exc)
+        raise
+
+
+def _resolve_project(name: str, *, repo: str = "", own_project: str = "") -> str:
+    """Resolve one owner/bot name; ambiguous Quota requires a repository.
+
+    ``own_project`` is the calling server's configured identity. It is accepted
+    without a catalog entry (#1504); every other name is still checked. The
+    catalog is consulted first, so an alias keeps its one canonical spelling,
+    and a name that needs disambiguation stays ambiguous even as an own name.
+    """
     token = str(name or "").strip().lower()
     projects, aliases, disambiguation = _project_catalog()
     if token in projects:
@@ -107,12 +185,17 @@ def canonical_project(name: str, *, repo: str = "") -> str:
     if token in aliases:
         return aliases[token]
     if token in disambiguation:
-        parts = [part.lower().removesuffix(".git")
-                 for part in urlparse(str(repo or "")).path.split("/") if part]
+        try:
+            path = urlparse(str(repo or "")).path
+        except ValueError:
+            path = ""  # An unparsable repository identifies no project.
+        parts = [part.lower().removesuffix(".git") for part in path.split("/") if part]
         matches = {part for part in parts if part in disambiguation[token]}
         if len(matches) == 1:
             return matches.pop()
-    raise ValueError(f"unknown or ambiguous memory project: {name!r} (repo={repo!r})")
+    elif token and token == str(own_project or "").strip().lower():
+        return token
+    raise ProjectRefused(name)
 
 
 def capture_task_outcome(storage: SQLiteMemoryStorage, *, project: str, repo: str,
@@ -121,9 +204,10 @@ def capture_task_outcome(storage: SQLiteMemoryStorage, *, project: str, repo: st
                          predecessor_task_ids: tuple[str, ...] = (),
                          issue: str = "", worktree: str = "",
                          provider_session: str = "",
-                         context_generation: int | None = None) -> list[MemoryRecord]:
+                         context_generation: int | None = None,
+                         own_project: str = "") -> list[MemoryRecord]:
     """Idempotent raw outcome and optional decision/failure evidence."""
-    canonical = canonical_project(project, repo=repo)
+    canonical = canonical_project(project, repo=repo, own_project=own_project)
     if not task_id or status not in {"completed", "failed", "needs_human", "timed_out"}:
         raise ValueError("task outcome requires a terminal task id and status")
     value = {"task_id": task_id, "status": status, "summary": (summary or "")[:600],
@@ -201,9 +285,31 @@ def task_lineage(db_path: str, task_id: str, *,
         return tuple(predecessors), pr_number
 
 
+# Match the ADR-001 owner-channel token shapes before truncating excerpts.
+_SECRET = re.compile(
+    r"ghp_[A-Za-z0-9]{36}(?![A-Za-z0-9])|github_pat_[A-Za-z0-9_]{22,}"
+    r"|sk-(?:ant|proj)-[A-Za-z0-9_-]{20,}|(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}"
+    r"|xox[abpr]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}(?![0-9A-Z])"
+    r"|(?<![0-9])\d{8,10}:[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])"
+    r"|-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
+    r"(?:[\s\S]*?-----END (?:[A-Z0-9]+ )?PRIVATE KEY-----)?"
+)
+
+
+def _redact(value):
+    if isinstance(value, str):
+        return _SECRET.sub("[REDACTED]", value)
+    if isinstance(value, dict):
+        return {_redact(k): _redact(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    return value
+
+
 def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                                 task_id: str, *, write: bool = True,
-                                source_db: sqlite3.Connection | None = None) -> MemoryRecord | None:
+                                source_db: sqlite3.Connection | None = None,
+                                own_project: str = "") -> MemoryRecord | None:
     """Store one terminal crew outcome as project-wide, retrievable evidence.
 
     The task database is read only here. The key identifies the observation,
@@ -224,6 +330,7 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
             return None
         context = _task_context(row["context"])
         lineage = [row]
+        unresolved: list[str] = []
         seen = {task_id}
         parent = context.get("prev_task_id")
         while isinstance(parent, str) and parent and parent not in seen:
@@ -232,9 +339,17 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                 "SELECT task_id,task_type,description,context,status,project,summary,"
                 "verdict,findings,pr_number FROM tasks WHERE task_id=?", (parent,),
             ).fetchone()
-            if previous is None or canonical_project(
-                    previous["project"] or Path(db_path).parent.name) != canonical_project(
-                    row["project"] or Path(db_path).parent.name):
+            if previous is None:
+                break
+            names = [item["project"] or Path(db_path).parent.name for item in (previous, row)]
+            try:
+                same = (_resolve_project(names[0], own_project=own_project) ==
+                        _resolve_project(names[1], own_project=own_project))
+            except ValueError:
+                # Refuse only below, once the row is known to be eligible.
+                unresolved = unresolved or names
+                same = names[0] == names[1]
+            if not same:
                 break
             lineage.append(previous)
             parent = _task_context(previous["context"]).get("prev_task_id")
@@ -260,8 +375,10 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                 pass  # Older crew databases have no merge receipts.
         if row["task_type"] != "review" and merge_state != "merged":
             return None
+        for name in unresolved:
+            canonical_project(name, own_project=own_project)
     project = canonical_project(row["project"] or Path(db_path).parent.name,
-                                repo=str(context.get("repo") or ""))
+                                repo=str(context.get("repo") or ""), own_project=own_project)
     try:
         findings = json.loads(row["findings"] or "[]")
     except (TypeError, ValueError):
@@ -278,16 +395,24 @@ def capture_task_outcome_record(storage: SQLiteMemoryStorage, db_path: str,
                        ([f"{project} PR #{pr_number}"] if pr_number else []),
         "source_ref": f"crew-task:{project}:{task_id}",
     }
-    record = MemoryRecord("episodic", f"task_outcome:{project}:{task_id}", value,
+    if _SECRET.search(task_id):
+        raise ValueError("secret in task identity")
+    record = MemoryRecord("episodic", f"task_outcome:{project}:{task_id}", _redact(value),
                           MemoryScope(project=project))
     if write:
         storage.put_many_shadow([record])
     return record
 
 
+# Leave half a second of the five-second lock budget for commit or rollback.
+_BACKFILL_WRITE_SECONDS = 4.5
+
+
 def backfill_task_outcomes(storage: SQLiteMemoryStorage,
-                           task_dbs: list[str]) -> int:
+                           task_dbs: list[str], *, batch_size: int = 100,
+                           own_project: str = "") -> int:
     """Replay terminal tasks from explicit crew DB paths; return changed rows."""
+    storage._require_writable("backfill_task_outcomes")
     changed = 0
     for db_path in task_dbs:
         uri = Path(db_path).resolve().as_uri() + "?mode=ro"
@@ -296,6 +421,7 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
             storage._ensure_revision_columns(memory)
             storage._revision_columns = True
             memory.commit()
+            meta = storage._family_meta(memory)
             db.row_factory = sqlite3.Row
             task_ids = [row[0] for row in db.execute(
                 "SELECT task_id FROM tasks WHERE status IN "
@@ -303,28 +429,27 @@ def backfill_task_outcomes(storage: SQLiteMemoryStorage,
             batches: dict[str, list[MemoryRecord]] = {}
             for task_id in task_ids:
                 try:
-                    source_project = db.execute(
-                        "SELECT project FROM tasks WHERE task_id=?", (task_id,),
-                    ).fetchone()[0]
-                    project = canonical_project(source_project or Path(db_path).parent.name)
-                    key = f"task_outcome:{project}:{task_id}"
-                    heads = storage._family_rows(memory, key, layer="episodic", project=project)
-                    before = (heads[0][2],) if heads else None
                     record = capture_task_outcome_record(storage, db_path, task_id,
-                                                         write=False, source_db=db)
+                                                         write=False, source_db=db,
+                                                         own_project=own_project)
+                    if record is None:
+                        continue
+                    project = record.scope.project
+                    heads = storage._family_rows(memory, record.key, layer=record.layer,
+                                                 project=project, meta=meta)
                 except ValueError as exc:
-                    logger.warning("task outcome backfill skipped %s: %s", task_id, exc)
+                    _warn_failure("task outcome backfill skipped", exc, task_id)
                     continue
-                if record is not None and (before is None or json.loads(before[0]) != record.value):
+                if not heads or json.loads(heads[0][2]) != record.value:
                     changed += 1
                     batch = batches.setdefault(record.scope.project, [])
                     batch.append(record)
-                    if len(batch) >= 100:
-                        storage.put_many_shadow(batch)
+                    if len(batch) >= batch_size:
+                        storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
                         batch.clear()
             for batch in batches.values():
                 if batch:
-                    storage.put_many_shadow(batch)
+                    storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
     return changed
 
 
@@ -336,7 +461,8 @@ def _pointer_text(text: str, limit: int) -> str:
 def capture_document_pointer(storage: SQLiteMemoryStorage, *, repo: str,
                              project: str, path: str, commit: str,
                              content: str, write: bool = True,
-                             source_state: str = "committed") -> MemoryRecord:
+                             source_state: str = "committed",
+                             own_project: str = "") -> MemoryRecord:
     """Write a small decision-document pointer, not the source contents."""
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
         raise ValueError("document repo must be an owner/repo slug")
@@ -345,8 +471,11 @@ def capture_document_pointer(storage: SQLiteMemoryStorage, *, repo: str,
         raise ValueError("document path must be a short repository-relative path")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ValueError("document commit must be a full Git SHA")
-    canonical = canonical_project(project, repo=repo)
-    lines = [line.strip() for line in content.splitlines() if line.strip()]
+    canonical = canonical_project(project, repo=repo, own_project=own_project)
+    if _SECRET.search(repo) or _SECRET.search(path):
+        raise ValueError("secret in document identity")
+    clean = _redact(content)
+    lines = [line.strip() for line in clean.splitlines() if line.strip()]
     heading = next((line.lstrip("# ").strip() for line in lines
                     if line.startswith("#")), "")
     title = _pointer_text(heading or Path(path).stem.replace("_", " "),
@@ -354,7 +483,7 @@ def capture_document_pointer(storage: SQLiteMemoryStorage, *, repo: str,
     summary = next((line for line in lines if line != heading and not line.startswith("#")), "")
     if path.endswith(".json"):
         try:
-            document = json.loads(content)
+            document = _redact(json.loads(content))
             summary = str(next((document[key] for key in ("summary", "decision", "verdict", "pass_if")
                                 if key in document), summary)) if isinstance(document, dict) else summary
         except (TypeError, ValueError):
@@ -374,9 +503,9 @@ def capture_document_pointer(storage: SQLiteMemoryStorage, *, repo: str,
     return record
 
 
-def _decision_document_path(path: str) -> bool:
+def _decision_document_path(path: str, patterns: tuple[str, ...] = ()) -> bool:
     """Select committed governance, ADR, spec, prereg, and verdict sources."""
-    return (path == "CLAUDE.md" or
+    return (path == "CLAUDE.md" or any(fnmatchcase(path, p) for p in patterns) or
             (path.startswith(("governance/adr/", "docs/decisions/", "docs/specs/"))
              and path.endswith(".md")) or
             (path.startswith("docs/research/") and "prereg" in path.lower()
@@ -387,7 +516,9 @@ def _decision_document_path(path: str) -> bool:
 def backfill_document_pointers(storage: SQLiteMemoryStorage,
                                repos: list[tuple[str, str]],
                                explicit_files: dict[str, set[str]] | None = None,
-                               historic_files: dict[str, list[tuple[str, str]]] | None = None) -> int:
+                               historic_files: dict[str, list[tuple[str, str]]] | None = None,
+                               *, doc_patterns: dict[str, list[str]] | None = None,
+                               batch_size: int = 100, own_project: str = "") -> int:
     """Idempotently scan explicit Git repositories and capture committed docs.
 
     A later committed file revision gets its own key. Explicit untracked files
@@ -395,6 +526,7 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
     content keeps its existing pointer across unrelated commits. Sources are
     only read.
     """
+    storage._require_writable("backfill_document_pointers")
     changed = 0
     with closing(sqlite3.connect(storage.path)) as memory:
         storage._ensure_revision_columns(memory)
@@ -402,20 +534,26 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
         memory.commit()
         for repo, root in repos:
             root_path = Path(root).expanduser().resolve()
-            def git(*args: str) -> str:
+            def git(*args: str, root=root_path) -> str:
                 return subprocess.check_output(
-                    ["git", "-C", str(root_path), *args], text=True,
-                    stderr=subprocess.DEVNULL).strip()
+                    ["git", "-C", str(root), *args], text=True,
+                    stderr=subprocess.DEVNULL, timeout=30).strip()
 
-            ref = next((candidate for candidate in ("HEAD", "origin/main")
-                        if subprocess.run(["git", "-C", str(root_path), "rev-parse",
-                                           "--verify", "--quiet", candidate],
-                                          capture_output=True).returncode == 0), None)
-            if ref is None:
+            # Pin the published snapshot for the entire scan, even if another
+            # worktree fetches while we read individual file revisions.
+            for candidate in ("origin/HEAD", "origin/main", "origin/master", "HEAD"):
+                try:
+                    ref = git("rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+                    break
+                except subprocess.CalledProcessError:
+                    continue
+            else:
                 raise ValueError(f"no committed Git ref in {root_path}")
-            project = canonical_project(repo.rsplit("/", 1)[-1], repo=repo)
+            project = canonical_project(repo.rsplit("/", 1)[-1], repo=repo,
+                                        own_project=own_project)
             tracked = set(git("ls-tree", "-r", "--name-only", ref).splitlines())
-            paths = sorted({path for path in tracked if _decision_document_path(path)} |
+            patterns = tuple((doc_patterns or {}).get(repo, ()))
+            paths = sorted({path for path in tracked if _decision_document_path(path, patterns)} |
                            (explicit_files or {}).get(repo, set()))
             sources = [(path, ref) for path in paths]
             sources.extend((path, revision) for path, revision in
@@ -429,50 +567,49 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                     if source_ref == ref:
                         commit = git("log", "-1", "--format=%H", ref, "--", path)
                     else:
-                        commit = git("rev-parse", "--verify", f"{source_ref}^{{commit}}")
+                        commit = git("rev-parse", "--verify", "--end-of-options", f"{source_ref}^{{commit}}")
                     if not commit:
                         continue
                     content = subprocess.check_output(
-                        ["git", "-C", str(root_path), "show", f"{source_ref}:{path}"],
-                        text=True, stderr=subprocess.DEVNULL)
+                        ["git", "-C", str(root_path), "show", f"{commit}:{path}"],
+                        text=True, stderr=subprocess.DEVNULL, timeout=30)
                 else:
                     # Explicit local verdicts can be untracked. Anchor the
                     # pointer to the repo snapshot and record their content
                     # digest; never pretend that HEAD contains the file.
-                    commit = git("rev-parse", ref)
-                    content = (root_path / path).read_text(encoding="utf-8")
+                    commit = ref
+                    local = (root_path / path).resolve()
+                    if not local.is_relative_to(root_path):
+                        raise ValueError("working document escapes repository")
+                    content = local.read_text(encoding="utf-8")
                 record = capture_document_pointer(
                     storage, repo=repo, project=project, path=path,
                     commit=commit, content=content, write=False,
-                    source_state=source_state)
+                    source_state=source_state, own_project=own_project)
                 if source_state == "working_file":
                     # HEAD is only an anchor for an untracked file. An
                     # unrelated commit must not create another pointer to
                     # identical bytes, and changed bytes replace the old
                     # working-file pointer rather than accumulating forever.
+                    # All working revisions share doc:<repo>:<path>@. Seek
+                    # that range in (layer,key,scope) before decoding JSON.
+                    prefix = f"doc:{repo}:{path}@"
                     previous = memory.execute(
                         "SELECT key,value FROM adr001_memory "
-                        "WHERE json_extract(value,'$.kind')='doc_pointer' "
+                        "WHERE layer='episodic' AND key>=? AND key<? "
+                        "AND json_extract(value,'$.kind')='doc_pointer' "
                         "AND json_extract(value,'$.source_state')='working_file' "
+                        "AND json_extract(scope,'$.project')=? "
                         "AND json_extract(value,'$.repo')=? "
                         "AND json_extract(value,'$.path')=? "
                         "AND superseded_by IS NULL",
-                        (repo, path)).fetchall()
+                        (prefix, prefix + "\uffff", project, repo, path)).fetchall()
                     if any(json.loads(value).get("content_sha256") ==
                            record.value["content_sha256"] for _, value in previous):
                         continue
-                    storage.put_many_shadow([record], allow_natural_revival=True)
-                    head = storage._family_rows(
-                        memory, record.key, layer=record.layer, project=project)[0][1]
-                    memory.execute(
-                        "UPDATE adr001_memory SET superseded_by=? WHERE key<>? "
-                        "AND superseded_by IS NULL "
-                        "AND json_extract(value,'$.kind')='doc_pointer' "
-                        "AND json_extract(value,'$.source_state')='working_file' "
-                        "AND json_extract(value,'$.repo')=? "
-                        "AND json_extract(value,'$.path')=?",
-                        (head, head, repo, path))
-                    memory.commit()
+                    storage.put_many_shadow(
+                        [record], allow_natural_revival=True, write_budget_seconds=_BACKFILL_WRITE_SECONDS,
+                        supersede_keys=tuple(key for key, _ in previous))
                     changed += 1
                     continue
                 heads = storage._family_rows(
@@ -482,11 +619,11 @@ def backfill_document_pointers(storage: SQLiteMemoryStorage,
                     continue
                 batch.append(record)
                 changed += 1
-                if len(batch) >= 100:
-                    storage.put_many_shadow(batch)
+                if len(batch) >= batch_size:
+                    storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
                     batch.clear()
             if batch:
-                storage.put_many_shadow(batch)
+                storage.put_many_shadow(batch, write_budget_seconds=_BACKFILL_WRITE_SECONDS)
     return changed
 
 
@@ -527,7 +664,8 @@ def capture_episode(storage: SQLiteMemoryStorage, episode: dict, *, project: str
     return records
 
 
-def capture_result_best_effort(db_path: str, task_id: str, result) -> None:
+def capture_result_best_effort(db_path: str, task_id: str, result, *,
+                               own_project: str = "") -> None:
     """Observe a committed result on any transport without changing its answer."""
     events_path = None
     started = 0.0
@@ -569,34 +707,36 @@ def capture_result_best_effort(db_path: str, task_id: str, result) -> None:
             worktree=attribution[0] if attribution else "",
             provider_session=attribution[1] if attribution else "",
             context_generation=attribution[2] if attribution else None,
+            own_project=own_project,
         )
         # A project-wide outcome can be recalled by later tasks. The older
         # task-scoped rows above remain for compatibility and attribution.
         capture_task_outcome_record(SQLiteMemoryStorage.existing(str(path)),
-                                    db_path, task_id)
+                                    db_path, task_id, own_project=own_project)
         record_context_event(events_path, "shadow_memory_capture",
-                             task_id=task_id, outcome="stored",
+                             task_id=_redact(task_id), outcome="stored",
                              layers=[record.layer for record in records],
                              latency_ms=round((perf_counter() - started) * 1000, 3),
                              over_budget=(perf_counter() - started) > timeout_seconds)
     except Exception as exc:
-        unknown = isinstance(exc, ValueError) and "unknown or ambiguous memory project" in str(exc)
+        unknown = isinstance(exc, ProjectRefused)
         warning_key = row[0] if unknown and "row" in locals() and row else ""
         if not unknown or warning_key not in _WARNED_UNKNOWN_PROJECTS:
-            logger.warning("shadow memory capture failed for %s: %s", task_id, exc)
+            _warn_failure("shadow memory capture failed", exc, task_id)
             if unknown:
                 _WARNED_UNKNOWN_PROJECTS.add(warning_key)
         try:
             if events_path:
                 record_context_event(events_path, "shadow_memory_capture",
-                                     task_id=task_id, outcome="rejected",
-                                     error_type=type(exc).__name__, reason=str(exc)[:200],
+                                     **_failure(exc, task_id), outcome="rejected",
+                                     error_type=type(exc).__name__,
                                      latency_ms=round((perf_counter() - started) * 1000, 3))
-        except Exception:
-            logger.exception("shadow memory capture telemetry failed for %s", task_id)
+        except Exception as event_exc:
+            _warn_failure("shadow memory capture telemetry failed", event_exc, task_id)
 
 
-def capture_merge_best_effort(db_path: str, review_task_id: str) -> None:
+def capture_merge_best_effort(db_path: str, review_task_id: str, *,
+                              own_project: str = "") -> None:
     """Refresh a review outcome after its merge receipt is committed."""
     if not review_task_id:
         return
@@ -606,6 +746,6 @@ def capture_merge_best_effort(db_path: str, review_task_id: str) -> None:
                 in {"0", "false", "no", "off"}):
             return
         capture_task_outcome_record(SQLiteMemoryStorage.existing(str(Path(shadow_db).expanduser())),
-                                    db_path, review_task_id)
-    except Exception:
-        logger.exception("shadow merge outcome capture failed for %s", review_task_id)
+                                    db_path, review_task_id, own_project=own_project)
+    except Exception as exc:
+        _warn_failure("shadow merge outcome capture failed", exc, review_task_id)

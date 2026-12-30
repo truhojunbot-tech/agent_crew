@@ -68,11 +68,24 @@ def test_B_successor_suppresses_parent_and_merged_leaf_carries_pr(harness, monke
         assert _result(client, "review-943", verdict="approve", pr_number=943).status_code == 200
         record_dispatch_provenance(queue, "test-943")
         assert _result(client, "test-943", pr_number=943).status_code == 200
-    assert len(notices) == 1
+    assert notices == []
     assert queue.external_op_get("merge:pr:943")["state"] == "done"
-    assert "task_id=test-943" in notices[0]
-    assert "pr_number=943" in notices[0]
-    assert "lineage_head=impl-943" in notices[0]
+    # #1441: merged-PR lineage_end is state-only (recorded posted=false, not posted).
+    leaf_notices = [
+        e for e in queue.get_exec_state("test-943")["events"]
+        if e["event"] == "coordinator_notice" and e.get("kind") == "lineage_end"
+    ]
+    assert len(leaf_notices) == 1
+    assert leaf_notices[0]["posted"] is False
+    detail = leaf_notices[0]["detail"]
+    assert "task_id=test-943" in detail
+    assert "pr_number=943" in detail
+    assert "lineage_head=impl-943" in detail
+    for parent_id in ("impl-943", "review-943"):
+        assert not [
+            e for e in queue.get_exec_state(parent_id)["events"]
+            if e["event"] == "coordinator_notice" and e.get("kind") == "lineage_end"
+        ]
 
 
 @pytest.mark.parametrize("status", ["needs_human", "failed"])
@@ -156,7 +169,9 @@ def test_C3_unknown_reason_and_summary_do_not_reach_notice_sink(harness, monkeyp
                   if "=" in part)
     assert set(fields) == {"kind", "task_id", "lineage_head", "task_type",
                            "status", "pr_number", "issue", "repo", "reason_code",
-                           "test_not_run_provider"}
+                           "test_not_run_provider",
+                           # Code-made wake decision (notice_policy), no task text.
+                           "wake", "why", "ev"}
 
 
 def test_C3_known_reason_code_passes_through(harness):
@@ -694,7 +709,81 @@ def test_pre_upgrade_saved_repo_less_payload_preserves_original_evidence(
     if delivery_state == "delivered":
         assert notices == []  # Never replay a closed delivery to add routing.
     else:
-        assert notices == [f"agent_crew coordinator notice: kind=lineage_end {saved}"]
+        assert len(notices) == 1
+        assert notices[0].startswith(f"agent_crew coordinator notice: kind=lineage_end {saved} fix: ")
+        assert " wake=" in notices[0]
         # This stays unresolved for a shared target, unlike a legacy claim
         # with no saved detail (which can be reconstructed from task context).
         assert "repo=" not in notices[0]
+
+
+def test_withheld_review_verdict_wakes_the_coordinator(harness, monkeypatch):
+    # PR 1452 crew review P1: the PR head is unreadable, so the server
+    # withholds the approval and enqueues no tester or review. main sent a
+    # plain lineage_end; the wake policy must not file it as a record.
+    app, queue, notices = harness
+    monkeypatch.setattr("agent_crew.github.pr_state", lambda *a, **k: "open")
+    monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: None)
+    posted = []
+    monkeypatch.setattr("agent_crew.github.post_review_comment",
+                        lambda *a, **k: posted.append(a) or True)
+    _task(queue, "review-pub-943", "review", pr_number=943, repo="owner/repo",
+          base_branch="main", reviewed_sha="b" * 40)
+    with TestClient(app) as client:
+        record_dispatch_provenance(queue, "review-pub-943")
+        response = _result(client, "review-pub-943", verdict="approve", pr_number=943)
+    assert response.status_code == 200, response.text
+    assert queue.get_task("review-pub-943").context["review_publication"] == "unknown"
+    assert [task.task_id for task in queue.list_tasks()] == ["review-pub-943"]
+    assert posted == []
+    assert len(notices) == 1
+    assert "kind=lineage_end" in notices[0]
+    assert "status=completed" in notices[0]
+    assert "wake=coordinator why=review_unpublished" in notices[0]
+
+
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_mismatched_review_wakes_once_across_restart(harness, monkeypatch, fail_first):
+    import time
+    from agent_crew.server import notify_lineage_end
+
+    _, queue, notices = harness
+    monkeypatch.delenv("AGENT_CREW_NOTICE_ACTIONABLE_ONLY", raising=False)
+    monkeypatch.delenv("AGENT_CREW_NOTICE_WAKE_POLICY", raising=False)
+    monkeypatch.setattr("agent_crew.github.pr_state",
+                        lambda pr, **kw: "merged" if pr == 1 else "open")
+    name = "review-mismatch-1441"
+    _task(queue, name, "review", pr_number=1090, repo="owner/repo",
+          reviewed_sha="b" * 40)
+    queue.external_op_reserve("merge:pr:1", 1)
+    queue.external_op_mark("merge:pr:1", "done", merge_repo="owner/repo")
+
+    def restart(sink):
+        return create_app(queue._db_path, project="agent_crew", pane_map={},
+                          identity_required=False, watchdog_disabled=True,
+                          anomaly_disabled=True, coordinator_notify_fn=sink)
+
+    def record(message):
+        notices.append(message)
+        return True
+
+    with TestClient(restart((lambda message: False) if fail_first else record)) as client:
+        record_dispatch_provenance(queue, name)
+        response = _result(client, name, verdict="approve", pr_number=1)
+        assert response.status_code == 200, response.text
+        assert response.json()["held"] == "pr_number_mismatch"
+    stored = queue.get_task(name)
+    assert (stored.status, stored.pr_number, stored.context["pr_number"]) == (
+        "needs_human", 1, 1090)
+    assert not any(e.get("posted") is False for e in queue.get_exec_state(name)["events"])
+    assert len(notices) == (0 if fail_first else 1)
+    app = restart(record)
+    with TestClient(app):
+        app.state.watchdog_tick(time.time())
+        app.state.watchdog_tick(time.time())
+    reopened = TaskQueue(queue._db_path)
+    notify_lineage_end(reopened, name, notify_fn=record)
+    assert len(notices) == 1
+    assert "status=needs_human" in notices[0]
+    assert "wake=coordinator" in notices[0]
+    assert reopened.retryable_coordinator_notices() == []

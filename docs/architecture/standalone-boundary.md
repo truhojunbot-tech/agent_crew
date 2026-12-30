@@ -10,7 +10,8 @@ Project discovery accepts `AGENT_CREW_PROJECT_ROOTS` as an `os.pathsep`-separate
 list of roots. When unset, it retains the legacy home-root search. Memory
 capture accepts `AGENT_CREW_MEMORY_PROJECTS_JSON`, an object with `projects`,
 `aliases`, and `repo_disambiguation`; unset or invalid configuration retains
-the existing catalog. These defaults preserve existing project behavior.
+the existing catalog. A server also accepts its own project name, which needs
+no catalog entry. These defaults preserve existing project behavior.
 
 Optional adapters remain in the package but must not become prerequisites for
 the standalone CLI:
