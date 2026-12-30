@@ -177,7 +177,7 @@ def read_rows(path, end):
         db.row_factory = sqlite3.Row
         rows = [dict(r) for r in db.execute("""
             SELECT task_id, task_type, created_at, context, status, pr_number, receipt_id,
-                   status_changed_at, verdict, dispatch_agent FROM tasks
+                   status_changed_at, verdict, dispatch_agent, result_posted_at FROM tasks
             WHERE task_type IN ('implement','review','test') AND created_at < ?
             ORDER BY created_at, task_id""", (end,))]
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -265,7 +265,11 @@ class History:
     def row(self, r, at):
         x, tid = r["context"], r["task_id"]
         end = r["status_changed_at"]
-        done = end and end <= at and r["status"] in TERMINAL_STATUSES
+        finished = r["status"] in TERMINAL_STATUSES
+        if r["kind"] == "implement" and r["status"] == "needs_human":
+            posted = r.get("result_posted_at")
+            finished = posted is not None and posted <= at
+        done = end is not None and end <= at and finished
         if not end and r["status"] in TERMINAL_STATUSES and r["kind"] == "implement":
             raise ValueError("unknown end")
         row = Row(tid, r["build"], x.get("repo"), r["pr"], kind=r["kind"],

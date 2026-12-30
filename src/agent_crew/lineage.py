@@ -30,6 +30,14 @@ class Design:
     takeover: str = ""
     separated: bool = False
 
+    def valid(self, takeover: str | None, reserved: list["Row"]) -> bool:
+        if (not self.id or not self.approved or self.approved != self.current
+                or not self.author or not self.reviewer or self.author == self.reviewer):
+            return False
+        return takeover is None or (
+            self.takeover == takeover and all(r.design_id != self.id for r in reserved)
+        )
+
 
 @dataclass(frozen=True)
 class Signature:
@@ -182,30 +190,40 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         return conflict(q.id)
     if q.prev and not previous:
         missing = q.prev
-    if previous:
-        if previous.repo != q.repo:
-            return conflict(previous.id)
-        if previous.kind in ("implement", "review", "test"):
-            links.add(previous.build)
     if q.root and q.root != q.id:
         named = by_id.get(q.root)
         if named and named.repo != q.repo:
             return conflict(q.root)
-        if not named and q.root not in builds:
+        if named or q.root in builds:
+            links.add(named.build if named else q.root)
+        elif any(r.build == q.root for r in rows):
+            return conflict(q.root)
+        else:
             missing = q.root
-        links.add(named.build if named else q.root)
+    # A retry can identify its takeover by PR or root and its assessment
+    # by a direct predecessor. Only an unspent takeover may use that link.
+    predecessors = {r.build: r.parents for r in rows if r.repo == q.repo and r.parents}
+    parent_review = False
+    if previous:
+        if previous.repo != q.repo:
+            return conflict(previous.id)
+        parent_review = (not q.supersedes and previous.kind in ("review", "test")
+                         and any(previous.build in predecessors.get(b, ()) for b in links))
+        if not parent_review and previous.kind in ("implement", "review", "test"):
+            links.add(previous.build)
     targets = set()
     for ref in q.supersedes:
         found = {r.build for r in rows if r.repo == q.repo and
                  (r.pr == ref if isinstance(ref, int) else r.build == ref)}
         if not found:
-            if ref in by_id or any(r.pr == ref and r.repo != q.repo for r in rows):
+            if ref in by_id or any(r.pr == ref or r.build == ref for r in rows):
                 return conflict(str(ref))
             missing = str(ref)
         targets.update(found)
     if len(links) > 1 or (targets and not links <= targets):
         return conflict(" / ".join(sorted(links | targets)))
     root = next(iter(links), q.id)
+    parents = predecessors.get(root, ())
     selected = links | targets | set(f.joined)
     # A takeover closes its predecessors, but keeps their holds and reservations.
     while True:
@@ -277,6 +295,7 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
             resets.append(landing.at)
     landed = max(resets, default=0)
     reserved, spent, legacy = [], [], {}
+    writers = []
     originals = {}
     joined_rounds = 0
     for row in implementations:
@@ -296,6 +315,9 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
             continue
         if row.end is None:
             return evidence(row)
+        # Landing resets spent steps, but the last two writers can straddle it.
+        if row.step != 0 and row.id != originals.get(row.build):
+            writers.append(row)
         if row.end < landed:
             continue
         if row.step is None:
@@ -304,8 +326,10 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         spent.append(row)
 
     highest = max([r.step for r in spent if r.step is not None] + list(legacy.values()), default=-1)
-    first = takeover or (highest < 0 and any(r.build == root and r.parents for r in chain)
-                         and not landed)
+    retry = bool(parents) and not takeover and highest < 0 and not landed
+    if parent_review and not retry:
+        return conflict(" / ".join(sorted((root, previous.build))))
+    first = takeover or retry
     step = 3 if first else highest + 1
     if joined_rounds >= 14:
         if count >= 2:
@@ -316,10 +340,13 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
             return refuse("takeovers_spent", root, TAKEOVERS)
         return correct("rounds_spent", root, "Submit a takeover with a new approved design "
                        "and all first-row requirements")
+    request_root = q.id if takeover else root
+    valid_design = q.design is not None and q.design.valid(request_root if first else None, reserved)
     if step >= 3:
+        exempt = closed.difference(parents) if retry else closed
         prohibited = q.prohibited or next((r.prohibited for r in implementations
-                                          if r.prohibited and r.build not in closed), "")
-        if prohibited and (q.prohibited or not first or not q.design or not q.design.separated):
+                                          if r.prohibited and r.build not in exempt), "")
+        if prohibited and (q.prohibited or not first or not valid_design or not q.design.separated):
             return correct("held", prohibited, "Submit a reversible internal takeover with a new "
                            "independently approved design confirming complete separation")
     if q.automatic:
@@ -332,25 +359,28 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
             return refuse("not_authorized", "poster", "Report the recognition defect to Alfred")
         return correct("not_authorized", "poster", "Repost with the correct coordinator name "
                        "from this project's coordinator session", "project coordinator")
-    if step >= 3 and q.risk == 3:
-        sig = f.signature
-        scope = (q.repo, q.issue, pr, q.id if takeover else root, q.prev, f.head, q.id)
-        if (not sig or sig.used or sig.scope != scope or not q.issue or not f.head
-                or not sig.issued <= f.now < sig.expires or sig.expires - sig.issued > 172800):
-            return hold("signature", "signature")
-
     used = {r.prev for r in reserved if r.prev}
     if step >= 3:
-        if not f.head:
-            return evidence(previous or implementations[-1]) if previous or implementations else hold("github", "head")
+        review_builds = parents if retry else targets or {root}
         reviews = [r for r in chain if r.kind in ("review", "test") and r.adverse
-                   and r.build in (targets or {root}) and r.head == f.head and r.end is not None]
+                   and r.build in review_builds and r.head == f.head and r.end is not None]
         newest = max((r.end for r in reviews), default=None)
         latest = [r.id for r in reviews if r.end == newest]
+        review = q.prev
+        if retry and review is None and len(latest) == 1:
+            review = latest[0]
+        if q.risk == 3:
+            sig = f.signature
+            scope = (q.repo, q.issue, pr, request_root, review, f.head, q.id)
+            if (not sig or sig.used or sig.scope != scope or not q.issue or not f.head
+                    or not sig.issued <= f.now < sig.expires or sig.expires - sig.issued > 172800):
+                return hold("signature", "signature")
+        if not f.head:
+            return evidence(previous or implementations[-1]) if previous or implementations else hold("github", "head")
         if len(latest) != 1 or latest[0] in used:
             return need("finding", "Request a fresh adverse review or failed test of the "
                         "required head", "prev_task_id")
-        if q.prev != latest[0]:
+        if review != latest[0]:
             return need("finding", "Set prev_task_id to the newest eligible assessment and repost",
                         latest[0])
     elif q.prev in used:
@@ -363,18 +393,12 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         return need("finding", "Supply a new unused finding and its cause")
     if step in (3, 4, 6) and not q.finding.strip():
         return need("finding", "Supply what failed and why")
-    if step == 5 or first:
-        d = q.design
-        if (not d or not d.id or not d.approved or d.approved != d.current
-                or not d.author or not d.reviewer or d.author == d.reviewer
-                or first and (d.takeover != (q.id if takeover else root)
-                              or any(r.design_id == d.id for r in reserved))):
-            if repeated:
-                return need("design_ref", "Supply the independently approved step-5 design")
-            return need("design_ref", "Supply a valid independently approved design_ref")
+    if (step == 5 or first) and not valid_design:
+        if repeated:
+            return need("design_ref", "Supply the independently approved step-5 design")
+        return need("design_ref", "Supply a valid independently approved design_ref")
     if step == 6:
-        writers = sorted((r for r in spent if r.step != 0 and r.id != originals.get(r.build)),
-                         key=lambda r: r.end)[-2:]
+        writers = sorted(writers, key=lambda r: r.end)[-2:]
         if len(writers) < 2:
             return evidence(spent[-1])
         for row in writers:

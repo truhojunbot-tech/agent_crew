@@ -1,5 +1,6 @@
 """Design v4.2 §5 and §10, PR 1. Times are seconds, heads are opaque."""
 import json
+import os
 import sqlite3
 import subprocess
 from dataclasses import replace
@@ -75,10 +76,39 @@ def test_07_three_failures_without_work():
     check(Q, history(0) + [work(1, id=str(i), after="a") for i in range(3)], 1)
 
 
+@pytest.mark.parametrize("link", [{"pr": 42}, {"pr": None, "root": "second"}])
+@pytest.mark.parametrize("prev", ["review", None])
+def test_takeover_no_work_retries_step_three(link, prev):
+    attempt = takeover(after="a", start_head="h", prev="review", finding=Q.finding,
+                       design_id=D.id, end=90)
+    rows = history(6) + [attempt]
+    retry = replace(Q, **link, prev=prev, design=replace(D, takeover="second"))
+    check(retry, rows, 3)
+    newer = replace(REVIEW, kind="test", id="newer", end=100)
+    assert check(replace(retry, prev="review"), rows+[newer], "round_needs:finding").block == "newer"
+    check(replace(retry, prev="newer"), rows+[newer], 3)
+    check(replace(retry, prev=None), rows+[newer], 3)
+    check(retry, rows+[replace(newer, id="parallel", end=80)], "round_needs:finding")
+    restricted = [work(prohibited="external"), REVIEW, attempt]
+    assert check(retry, restricted, "held").block == "external"
+    check(replace(retry, design=replace(retry.design, separated=True)), restricted, 3)
+    check(replace(retry, prev="review"), history(6)+[takeover()], "lineage_conflict")
+
+
+def test_takeover_retry_binds_signature_to_inferred_review():
+    rows = history(6) + [takeover(after="a", start_head="h", prev="review")]
+    retry = replace(Q, pr=42, issue=9, prev=None, risk=3, design=replace(D, takeover="second"))
+    scope = ("repo", 9, 42, "second", "review", "h", "next")
+    check(retry, rows, 3, replace(F, signature=replace(SIG, scope=scope)))
+    unbound = replace(SIG, scope=(*scope[:4], None, *scope[5:]))
+    assert check(retry, rows, "held", replace(F, signature=unbound)).block == "signature"
+
+
 @pytest.fixture
 def git(tmp_path):
     def run(*args):
-        return subprocess.check_output(["git", "-C", str(tmp_path), *args])
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args],
+                                       env=dict(os.environ, GIT_EDITOR="true"))
     run("init", "-q", "-b", "main")
     run("config", "user.name", "Test")
     run("config", "user.email", "test@example.org")
@@ -115,7 +145,8 @@ def test_08_clean_rebase_moving_hunk(git, tmp_path):
     check(Q, [work(), work(1, before=before, after=patch(git)), REVIEW], 1)
 
 
-def test_09_conflict_resolution_changes_diff(git, tmp_path):
+def test_09_conflict_resolution_changes_diff(git, tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_EDITOR", "false")
     path = branch(git, tmp_path)
     before = patch(git)
     git("switch", "-q", "main")
@@ -125,7 +156,7 @@ def test_09_conflict_resolution_changes_diff(git, tmp_path):
         git("rebase", "main")
     path.write_bytes(b"resolved\n")
     git("add", ".")
-    git("-c", "core.editor=true", "rebase", "--continue")
+    git("rebase", "--continue")
     check(Q, [work(), work(1, before=before, after=patch(git)), REVIEW], 2)
 
 
@@ -153,6 +184,16 @@ def test_15_conflicting_pr_fields():
     answer = check(replace(Q, context_pr=42), history(0), "lineage_conflict")
     assert "41" in answer.block and "42" in answer.block
     check(replace(Q, context_pr=41), history(0), 1)
+
+
+@pytest.mark.parametrize("link", [{"pr": 41}, {"supersedes": (41,)}])
+def test_unknown_root_with_valid_link(link):
+    assert check(replace(R, root="missing", **link), history(0), "unknown_reference").block == "missing"
+
+
+@pytest.mark.parametrize("link", [{"root": "foreign"}, {"supersedes": ("foreign",)}])
+def test_foreign_build_without_matching_row_id(link):
+    check(replace(R, **link), [work(repo="other", build="foreign")], "lineage_conflict")
 
 
 def test_17_other_denied_receipt():
@@ -271,6 +312,14 @@ def test_39_finished_after_merge():
     check(Q, [work(), work(2, end=51), REVIEW], 3, replace(F, landings=(BATCH,)))
 
 
+def test_39_last_two_writers_span_landing():
+    rows = history(4) + [work(5, end=51)]
+    facts = replace(F, landings=(BATCH,))
+    check(Q, rows, 6, facts)
+    for family in ("a", "b"):
+        check(Q, rows, "round_needs:family", replace(facts, family=family))
+
+
 def test_40_external_even_signed():
     check(replace(Q, risk=3, issue=9, prohibited="external"), history(2),
           "held", replace(F, signature=SIG))
@@ -328,6 +377,16 @@ def test_58_separation(category):
     separated = replace(T, design=replace(D, separated=True))
     check(separated, rows, 3)
     check(separated, rows+[work(1, id="held", hold="denied")], "held")
+
+
+@pytest.mark.parametrize("risk", [2, 3])
+@pytest.mark.parametrize("invalid", [{"current": "edited"}, {"reviewer": "a"}, {"id": "used"},
+                                     {"takeover": "other"}, {"approved": ""}, {"id": ""}])
+def test_58_invalid_design_cannot_establish_separation(risk, invalid):
+    rows = [work(prohibited="excluded", design_id="used"), REVIEW]
+    q = replace(T, risk=risk, prev=None, design=replace(D, separated=True, **invalid))
+    answer = check(q, rows, "held")
+    assert answer.block == "excluded" and "separation" in answer.action
 
 
 def test_59_lost_then_recovered():
@@ -415,11 +474,11 @@ def test_replay_missing_inputs_and_secret(tmp_path, capsys):
     path = tmp_path / "tasks.db"
     with sqlite3.connect(path) as conn:
         conn.execute("create table tasks (task_id, task_type, created_at, context, status, "
-                     "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent)")
-        conn.execute("insert into tasks values (?,?,?,?,?,?,?,?,?,?)",
+                     "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent, result_posted_at)")
+        conn.execute("insert into tasks values (?,?,?,?,?,?,?,?,?,?,?)",
                      ("missing", "implement", 99, json.dumps({"repo": "x", "risk_tier": 1,
                        "result_commit": "1"*40, "worktree_base_sha": "2"*40}),
-                      "completed", 4, None, 100, None, None))
+                      "completed", 4, None, 100, None, None, 100))
     original = path.read_bytes()
     result = replay(path, tmp_path, [{"command": secret, "answer": secret}], 101)
     assert result["not_available"] == 2 and result["same"] == 0
@@ -468,7 +527,7 @@ def test_replay_observed_answer_and_unavailable_new_enqueue(tmp_path):
     path = tmp_path/"tasks.db"
     with sqlite3.connect(path) as conn:
         conn.execute("create table tasks (task_id, task_type, created_at, context, status, "
-                     "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent)")
+                     "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent, result_posted_at)")
     payload = {"task_id": "first", "task_type": "implement", "context": {"repo": "repo", "risk_tier": 2}}
     item = {"at": "2026-12-30T00:00:00Z", "command": json.dumps(payload),
             "answer": ('POST_FAILED {"reason":"POST_FAILED","detail":'
@@ -489,6 +548,32 @@ def test_join_cannot_continue_past_fourteen_changed_rounds():
         rows.extend(work(i, id=f"{build}{i}", build=build, pr=pr) for i in range(6))
     result = check(Q, rows, "rounds_spent", replace(F, joined=("a", "b")))
     assert "Alfred" in result.action
+
+
+@pytest.mark.parametrize("posted, end, expected", [
+    (99, 100, 1), (100, 100, 1), (None, 100, "sibling_active"),
+    (101, 100, "sibling_active"), (99, 101, "sibling_active"), (99, None, "sibling_active"),
+])
+def test_replay_needs_human_as_of_request(tmp_path, posted, end, expected):
+    from scripts.replay_lineage_rule import History, read_rows
+
+    path = tmp_path / "tasks.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("create table tasks (task_id, task_type, created_at, context, status, "
+                     "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent, result_posted_at)")
+        conn.execute("insert into tasks values (?,?,?,?,?,?,?,?,?,?,?)",
+                     ("root", "implement", 90, json.dumps({"repo": "repo", "risk_tier": 2}),
+                      "needs_human", 41, None, end, None, "codex", posted))
+    record, = read_rows(path, 200)
+    history = History(tmp_path, "main", 200)
+    history.add(record, True)
+    history.deltas["root"] = ("a", "b")
+    row = history.row(record, 100)
+    check(replace(R, pr=41), [row], expected)
+    if expected == 1:
+        assert (row.before, row.after, row.end) == ("a", "b", end)
+    else:
+        assert row.before is row.after is row.end is None
 
 
 def test_replay_takeover_cannot_restart_at_zero(tmp_path):
