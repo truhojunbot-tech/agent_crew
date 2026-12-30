@@ -21,6 +21,72 @@ from typing import Literal, NamedTuple
 from agent_crew.protocol import RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number
 from agent_crew.risk_tier import risk_declaration
 from agent_crew.role_mapping import PANE_PROVIDERS, provider_family
+from agent_crew.task_state import TERMINAL_STATUSES
+
+_CLEARED_HUMAN_GATE_STATES = frozenset({"NOT_REQUIRED", "APPROVED"})
+_LIVE_HUMAN_GATE_STATES = frozenset({"PENDING", "DENIED"})
+_LIVE_RUNTIME_STATES = frozenset({"HOLD", "STOP", "PARK"})
+_CEA_GRANT_KEYS = frozenset({"state", "decision_id"})
+
+
+def _reject_duplicate_json_keys(pairs):
+    """JSON ``object_pairs_hook`` that rejects duplicate object member names."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _reject_nonstandard_json_constant(constant: str):
+    raise ValueError(f"non-standard JSON constant: {constant!r}")
+
+
+def _parse_human_gate_state(raw_json: str):
+    """Parse ``human_gate_state`` JSON strictly, rejecting duplicate object keys."""
+    return json.loads(
+        raw_json,
+        object_pairs_hook=_reject_duplicate_json_keys,
+        parse_constant=_reject_nonstandard_json_constant,
+    )
+
+
+def _is_live_human_gate_state(parsed_gate) -> bool:
+    """Return True when ``human_gate_state`` records a live PENDING/DENIED hold."""
+    if isinstance(parsed_gate, str):
+        return parsed_gate in _LIVE_HUMAN_GATE_STATES
+    if isinstance(parsed_gate, dict):
+        state = parsed_gate.get("state")
+        return isinstance(state, str) and state in _LIVE_HUMAN_GATE_STATES
+    return False
+
+
+def _is_cleared_human_gate_state(parsed_gate) -> bool:
+    """Return True iff a terminal ``HUMAN_GATE`` receipt's gate state is cleared.
+
+    #1428 allows ``NOT_REQUIRED`` / ``APPROVED`` (string or object form).
+    ``GRANTED`` clears only with the CEA §3 object shape
+    ``{"state": "GRANTED", "decision_id": "<nonempty>"}`` (cea/receipt.py,
+    cea/engine.py::_gate_json); scalar ``"GRANTED"`` or missing/null/empty/
+    wrong-type/extra-key objects fail closed.
+    """
+    if isinstance(parsed_gate, str):
+        return parsed_gate in _CLEARED_HUMAN_GATE_STATES
+    if isinstance(parsed_gate, dict):
+        state = parsed_gate.get("state")
+        if not isinstance(state, str):
+            return False
+        if state in _CLEARED_HUMAN_GATE_STATES:
+            return True
+        if state == "GRANTED":
+            decision_id = parsed_gate.get("decision_id")
+            return (
+                set(parsed_gate.keys()) == _CEA_GRANT_KEYS
+                and isinstance(decision_id, str)
+                and bool(decision_id.strip())
+            )
+    return False
 
 
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -1511,10 +1577,68 @@ def _replacement_graph(by_id, declared, context):
     return _reachable_nodes(seeds, edges), replacements, candidates
 
 
-def _replacement_root_count(conn, parsed, by_id, declared, context):
+def replacement_pr(pr_number, ctx, repo):
+    """Only the stamped root's own PR can establish the #1510 exception."""
+    stamp = ctx.get("cap_inherited_from")
+    prior = stamp.get("pr_numbers") if isinstance(stamp, dict) else None
+    if (not isinstance(prior, list) or not prior or ctx.get("repo") != repo
+            or any(type(p) is not int or p <= 0 for p in prior)):
+        return None
+    key = successor_pr_identity(pr_number, ctx)
+    return key if key and key[1] not in prior else None
+
+
+def read_design_only_prs(parsed, context, declared, facts):
+    """Prefetch reachable replacement PRs for a supersession (#1510)."""
+    if not declared:
+        return
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
+    nodes, replacements, _ = _replacement_graph(by_id, declared, context)
+    for node in nodes & replacements:
+        row, ctx = by_id[node]
+        key = replacement_pr(row["pr_number"], ctx, context.get("repo"))
+        if key:
+            _design_diff(key, facts, lookup=True)
+
+
+def _design_diff(key, facts, *, lookup):
+    """Cache only the file fact. PR ownership can change on a snapshot retry."""
+    from agent_crew.github import pr_changes_only_design
+
+    if facts is None:
+        return lookup and pr_changes_only_design(*key)
+    if lookup and key not in facts:
+        facts[key] = pr_changes_only_design(*key)
+    return facts.get(key) is True
+
+
+def design_only_root(row, ctx, repo, facts, *, parsed, request=None, own=None, lookup=False):
+    """The entire stored lineage must own one new PR, including the proposed round."""
+    key = replacement_pr(row["pr_number"], ctx, repo)
+    if not key or (request is not None and successor_pr_identity(*request) != key):
+        return False
+    if not _design_diff(key, facts, lookup=lookup):
+        return False
+    root = row["task_id"]
+    if own is None:
+        members, error = _resolved_chain(parsed, {root})
+        if error:
+            return False
+        own = {r["task_id"]: (r, c) for r, c in members}
+    if any(successor_pr_identity(r["pr_number"], c) != key for r, c in own.values()):
+        return False
+    # A join to a second root cannot make its PR part of this root's allowance.
+    return (all(_parsed_root(own, node) == root for node in own)
+            and _fresh_replacement_cap(root, own, ctx["cap_inherited_from"], key[1], parsed))
+
+
+def _replacement_root_count(conn, parsed, by_id, declared, context, *, design_prs=None):
     """Count admitted implement roots across the issue and its replacement graph."""
     nodes, replacements, candidates = _replacement_graph(by_id, declared, context)
-    reachable = replacements & nodes
+    # Keep the full graph for reachability and nested admission boundaries.
+    reachable = {node for node in replacements & nodes
+                 if not design_only_root(*by_id[node], context.get("repo"), design_prs,
+                                         parsed=parsed)}
     candidates &= reachable
     if not candidates:
         return len(reachable)
@@ -1857,7 +1981,7 @@ def _resolve_supersession(conn, *, project, description, context, task_id, parse
 
 
 def admit_superseding_root(conn, *, project, description, task_context, task_id,
-                           parsed=None):
+                           parsed=None, design_prs=None):
     """#1216: a root that supersedes an exhausted lineage needs the same RCA.
 
     Returns ``None`` for an ordinary root, or the context fields the admitted
@@ -1896,7 +2020,8 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
             "root_task_ids": sorted(declared)}}
     if _design_rebuild_spent(conn, by_id, declared, context):
         raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_rebuild_spent")
-    if prs and _replacement_root_count(conn, parsed, by_id, declared, context) >= 2:
+    if prs and _replacement_root_count(
+            conn, parsed, by_id, declared, context, design_prs=design_prs) >= 2:
         raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_round_required")
     return {"cap_inherited_from": history}
 
@@ -3434,6 +3559,7 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
     # including malformed/unresolved rows so missing/broken successors taint
     # the roots they claim to supersede.
     superseded_by = {}
+    pending_named = []
     # Fetch only stamped descriptions, including on a projection-cache hit.
     # The cached project projection does not track description edits.
     entries = {entry[0]["task_id"]: entry for entry in parsed}
@@ -3496,6 +3622,8 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
                          and (not raw_prs or set(raw_prs) == declared))
         if valid:
             declared_owners = set()
+            # A stamp may name roots without declaring any or all of their PRs.
+            claimed_roots = set(named)
             for p_num in raw_prs or declared:
                 owners, unresolved = _roots_owning_pr(p_num, my_repo)
                 declared_owners.update(owners)
@@ -3504,10 +3632,10 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
                     # cannot supply a replacement edge or resolve a blocker.
                     claims = {roots_by_id[t] for t in rows_by_pr.get(p_num, ())
                               if row_meta[t][2] in (None, my_repo)}
-                    if (not claims <= priors or not claims & named
-                            or claims & tainted_roots):
+                    if not claims <= priors or not claims & named:
                         valid = False
                         break
+                    claimed_roots.update(claims)
                 elif unresolved or len(owners) != 1 or not owners <= priors:
                     valid = False
                     break
@@ -3517,6 +3645,9 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
             valid = valid and all(root_repos.get(p) == {my_repo} for p in priors)
         if not valid:
             _taint_supersession_refs()
+            continue
+        if named:
+            pending_named.append((my_root, named, claimed_roots))
             continue
         for prior in priors:
             superseded_by.setdefault(prior, set()).add(my_root)
@@ -3532,6 +3663,13 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
             tainted_roots.update(r for r in intent_roots if r is not None)
         elif len(intent_roots) > 1:
             tainted_roots.update(intent_roots)
+
+    # A later stamp or ambiguous intent can taint an earlier claim. Withhold
+    # all edges from that stamp without tainting the valid replacement (#1537).
+    for successor, named, claimed_roots in pending_named:
+        if claimed_roots.isdisjoint(tainted_roots):
+            for prior in named:
+                superseded_by.setdefault(prior, set()).add(successor)
 
     # Compute per-root landed candidates.
     candidates = {}
@@ -4430,7 +4568,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              parsed=None, record=True, comment_records=None,
                              current_pr_head=None, verify_execute_start=None,
                              admitted_receipt=None, branch=None, rebuild_facts=None,
-                             pr_states=None, allow_pr_state_lookup=False, verified_snapshot=None):
+                             pr_states=None, allow_pr_state_lookup=False, verified_snapshot=None,
+                             design_prs=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -4592,21 +4731,49 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # human_gate_state is TEXT NOT NULL with no JSON CHECK, so the batch must
     # not json_extract a row the ordered loop may never reach: classify each
     # receipt version here and let the loop raise the first refusal it meets.
-    receipt_verdicts = {}
+    # #1428: a receipt holds only while its owner gate is still live:
+    # human_gate_state PENDING/DENIED (JSON string or object), runtime_state
+    # HOLD/STOP/PARK, or decision='HUMAN_GATE' on a non-terminal row. A
+    # terminal row's HUMAN_GATE receipt clears only for unique-key
+    # NOT_REQUIRED/APPROVED or a unique-key CEA GRANTED object with a valid
+    # nonempty string decision_id; duplicate JSON object keys (including
+    # escaped names decoding to the same key) are rejected as corrupt/held and
+    # every other shape fails closed.
+    open_receipt_verdicts = {}
+    terminal_receipt_verdicts = {}
     for r in conn.execute(
-        "SELECT receipt_id, json_valid(human_gate_state) AS gate_valid, "
-        "decision='HUMAN_GATE' OR runtime_state IN ('HOLD', 'STOP', 'PARK') "
-        "OR CASE WHEN json_valid(human_gate_state) "
-        "THEN json_extract(human_gate_state, '$.state') IN ('PENDING', 'DENIED') END AS held "
+        "SELECT receipt_id, decision, runtime_state, "
+        "json_valid(human_gate_state) AS gate_valid, "
+        "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
         "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
         (json.dumps([row["receipt_id"] for row, _ in authority_rows
                      if row["receipt_id"] is not None]),),
     ):
+        rid = r["receipt_id"]
+        gate_valid = bool(r["gate_valid"])
+        parsed_gate = None
+        if gate_valid:
+            try:
+                parsed_gate = _parse_human_gate_state(r["gate_json"])
+            except (ValueError, TypeError, RecursionError):
+                gate_valid = False
+        live_hold = (
+            r["runtime_state"] in _LIVE_RUNTIME_STATES
+            or (gate_valid and _is_live_human_gate_state(parsed_gate))
+        )
+        human_gate = r["decision"] == "HUMAN_GATE"
         # Any held version holds the receipt, as the per-row EXISTS did.
-        if r["held"]:
-            receipt_verdicts[r["receipt_id"]] = "owner_gate:receipt"
-        elif not r["gate_valid"]:
-            receipt_verdicts.setdefault(r["receipt_id"], "owner_gate:receipt_corrupt")
+        if live_hold or human_gate:
+            open_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            open_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+
+        if live_hold:
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            terminal_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+        elif human_gate and not _is_cleared_human_gate_state(parsed_gate):
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
     canary_held = {r["task_id"] for r in conn.execute(
         "SELECT task_id FROM tokenomics_shadow_receipts "
         "WHERE task_id IN (SELECT value FROM json_each(?)) "
@@ -4614,10 +4781,13 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         (json.dumps([row["task_id"] for row, _ in authority_rows]),),
     )}
     for row, _ in authority_rows:
-        verdict = (receipt_verdicts.get(str(row["receipt_id"]))
-                   if row["receipt_id"] is not None else None)
-        if verdict:
-            return deny(verdict)
+        if row["receipt_id"] is not None:
+            verdicts = (terminal_receipt_verdicts
+                        if row["status"] in TERMINAL_STATUSES
+                        else open_receipt_verdicts)
+            verdict = verdicts.get(str(row["receipt_id"]))
+            if verdict:
+                return deny(verdict)
         if row["task_id"] in canary_held:
             return deny("owner_gate:canary_HELD")
     if blocker is None and "technical_extra_round" not in context:
@@ -4990,6 +5160,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     inherited = root_ctx.get("cap_inherited_from")
     if "cap_inherited_from" in root_ctx and not _valid_cap_history(inherited):
         return deny("UNKNOWN_LINEAGE:cap_history")
+    # Ignore usage only for this root's local ladder. superseded_cap_history
+    # still carries the original stamp forward once to a later code root.
+    if design_only_root(root_row, root_ctx, repo, design_prs, parsed=parsed, own=by_id,
+                        request=(pr, context),
+                        lookup=allow_pr_state_lookup and not record and not conn.in_transaction):
+        inherited = {}
     inherited = inherited or {}
     replacement_root = _has_replacement_rca(root_row, root_ctx, inherited)
     fresh = replacement_root and _fresh_replacement_cap(root, by_id, inherited, pr, parsed)

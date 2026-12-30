@@ -127,7 +127,7 @@ from agent_crew.role_mapping import (
     gemini_athena_only_refusal, gemini_context_refusal, gemini_implementer_binding_refusal,
     PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_agy_claude,
     is_agy_runner, is_gemini_family, pane_provider,
-    provider_family, resolve_agent_role,
+    provider_family, provider_pin_refusal, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
 )
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
@@ -10028,6 +10028,9 @@ def create_app(
             _escalation_refusal = model_escalation_refusal(ctx, task_failure_rca(ctx))
             if _escalation_refusal:
                 raise HTTPException(status_code=422, detail=_escalation_refusal)
+        _pin_refusal = provider_pin_refusal(task.task_type, ctx)
+        if _pin_refusal is not None:
+            raise HTTPException(status_code=422, detail=_pin_refusal)
         if (ctx.get("directive") or ctx.get("op")) and not ctx.get("external_operation_id"):
             raise HTTPException(status_code=422, detail="directive requires external_operation_id")
         is_rebase_directive = (task.task_type == "implement" and
