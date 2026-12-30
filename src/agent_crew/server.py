@@ -4582,6 +4582,9 @@ def create_app(
         if (held["rule"] != _pool_signal.HOLD or held.get("invalid")
                 or _pool_grant_for(task, source, held)):
             return None
+        allowed_families = q().family_bound_reroute_families(task)
+        if allowed_families is not None and not (allowed_families - {provider_family(source)}):
+            return None
 
         # A legacy ungated Codex or last-valid Claude signal isn't an
         # admissions_effective decision. Gemini has its own model window.
@@ -4599,7 +4602,7 @@ def create_app(
                 signal["grant_id"] = grant["grant_id"]
                 granted.add(pool)
         admitted = opened | granted
-        if not admitted:
+        if not admitted or (allowed_families is not None and not (admitted & allowed_families)):
             return None
 
         prior = set()
@@ -4630,7 +4633,9 @@ def create_app(
                                     *_DISPATCH_DISCUSS_WORKTREES, *worktree_map))
         for agent in candidates:
             family = provider_family(agent)
-            if (family not in admitted or agent in ROLE_BOUND_PROVIDERS
+            if (family not in admitted
+                    or (allowed_families is not None and family not in allowed_families)
+                    or agent in ROLE_BOUND_PROVIDERS
                     or role_policy_refusal("implementer", agent, project)
                     or gemini_athena_only_refusal(project, agent, task_type=task.task_type)
                     or not (_DISPATCH_DISCUSS_WORKTREES.get(agent) or _agent_worktree(
