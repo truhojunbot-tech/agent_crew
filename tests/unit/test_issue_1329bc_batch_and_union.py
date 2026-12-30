@@ -96,16 +96,25 @@ def crew(setup, tmp_path, monkeypatch):  # noqa: F811
     return Crew(queue, shas, base)
 
 
+class Api(dict):
+    """Answers by API path, and the paths that were asked for."""
+
+    def __init__(self):
+        super().__init__()
+        self.asked = []
+
+
 @pytest.fixture
 def gh(monkeypatch):
     """GitHub answers by API path; a path that is not set fails to read."""
-    api = {}
+    api = Api()
     run = subprocess.run
 
     def fake(args, **kwargs):
         if args[0] != "gh":
             return run(args, **kwargs)
         assert args[:2] == ["gh", "api"] and kwargs["timeout"] <= 5.0
+        api.asked.append(args[2])
         found = args[2] in api
         if not found and kwargs.get("check"):
             raise subprocess.CalledProcessError(1, args)
@@ -543,3 +552,135 @@ def test_a_covering_check_reads_git_outside_the_write_lock(crew, monkeypatch):
     monkeypatch.setattr(union_tests, "_is_ancestor", probe)
     assert crew.cascade("r988") is None
     assert crew.events("r988", "covered_by_union")
+
+
+def squash_landed(api, pr, sha):
+    """A squashed batch carried ``pr`` at ``sha``; the leaf PR itself stays open."""
+    pull(api, pr, sha)
+    batch = pull(api, 1006, OTHER, state="closed", merged=True, body=trailer((pr, sha)))
+    api[f"repos/{REPO}/commits/{sha}/pulls"] = [batch]
+    api[f"repos/{REPO}/commits/{SQUASH}/pulls"] = [batch]
+    api[f"repos/{REPO}/branches/main"] = {"name": "main", "commit": {"sha": TIP}}
+    contains(api, sha, OTHER)
+    contains(api, SQUASH, TIP)
+
+
+def entry(crew, name, pr, sha, number, repo=REPO):
+    """An open entry on a review row; two reviews of one PR head are not admitted."""
+    crew.approve(name, number, crew.divergent)
+    crew.queue.record_post_review_outcome(name, "awaiting_batch", pr=pr, head=sha, repo=repo)
+
+
+def closed(crew, name):
+    return [e["reason"] for e in crew.events(name, "awaiting_batch_closed")]
+
+
+def stale_rebased_pr_landed(crew, gh, now):
+    crew.batch()
+    crew.review("r1", 988, crew.first)
+    crew.review("r2", 988, crew.second)
+    entry(crew, "r2-again", 988, crew.second, 2000)
+    squash_landed(gh, 988, crew.second)
+    crew.tick(now + 2 * DAY)
+    assert closed(crew, "r1") == ["superseded"]
+    assert closed(crew, "r2") == closed(crew, "r2-again") == ["landed"]
+    # Nothing is left to read, also when GitHub is down.
+    gh.clear()
+    gh.asked.clear()
+    crew.tick(now + 3 * DAY)
+    crew.tick(now + 4 * DAY, state={})
+
+
+def stale_next_approval_got_a_row(crew, gh, now):
+    crew.batch()
+    crew.review("r1", 988, crew.first)
+    crew.setting({"post_review_test": "row"})
+    assert crew.review("r2", 988, crew.second) == "test-r2"
+    gh.asked.clear()  # admission of test-r2 read its own PR
+    crew.tick(now + 2 * DAY)
+    assert closed(crew, "r1") == ["superseded"]
+
+
+def stale_moved_then_unread(crew, gh, now):
+    crew.batch()
+    crew.review("r1", 988, crew.first)
+    pull(gh, 988, crew.second)
+    crew.tick(now + 2 * DAY)
+    assert closed(crew, "r1") == []
+    gh.clear()
+    gh.asked.clear()
+    crew.tick(now + 3 * DAY)
+    assert gh.asked == [f"repos/{REPO}/pulls/988"]
+    gh.asked.clear()
+
+
+def stale_coverage(crew, gh, now):
+    crew.queue.enqueue(union_task(crew.union, constituents((988, crew.first))))
+    assert crew.review("r1", 988, crew.first) is None
+    assert crew.review("r2", 988, crew.second) == "test-r2"
+    gh.asked.clear()
+    crew.finish_union("failed")
+    crew.tick(now)
+
+
+def stale_review_replayed(crew, gh, now):
+    crew.batch()
+    crew.review("r1", 988, crew.first)
+    crew.review("r2", 988, crew.second)
+    crew.tick(now)
+    assert closed(crew, "r1") == ["superseded"]
+    assert crew.queue.has_successor("r1") and crew.cascade("r1") is None
+    crew.tick(now)
+    assert crew.queue.get_task("test-r1") is None
+    assert len(crew.events("r1", "awaiting_batch")) == 1
+
+
+def foreign_union_repo(crew, gh, now):
+    crew.queue.enqueue(bare_union(crew, repo="foreign/repo"))
+    assert "constituent_prs" not in crew.queue.get_task("test-union-1006").context
+    assert crew.events("test-union-1006", "constituents_unread")
+
+
+def foreign_union_project(crew, gh, now):
+    task = bare_union(crew)
+    task.project = "other"
+    crew.queue.enqueue(task)  # refused only while admission is enforced; never read
+    assert "constituent_prs" not in crew.queue.get_task("test-union-1006").context
+
+
+def foreign_union_unknown_repos(crew, gh, now):
+    crew.queue._project_repos = []
+    crew.queue.enqueue(bare_union(crew))
+    assert crew.events("test-union-1006", "constituents_unread")
+
+
+def foreign_overdue_entry(crew, gh, now):
+    entry(crew, "r1", 988, crew.first, 2000, repo="foreign/repo")
+    assert len(crew.tick(now + 2 * DAY)) == 1  # not provable, so it stays open and is named
+    crew.sent.clear()
+
+
+@pytest.mark.real_pull_body
+@pytest.mark.parametrize("place", [
+    stale_rebased_pr_landed, stale_next_approval_got_a_row, stale_moved_then_unread,
+    stale_coverage, stale_review_replayed, foreign_union_repo, foreign_union_project,
+    foreign_union_unknown_repos, foreign_overdue_entry], ids=lambda place: place.__name__)
+def test_no_read_or_notice_for_a_stale_or_foreign_pr_head(crew, gh, place):
+    """One row per place that reads GitHub or sends a notice about a PR head."""
+    place(crew, gh, time.time())
+    assert gh.asked == []
+    assert crew.sent == []
+
+
+def test_a_second_approval_of_a_head_keeps_the_first_clock(crew, gh):
+    crew.batch()
+    pull(gh, 988, crew.second)
+    for number, sha in [(1, crew.first), (2, crew.second), (3, crew.second)]:
+        entry(crew, f"r{number}", 988, sha, 2000 + number)
+    now = time.time()
+    with crew.queue._connect() as conn:
+        for name, age in [("r1", 3 * DAY), ("r2", DAY + 60), ("r3", 0)]:
+            conn.execute("UPDATE task_exec_events SET at=? WHERE task_id=? AND event=?",
+                         (now - age, name, "awaiting_batch"))
+    [notice] = crew.tick(now)
+    assert f"#988@{crew.second[:8]}" in notice and crew.first[:8] not in notice

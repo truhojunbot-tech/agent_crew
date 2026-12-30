@@ -39,12 +39,19 @@ def validate(queue, task, context):
         raise InvalidConstituentsError("constituent_prs repository mismatch")
 
 
+def owns_repo(queue, repo):
+    """True when ``repo`` is known to be this project's; ask before reading GitHub about it."""
+    return bool(repo) and repo in queue._project_repos
+
+
 def fill(queue, task):
     """Read ``constituent_prs`` of a test row from its PR's ``Integration-of:`` line (#1329).
 
     Returns ``(task, unread)``. A PR without the line is not a union PR and is
-    left alone. ``unread`` is true when GitHub did not answer: the row is then
-    admitted without the field. Call it outside the write lock.
+    left alone. ``unread`` is true when GitHub did not answer, or was not asked
+    because the row names a project or repository that is not known to be this
+    queue's: this step adds no field and leaves the verdict to admission. Call
+    it outside the write lock.
     """
     context = task.context if isinstance(task.context, dict) else {}
     number = normalize_pr_number(task.pr_number) or normalize_pr_number(context.get("pr_number"))
@@ -52,6 +59,8 @@ def fill(queue, task):
         queue._project_repos[0] if len(queue._project_repos) == 1 else "")
     if task.task_type != "test" or "constituent_prs" in context or not number or not repo:
         return task, False
+    if (task.project and task.project != queue.queue_project) or not owns_repo(queue, repo):
+        return task, True
     from agent_crew import github
     body = github.pull_body(repo, number, timeout=5.0)
     if body is None:
