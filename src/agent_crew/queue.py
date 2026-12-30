@@ -3690,7 +3690,8 @@ class TaskQueue:
                 admit(candidate, receipt)
                 admit_superseding_root(
                     conn, project=scope, description=task.description,
-                    task_context=candidate, task_id=task.task_id, parsed=parsed, design_prs=design_prs)
+                    task_context=candidate, task_id=task.task_id, parsed=parsed, design_prs=design_prs,
+                    pr_states=pr_states)
             except LineageHumanGateError as refusal:
                 return refusal.reason
             if active_implement_sibling(
@@ -3711,7 +3712,8 @@ class TaskQueue:
         try:
             inherit = admit_superseding_root(
                 conn, project=scope, description=task.description,
-                task_context=context, task_id=task.task_id, parsed=parsed, design_prs=design_prs)
+                task_context=context, task_id=task.task_id, parsed=parsed, design_prs=design_prs,
+                pr_states=pr_states)
         except LineageHumanGateError as exc:
             from agent_crew.next_admissible import attach
             raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,

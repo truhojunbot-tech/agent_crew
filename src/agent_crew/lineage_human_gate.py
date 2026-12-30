@@ -1632,13 +1632,43 @@ def design_only_root(row, ctx, repo, facts, *, parsed, request=None, own=None, l
             and _fresh_replacement_cap(root, own, ctx["cap_inherited_from"], key[1], parsed))
 
 
-def _replacement_root_count(conn, parsed, by_id, declared, context, *, design_prs=None):
-    """Count admitted implement roots across the issue and its replacement graph."""
+def _slot_prs(ctx, repo):
+    """The PRs a replacement root was admitted to replace, if all are readable."""
+    numbers = ctx["cap_inherited_from"]["pr_numbers"]
+    if (not isinstance(numbers, list) or ctx.get("repo") != repo
+            or any(type(n) is not int or n <= 0 for n in numbers)):
+        return ()
+    return numbers
+
+
+def _slot_landed(conn, parsed, ctx, context, pr_states):
+    """Whether every PR a replacement root names has landed (#1543)."""
+    if not pr_states or not _replaced_integration_lands_enabled():
+        return False
+    repo, branch = context.get("repo"), context.get("base_branch", "main")
+    numbers = _slot_prs(ctx, repo)
+
+    def landed(number):
+        meta = pr_states.get((repo, number)) or {}
+        return (meta.get("base_branch") == branch and _valid_epoch(meta.get("landed_at")) is not None
+                or _replaced_integration_landed(conn, parsed, pr_states, repo, number, branch))
+
+    return bool(numbers) and all(landed(number) for number in numbers)
+
+
+def _replacement_root_count(conn, parsed, by_id, declared, context, *, design_prs=None,
+                            pr_states=None):
+    """Count admitted implement roots across the issue and its replacement graph.
+
+    A root whose replaced PRs all landed gives its slot back (#1543), judged
+    only on the facts :func:`read_landed_pr_states` left in ``pr_states``.
+    """
     nodes, replacements, candidates = _replacement_graph(by_id, declared, context)
     # Keep the full graph for reachability and nested admission boundaries.
     reachable = {node for node in replacements & nodes
                  if not design_only_root(*by_id[node], context.get("repo"), design_prs,
-                                         parsed=parsed)}
+                                         parsed=parsed)
+                 and not _slot_landed(conn, parsed, by_id[node][1], context, pr_states)}
     candidates &= reachable
     if not candidates:
         return len(reachable)
@@ -1981,7 +2011,7 @@ def _resolve_supersession(conn, *, project, description, context, task_id, parse
 
 
 def admit_superseding_root(conn, *, project, description, task_context, task_id,
-                           parsed=None, design_prs=None):
+                           parsed=None, design_prs=None, pr_states=None):
     """#1216: a root that supersedes an exhausted lineage needs the same RCA.
 
     Returns ``None`` for an ordinary root, or the context fields the admitted
@@ -2021,7 +2051,8 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     if _design_rebuild_spent(conn, by_id, declared, context):
         raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_rebuild_spent")
     if prs and _replacement_root_count(
-            conn, parsed, by_id, declared, context, design_prs=design_prs) >= 2:
+            conn, parsed, by_id, declared, context, design_prs=design_prs,
+            pr_states=pr_states) >= 2:
         raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_round_required")
     return {"cap_inherited_from": history}
 
@@ -3903,6 +3934,19 @@ def _is_new_root_request(context, *, seeds, bound, pr, parsed):
                     pr in (row["pr_number"], ctx.get("pr_number")) for row, ctx, *_ in parsed)))
 
 
+def _failure_times(conn, rows):
+    """When each failed correction in ``rows`` was recorded; ``None`` if unreadable."""
+    failed = _failed_correction_ids(conn, rows)
+    times = [_terminal_result_at(row) for row in rows if row["task_id"] in failed]
+    # A cap refusal recorded after the result is part of the failed correction.
+    times += [_valid_epoch(at) for at, in conn.execute(
+        "SELECT at FROM task_exec_events WHERE event='successor_refused' "
+        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
+        "AND task_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(_TERMINAL_PREFIXES), json.dumps(sorted(failed))))]
+    return times
+
+
 def _merged_chain(root, *, conn, by_id, root_prs, retire_index, merge_scope, target_repo,
                   denied_at=()):
     """``(prs, last_failed_at)`` of ``root``'s chain if merges could end it (#1414).
@@ -3934,14 +3978,7 @@ def _merged_chain(root, *, conn, by_id, root_prs, retire_index, merge_scope, tar
         if snap["has_active"] or snap["has_broken"]:
             return None
         scope |= snap["scope_ids"]
-    failed = _failed_correction_ids(conn, [by_id[node][0] for node in scope])
-    times = [_terminal_result_at(by_id[node][0]) for node in failed]
-    # A cap refusal recorded after the result is part of the failed correction.
-    times += [_valid_epoch(at) for at, in conn.execute(
-        "SELECT at FROM task_exec_events WHERE event='successor_refused' "
-        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
-        "AND task_id IN (SELECT value FROM json_each(?))",
-        (json.dumps(_TERMINAL_PREFIXES), json.dumps(sorted(failed))))]
+    times = _failure_times(conn, [by_id[node][0] for node in scope])
     times += denied_at
     if not times or None in times:
         return None
@@ -4217,7 +4254,7 @@ def _failed_correction_ids(conn, rows):
 
 
 def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, target_ids,
-                            merged_chains=False):
+                            merged_chains=False, approved_prs=frozenset()):
     """Cheap superset of the rows the landed pre-fetch could act on (#1092, #1236).
 
     Building the landed index re-parses every lineage context, so it runs only
@@ -4225,6 +4262,7 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
     request's own chain and PR shares its target directly or through a recorded
     intent, and that row's lineage holds a completed PR-bound implement or an approval.
     ``merged_chains`` drops that last condition: a merge can end any chain (#1414).
+    So does a row on one of ``approved_prs``, whose approval may be another root (#1543).
     """
     if not all(target):
         return False
@@ -4245,16 +4283,108 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
             continue
         if pr is not None and (row["pr_number"] == pr or _checked_row_pr(row, ctx)[0] == pr):
             continue
-        eligible.append(row)
-    failed = _failed_correction_ids(conn, eligible)
+        eligible.append((row, merged_chains or _checked_row_pr(row, ctx)[0] in approved_prs))
+    failed = _failed_correction_ids(conn, (row for row, _ in eligible))
     return any(row["task_id"] in failed
-               and (merged_chains or _lineage_can_land(parsed, row["task_id"]))
-               for row in eligible)
+               and (can_end or _lineage_can_land(parsed, row["task_id"]))
+               for row, can_end in eligible)
 
 
-def _landing_metadata(pr_states, repo, pr, branch, *, tips):
-    """Share verified PR facts across landing checks. With no tips, read only the cache."""
-    from agent_crew.github import landing_base_tip, verified_landing_at
+#: Seconds within which one enqueue may start the extra reads of #1543.
+_REPLACED_INTEGRATION_READ_S = 30.0
+
+
+def _replaced_integration_lands_enabled():
+    """Off switch of the replaced-integration rule, read at each enqueue (#1543)."""
+    return os.environ.get("AGENT_CREW_REPLACED_INTEGRATION_LANDS", "1").strip() != "0"
+
+
+def _final_approval(conn, parsed, repo, pr):
+    """``(sha, at)`` of the approval that closes the crew record of ``pr``, or ``None``.
+
+    Judged on every stored row of the PR, since each review of an integration
+    is usually its own root. The last review must approve, later than every
+    refusal and failed test, with no implement or review still active.
+    """
+    from agent_crew.github import _repo_slug
+
+    slug = _repo_slug(repo)
+    rows = []
+    for row, ctx, *_ in parsed:
+        if pr not in (row["pr_number"], ctx.get("pr_number")):
+            continue
+        stated = ctx.get("repo")
+        other = _repo_slug(stated) if isinstance(stated, str) else None
+        if other and other != slug:
+            continue
+        if _checked_row_pr(row, ctx)[1] or (
+                row["task_type"] in ("implement", "review")
+                and row["status"] in _ACTIVE_TASK_STATUSES):
+            return None
+        rows.append((row, ctx, other))
+    reviews = [(_terminal_result_at(row), row, ctx, other) for row, ctx, other in rows
+               if row["task_type"] == "review" and row["status"] != "cancelled"]
+    if not slug or not reviews or any(at is None for at, *_ in reviews):
+        return None
+    last = max(at for at, *_ in reviews)
+    shas = {_checked_review_sha(ctx, expected_pr=pr)
+            if (other == slug and row["status"] == "completed" and row["verdict"] == "approve"
+                and _terminal_result_at(row, require_posted=True) is not None) else None
+            for at, row, ctx, other in reviews if at == last}
+    if len(shas) != 1 or None in shas:
+        return None
+    failures = _failure_times(conn, [row for row, *_ in rows])
+    if any(at is None or at >= last for at in failures):
+        return None
+    return shas.pop(), last
+
+
+def _replaced_integration_landed(conn, parsed, pr_states, repo, pr, branch):
+    """Whether a later integration landed the approved work of closed ``pr`` (#1543).
+
+    Reads only the facts already in ``pr_states``; the rows are judged anew.
+    """
+    meta = pr_states.get((repo, pr)) or {}
+    at = _valid_epoch(meta.get("replaced_at"))
+    if at is None or meta.get("base_branch") != branch:
+        return False
+    approval = _final_approval(conn, parsed, repo, pr)
+    return approval is not None and approval[0] == meta["head_sha"] and approval[1] < at
+
+
+def _row_replaced(conn, parsed, pr_states, row, ctx, repo, branch):
+    """Whether failed ``row`` belongs to a replaced integration that landed (#1543)."""
+    if not pr_states or ctx.get("repo") != repo:
+        return False
+    pr = _checked_row_pr(row, ctx)[0]
+    return pr is not None and _replaced_integration_landed(
+        conn, parsed, pr_states, repo, pr, branch)
+
+
+def _read_replacement_slots(conn, parsed, context, declared, pr_states, *, tips, deadline):
+    """Prefetch the landing of the PRs that the counted replacement roots name (#1543)."""
+    if not declared:
+        return
+    repo, branch = context.get("repo"), context.get("base_branch", "main")
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
+    nodes, replacements, _ = _replacement_graph(by_id, declared, context)
+    numbers = {n for node in nodes & replacements for n in _slot_prs(by_id[node][1], repo)}
+    for number in sorted(numbers):
+        if time.monotonic() >= deadline:
+            return
+        approved = _final_approval(conn, parsed, repo, number)
+        _landing_metadata(pr_states, repo, number, branch, tips=tips,
+                          deadline=deadline if approved else None)
+
+
+def _landing_metadata(pr_states, repo, pr, branch, *, tips, deadline=None):
+    """Share verified PR facts across landing checks. With no tips, read only the cache.
+
+    With a ``deadline``, also read whether a closed integration was replaced (#1543).
+    """
+    from agent_crew.github import (
+        landing_base_tip, replaced_integration_at, verified_landing_at,
+    )
 
     key = (repo, pr)
     meta = pr_states.get(key)
@@ -4268,6 +4398,9 @@ def _landing_metadata(pr_states, repo, pr, branch, *, tips):
         if repo not in tips:
             tips[repo] = landing_base_tip(repo, branch)
         meta["landed_at"] = verified_landing_at(repo, pr, meta, branch, tips[repo])
+        if deadline is not None and not meta["landed_at"]:
+            meta["replaced_at"] = replaced_integration_at(
+                repo, pr, meta, branch, tips[repo], deadline=deadline)
     meta.pop("pull", None)
     return meta
 
@@ -4283,6 +4416,16 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     """
     if pr_states is None:
         pr_states = {}
+    branch = context.get("base_branch", "main")
+    tips = {}
+    approved_prs = set()
+    if parsed and _replaced_integration_lands_enabled():
+        deadline = time.monotonic() + _REPLACED_INTEGRATION_READ_S
+        approved_prs = {_checked_row_pr(row, ctx)[0] for row, ctx, *_ in parsed
+                        if row["task_type"] == "review" and row["status"] == "completed"
+                        and row["verdict"] == "approve"} - {None}
+        _read_replacement_slots(conn, parsed, context, inherited_roots, pr_states,
+                                tips=tips, deadline=deadline)
     merged_chains = _merged_chain_ends_enabled()
     if not parsed or not merged_chains and not any(
         row["status"] == "completed" and (
@@ -4332,13 +4475,13 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
             links=linked))
     if not denied and not _landed_prefetch_needed(
             conn, parsed, task_id=task_id, pr=pr, seeds=seeds, bound=bound, target=target,
-            target_ids=target_ids, merged_chains=merged_chains):
+            target_ids=target_ids, merged_chains=merged_chains, approved_prs=approved_prs):
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     merge_scope = {}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
         by_id, parsed, intents=intents, landing_conn=conn, merge_scope=merge_scope)
-    if not candidates and not merged_chains:
+    if not candidates and not merged_chains and not approved_prs:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
     if bound and (None in bound_roots or len(bound_roots) != 1):
@@ -4414,12 +4557,20 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         merged_at = pr_states.get(facts)
         blocking = [(root, row) for root, row in blocking
                     if not _ended_by_merge(chains[root], merged_at)]
+    if approved_prs:
+        for number in sorted({_checked_row_pr(*by_id[row["task_id"]])[0]
+                              for _, row in blocking} & approved_prs):
+            if time.monotonic() >= deadline:
+                break
+            if _final_approval(conn, parsed, target[0], number):
+                _landing_metadata(pr_states, target[0], number, branch, tips=tips,
+                                  deadline=deadline)
+        blocking = [(root, row) for root, row in blocking if not _row_replaced(
+            conn, parsed, pr_states, *by_id[row["task_id"]], target[0], branch)]
     routes = [_landing_checks(
         root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
         superseded_by=superseded_by, tainted_roots=tainted_roots,
         target_repo=target[0]) for root, row in blocking]
-    branch = context.get("base_branch", "main")
-    tips = {}
     # A row's next route is read only when its earlier one did not prove landing.
     while routes:
         needed = {}
@@ -4485,6 +4636,9 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     :func:`read_landed_pr_states`; unknown, unmerged, mismatched, or
     ambiguous state fails closed (stays counted as failed).
 
+    #1543: a failure on a closed integration whose approved work landed in a
+    later one does not block either.
+
     #1414: a new root also skips a failure whose whole chain ended in merged
     PRs, the last merge being later than every failure of that chain. The
     receipt probe of :func:`admit_lineage_extra_round` ends an owner denial on
@@ -4544,6 +4698,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     retired_check_cache = {}
     merge_scope = {}
     merged_cache = {}
+    replaced_lands = _replaced_integration_lands_enabled()
     merged_at = ((pr_states or {}).get((_MERGED_CHAIN_FACTS, target[0]))
                  if _is_new_root_request(context, seeds=seeds, bound=bound, pr=pr, parsed=parsed)
                  else None)
@@ -4611,6 +4766,10 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                         if merged_cache[row_root]:
                             continue
                     if can_skip_landed:
+                        if replaced_lands and _row_replaced(
+                                conn, parsed, pr_states, row, ctx, target[0],
+                                context.get("base_branch", "main")):
+                            continue
                         options = _landing_checks(
                             row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
