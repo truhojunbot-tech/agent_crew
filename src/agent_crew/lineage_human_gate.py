@@ -3079,8 +3079,14 @@ def _retired_lineage_records(conn, *, project=None):
     return retired
 
 
-def _root_retirement_index(parsed, roots_by_id):
-    """Index per-root repos, active flags, member rows, and PR-indexed rows (#1290)."""
+def _root_retirement_index(parsed, roots_by_id, *, slugs=False):
+    """Index per-root repos, active flags, member rows, and PR-indexed rows (#1290).
+
+    ``slugs`` reads a stored GitHub remote (``git@github.com:o/n``) as ``o/n``;
+    any other text is kept as it is and so still names another repo (#1414).
+    """
+    from agent_crew.github import _repo_slug
+
     root_repos = {}
     root_active = set()
     members_by_root = {}
@@ -3095,7 +3101,7 @@ def _root_retirement_index(parsed, roots_by_id):
         if raw_repo is None:
             r_repo, repo_err = None, False
         elif isinstance(raw_repo, str) and raw_repo.strip() and raw_repo == raw_repo.strip():
-            r_repo, repo_err = raw_repo, False
+            r_repo, repo_err = (slugs and _repo_slug(raw_repo)) or raw_repo, False
         else:
             r_repo, repo_err = None, True
         row_info[tid] = (row, ctx, root, r_repo, repo_err, r_pr, pr_err)
@@ -3581,7 +3587,7 @@ def _landing_declaration(conn, tid, ctx, description, priors, members_by_root, e
         return None
 
 
-def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
+def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None, merge_scope=None):
     """Index resolved lineage roots, landing candidates, and superseding edges (#1092).
 
     A single lineage root qualifies as a landed candidate only when:
@@ -3596,6 +3602,11 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
     - that PR has a pinned approval or a completed implementation followed
       only by cancelled reviews or no review. Actual result chronology and
       external rows on the same (repo, PR) must support that evidence.
+
+    ``merge_scope`` (#1414) is an optional dict to fill with what
+    :func:`_merged_chain` needs: ``tainted``, the roots tainted by anything
+    other than an unproven supersession declaration, and ``claims``, every
+    root such a declaration refers to mapped to the roots claiming it.
     """
     roots_by_id = {}
     members_by_root = {}
@@ -3696,6 +3707,8 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
     # The cached project projection does not track description edits.
     entries = {entry[0]["task_id"]: entry for entry in parsed}
     stamped = [tid for tid, (_, ctx) in by_id.items() if "cap_inherited_from" in ctx]
+    hard_taint = set(tainted_roots)
+    claims_on = {}
     descriptions = {}
     if landing_conn is not None and stamped:
         try:
@@ -3716,21 +3729,27 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
         my_repo = next(iter(my_repos)) if len(my_repos) == 1 else None
 
         def _taint_supersession_refs():
-            if my_root is not None:
-                tainted_roots.add(my_root)
+            refs = set()
             if isinstance(raw_priors, list):
                 for item in raw_priors:
                     if isinstance(item, str):
                         if item in members_by_root:
-                            tainted_roots.add(item)
+                            refs.add(item)
                         resolved_item = roots_by_id.get(item)
                         if resolved_item is not None:
-                            tainted_roots.add(resolved_item)
+                            refs.add(resolved_item)
             if isinstance(raw_prs, list):
                 for item in raw_prs:
                     if type(item) is int and item > 0:
                         owners, _ = _roots_owning_pr(item, my_repo)
-                        tainted_roots.update(owners)
+                        refs.update(owners)
+            own = {my_root} - {None}
+            tainted_roots.update(refs | own)
+            if my_root is None or not (_valid_cap_history(inherited) and isinstance(raw_priors, list)
+                                       and isinstance(raw_prs, list)):
+                hard_taint.update(refs | own)
+            for ref in refs:
+                claims_on.setdefault(ref, set()).update(own)
 
         valid = (
             my_root == tid and my_root not in tainted_roots and my_repo is not None
@@ -3793,8 +3812,12 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
         intent_roots = {roots_by_id.get(node) for node in intent_ids}
         if None in intent_roots:
             tainted_roots.update(r for r in intent_roots if r is not None)
+            hard_taint.update(r for r in intent_roots if r is not None)
         elif len(intent_roots) > 1:
             tainted_roots.update(intent_roots)
+            hard_taint.update(intent_roots)
+    if merge_scope is not None:
+        merge_scope.update(tainted=hard_taint, claims=claims_on)
 
     # A later stamp or ambiguous intent can taint an earlier claim. Withhold
     # all edges from that stamp without tainting the valid replacement (#1537).
@@ -3992,6 +4015,94 @@ def _lineage_prs(root, *, superseded_by, root_prs):
     for node in _lineage_chain_roots(root, superseded_by=superseded_by):
         prs.update(root_prs.get(node, ()))
     return prs
+
+
+# ``(_MERGED_CHAIN_FACTS, repo)`` keys the merge times read for ``repo`` inside
+# the shared ``pr_states`` (#1414). Per-PR landing metadata is keyed by
+# ``(repo, number)``, so it never collides.
+_MERGED_CHAIN_FACTS = "merged_chain_facts"
+
+
+def _merged_chain_ends_enabled():
+    """Off switch of the merged-chain rule, read at each enqueue (#1414)."""
+    return os.environ.get("AGENT_CREW_MERGED_CHAIN_ENDS", "1").strip() != "0"
+
+
+def _is_new_root_request(context, *, seeds, bound, pr, parsed):
+    """Only an unlinked root on no recorded PR may use the merged-chain rule."""
+    return not (seeds or bound or context.get("technical_extra_round")
+                or (pr is not None and any(
+                    pr in (row["pr_number"], ctx.get("pr_number")) for row, ctx, *_ in parsed)))
+
+
+def _merged_chain(root, *, conn, by_id, root_prs, retire_index, merge_scope, target_repo,
+                  denied_at=()):
+    """``(prs, last_failed_at)`` of ``root``'s chain if merges could end it (#1414).
+
+    ``denied_at`` holds the times of a denied receipt the merge must also beat;
+    with one, a chain without any failed correction can end too.
+
+    ``None`` when the local rows already keep the chain counted: tainted,
+    cyclic, active, another or unknown repo, no PR, or a failure without a
+    usable time. The chain follows every claimed successor, proven or not, so
+    an unproven declaration can only add PRs that must also be merged.
+    """
+    graph = dict(retire_index["stamped_successors"])
+    for prior, claimants in merge_scope["claims"].items():
+        graph[prior] = graph.get(prior, set()) | claimants
+    if root is None or not _superseding_leaves(
+            root, superseded_by=graph, tainted_roots=merge_scope["tainted"]):
+        return None
+    chain = _lineage_chain_roots(root, superseded_by=graph)
+    if any(retire_index["root_repos"].get(node) != {target_repo} for node in chain):
+        return None
+    prs = _lineage_prs(root, superseded_by=graph, root_prs=root_prs)
+    if not prs:
+        return None
+    scope = set()
+    for node in chain:
+        snap = _root_activity_snapshot(
+            conn, node, lineage_repo=target_repo, prs=prs, retire_index=retire_index)
+        if snap["has_active"] or snap["has_broken"]:
+            return None
+        scope |= snap["scope_ids"]
+    failed = _failed_correction_ids(conn, [by_id[node][0] for node in scope])
+    times = [_terminal_result_at(by_id[node][0]) for node in failed]
+    # A cap refusal recorded after the result is part of the failed correction.
+    times += [_valid_epoch(at) for at, in conn.execute(
+        "SELECT at FROM task_exec_events WHERE event='successor_refused' "
+        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
+        "AND task_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(_TERMINAL_PREFIXES), json.dumps(sorted(failed))))]
+    times += denied_at
+    if not times or None in times:
+        return None
+    return frozenset(prs), max(times)
+
+
+def _ended_by_merge(chain, merged_at):
+    """True iff every PR of ``chain`` merged, the last one after every failure."""
+    if chain is None or not merged_at:
+        return False
+    prs, last_failed_at = chain
+    merges = [merged_at.get(number) for number in prs]
+    return None not in merges and max(merges) > last_failed_at
+
+
+def _denials_ended_by_merge(conn, parsed, denied, *, project, target_repo, merged_at):
+    """The ``denied`` task ids whose own chain merged after the denial (#1414)."""
+    intents = [{**dict(row), 'task_ids': json.loads(row['task_ids'])} for row in conn.execute(
+        'SELECT * FROM work_intents WHERE project=?', (project,))]
+    by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+    merge_scope = {}
+    roots_by_id, _, _, _, root_prs = _build_landed_index(
+        by_id, parsed, intents=intents, landing_conn=conn, merge_scope=merge_scope)
+    # Older rows store the repo as a git remote; it is the same repo.
+    retire_index = _root_retirement_index(parsed, roots_by_id, slugs=True)
+    return {node for node, times in denied.items() if _ended_by_merge(_merged_chain(
+        roots_by_id.get(node), conn=conn, by_id=by_id, root_prs=root_prs,
+        retire_index=retire_index, merge_scope=merge_scope, target_repo=target_repo,
+        denied_at=times), merged_at)}
 
 
 def _recovered_stash(db, repo, head, task, stash):
@@ -4237,13 +4348,15 @@ def _failed_correction_ids(conn, rows):
     return failed
 
 
-def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, target_ids):
+def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, target_ids,
+                            merged_chains=False):
     """Cheap superset of the rows the landed pre-fetch could act on (#1092, #1236).
 
     Building the landed index re-parses every lineage context, so it runs only
     when a failed, request_changes or cap-refused row outside the admitted
     request's own chain and PR shares its target directly or through a recorded
     intent, and that row's lineage holds a completed PR-bound implement or an approval.
+    ``merged_chains`` drops that last condition: a merge can end any chain (#1414).
     """
     if not all(target):
         return False
@@ -4266,7 +4379,8 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
             continue
         eligible.append(row)
     failed = _failed_correction_ids(conn, eligible)
-    return any(row["task_id"] in failed and _lineage_can_land(parsed, row["task_id"])
+    return any(row["task_id"] in failed
+               and (merged_chains or _lineage_can_land(parsed, row["task_id"]))
                for row in eligible)
 
 
@@ -4301,7 +4415,8 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     """
     if pr_states is None:
         pr_states = {}
-    if not parsed or not any(
+    merged_chains = _merged_chain_ends_enabled()
+    if not parsed or not merged_chains and not any(
         row["status"] == "completed" and (
             row["task_type"] == "implement"
             or (row["task_type"] == "review" and row["verdict"] == "approve"))
@@ -4339,13 +4454,23 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         if recorded_target == target:
             target_ids.update(intent['task_ids'])
     seeds = (linked - {task_id}) | set(inherited_roots)
-    if not _landed_prefetch_needed(conn, parsed, task_id=task_id, pr=pr, seeds=seeds,
-                                   bound=bound, target=target, target_ids=target_ids):
+    merged_chains = merged_chains and _is_new_root_request(
+        context, seeds=linked - {task_id}, bound=bound, pr=pr, parsed=parsed)
+    denied = {}
+    if merged_chains and target[0]:
+        issue = context.get('issue', context.get('issue_number'))
+        *_, denied = _receipt_verdicts(conn, _authority_rows(
+            parsed, pr=pr, issue=issue if type(issue) is int and issue > 0 else None,
+            links=linked))
+    if not denied and not _landed_prefetch_needed(
+            conn, parsed, task_id=task_id, pr=pr, seeds=seeds, bound=bound, target=target,
+            target_ids=target_ids, merged_chains=merged_chains):
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+    merge_scope = {}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
-        by_id, parsed, intents=intents, landing_conn=conn)
-    if not candidates:
+        by_id, parsed, intents=intents, landing_conn=conn, merge_scope=merge_scope)
+    if not candidates and not merged_chains:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
     if bound and (None in bound_roots or len(bound_roots) != 1):
@@ -4360,7 +4485,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     retire_index = _root_retirement_index(parsed, roots_by_id)
     stamped = retire_index["stamped_successors"]
     retired_check_cache = {}
-    routes = []
+    blocking = []
     eligible = []
     for row, ctx, *_ in parsed:
         same_target = bool(target[0] and target[1] and target == (
@@ -4397,12 +4522,34 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                 )
             if retired_check_cache[row_root]:
                 continue
-        routes.append(_landing_checks(
-            row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
-            superseded_by=superseded_by, tainted_roots=tainted_roots,
-            target_repo=target[0]))
+        blocking.append((row_root, row))
 
-    from agent_crew.github import commit_contains
+    from agent_crew.github import commit_contains, merged_pr_times
+    if merged_chains:
+        denial_index = denied and _root_retirement_index(parsed, roots_by_id, slugs=True)
+
+        def chain_of(root, denied_at=()):
+            return _merged_chain(
+                root, conn=conn, by_id=by_id, root_prs=root_prs,
+                retire_index=denial_index if denied_at else retire_index,
+                merge_scope=merge_scope, target_repo=target[0], denied_at=denied_at)
+
+        chains = {root: chain_of(root) for root, _ in blocking}
+        ended = [*chains.values(), *(chain_of(roots_by_id.get(node), times)
+                                     for node, times in denied.items())]
+        numbers = {number for chain in ended if chain for number in chain[0]}
+        # Read once per enqueue: a later attempt never waits on GitHub again,
+        # and a PR that only it needs stays unread, so its chain is counted.
+        facts = (_MERGED_CHAIN_FACTS, target[0])
+        if numbers and facts not in pr_states:
+            pr_states[facts] = merged_pr_times(target[0], numbers)
+        merged_at = pr_states.get(facts)
+        blocking = [(root, row) for root, row in blocking
+                    if not _ended_by_merge(chains[root], merged_at)]
+    routes = [_landing_checks(
+        root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
+        superseded_by=superseded_by, tainted_roots=tainted_roots,
+        target_repo=target[0]) for root, row in blocking]
     branch = context.get("base_branch", "main")
     tips = {}
     # A row's next route is read only when its earlier one did not prove landing.
@@ -4469,6 +4616,11 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     ``pr_states`` is pre-fetched outside the write lock via
     :func:`read_landed_pr_states`; unknown, unmerged, mismatched, or
     ambiguous state fails closed (stays counted as failed).
+
+    #1414: a new root also skips a failure whose whole chain ended in merged
+    PRs, the last merge being later than every failure of that chain. The
+    receipt probe of :func:`admit_lineage_extra_round` ends an owner denial on
+    a finished row of such a chain the same way.
     """
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     intents = [dict(row) for row in conn.execute(
@@ -4522,6 +4674,11 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     resolved_roots = None
     retire_index = None
     retired_check_cache = {}
+    merge_scope = {}
+    merged_cache = {}
+    merged_at = ((pr_states or {}).get((_MERGED_CHAIN_FACTS, target[0]))
+                 if _is_new_root_request(context, seeds=seeds, bound=bound, pr=pr, parsed=parsed)
+                 else None)
     failed = []
     eligible = []
     for row, ctx, *_ in parsed:
@@ -4543,7 +4700,8 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
             can_skip_retired = bool(retired_records)
             if (can_skip_landed or can_skip_retired) and not error and not same_pr and not in_bound:
                 if landed_index is None:
-                    landed_index = _build_landed_index(by_id, parsed, intents=intents, landing_conn=conn)
+                    landed_index = _build_landed_index(
+                        by_id, parsed, intents=intents, landing_conn=conn, merge_scope=merge_scope)
                     resolved_roots = {landed_index[0].get(node) for node in resolved_ids} - {None}
                     retire_index = _root_retirement_index(parsed, landed_index[0])
                     stamped = retire_index["stamped_successors"]
@@ -4575,6 +4733,14 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                                 target_repo=target[0],
                             )
                         if retired_check_cache[row_root]:
+                            continue
+                    if merged_at:
+                        if row_root not in merged_cache:
+                            merged_cache[row_root] = _ended_by_merge(_merged_chain(
+                                row_root, conn=conn, by_id=by_id, root_prs=root_prs,
+                                retire_index=retire_index, merge_scope=merge_scope,
+                                target_repo=target[0]), merged_at)
+                        if merged_cache[row_root]:
                             continue
                     if can_skip_landed:
                         options = _landing_checks(
@@ -4695,6 +4861,117 @@ def _fresh_replacement_cap(root, by_id, inherited, pr, parsed):
         for other, other_ctx, *_ in parsed)
 
 
+def _authority_rows(parsed, *, pr, issue, links):
+    """Every ``(row, ctx)`` reached from the request's PR, issue and links."""
+    candidates = sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0]),
+                        reverse=True)
+    prs, issues = {pr} - {None}, {issue} - {None}
+    rows = []
+    linked_ids = set(links)
+    selected_ids = set()
+    while True:
+        added = False
+        for row, ctx, row_links, _ in candidates:
+            if row["task_id"] in selected_ids:
+                continue
+            row_issue = ctx.get("issue", ctx.get("issue_number"))
+            row_pr = row["pr_number"]
+            if (row_pr in prs or (type(row_issue) is int and row_issue in issues)
+                    or row["task_id"] in linked_ids or row_links & linked_ids):
+                rows.append((row, ctx))
+                selected_ids.add(row["task_id"])
+                linked_ids.update(row_links | {row["task_id"]})
+                if type(row_pr) is int:
+                    prs.add(row_pr)
+                if type(row_issue) is int:
+                    issues.add(row_issue)
+                added = True
+        if not added:
+            break
+    return rows
+
+
+def _names_no_decision(authority_source):
+    """True iff a receipt's ``authority_source`` is readable and names no decision."""
+    try:
+        source = _strict_json(authority_source)
+    except (ValueError, TypeError, RecursionError):
+        return False
+    return isinstance(source, dict) and source.get("decision_ids") == []
+
+
+def _receipt_verdicts(conn, rows):
+    """``(open, terminal, denied)`` verdicts of the receipts of ``rows``.
+
+    The first two map a receipt id to its refusal, for an open and for a
+    finished row. ``denied`` maps each finished task held by nothing but
+    denials that name no decision to the times of those denials (``None`` when
+    unreadable); a later merge of its chain can end them (#1414).
+    """
+    from agent_crew.github import _parse_github_iso_timestamp
+
+    # human_gate_state is TEXT NOT NULL with no JSON CHECK, so the batch must
+    # not json_extract a row the ordered loop may never reach: classify each
+    # receipt version here and let the caller's loop raise the first refusal it meets.
+    # #1428: a receipt holds only while its owner gate is still live:
+    # human_gate_state PENDING/DENIED (JSON string or object), runtime_state
+    # HOLD/STOP/PARK, or decision='HUMAN_GATE' on a non-terminal row. A
+    # terminal row's HUMAN_GATE receipt clears only for unique-key
+    # NOT_REQUIRED/APPROVED or a unique-key CEA GRANTED object with a valid
+    # nonempty string decision_id; duplicate JSON object keys (including
+    # escaped names decoding to the same key) are rejected as corrupt/held and
+    # every other shape fails closed.
+    open_receipt_verdicts = {}
+    terminal_receipt_verdicts = {}
+    denials, held = {}, set()
+    for r in conn.execute(
+        "SELECT receipt_id, decision, runtime_state, issued_at, authority_source, "
+        "json_valid(human_gate_state) AS gate_valid, "
+        "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
+        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
+        (json.dumps([row["receipt_id"] for row, _ in rows
+                     if row["receipt_id"] is not None]),),
+    ):
+        rid = r["receipt_id"]
+        gate_valid = bool(r["gate_valid"])
+        parsed_gate = None
+        if gate_valid:
+            try:
+                parsed_gate = _strict_json(r["gate_json"])
+            except (ValueError, TypeError, RecursionError):
+                gate_valid = False
+        live_hold = (
+            r["runtime_state"] in _LIVE_RUNTIME_STATES
+            or (gate_valid and _is_live_human_gate_state(parsed_gate))
+        )
+        human_gate = r["decision"] == "HUMAN_GATE"
+        # Any held version holds the receipt, as the per-row EXISTS did.
+        if live_hold or human_gate:
+            open_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            open_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+
+        if live_hold:
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
+        elif not gate_valid:
+            terminal_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
+        elif human_gate and not _is_cleared_human_gate_state(parsed_gate):
+            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
+        # Only a plain denial can end; any other reason in any version holds.
+        denial = gate_valid and parsed_gate in ("DENIED", {"state": "DENIED"})
+        if denial:
+            denials.setdefault(rid, []).append(_parse_github_iso_timestamp(r["issued_at"]))
+        if (r["runtime_state"] in _LIVE_RUNTIME_STATES or not gate_valid
+                or (not denial and _is_live_human_gate_state(parsed_gate))
+                or (human_gate and not _is_cleared_human_gate_state(parsed_gate))
+                or not _names_no_decision(r["authority_source"])):
+            held.add(rid)
+    denied = {row["task_id"]: denials[str(row["receipt_id"])] for row, _ in rows
+              if row["status"] in TERMINAL_STATUSES and row["receipt_id"] is not None
+              and str(row["receipt_id"]) in denials.keys() - held}
+    return open_receipt_verdicts, terminal_receipt_verdicts, denied
+
+
 def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              task_context, task_id, verified_owner=False,
                              parsed=None, record=True, comment_records=None,
@@ -4739,35 +5016,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # evidence that separate PRs share an extra-round budget or issue identity.
     if parsed is None:
         parsed = _project_rows(conn, project)
-    candidates = sorted(parsed, key=lambda entry: _sqlite_desc_key(entry[0]),
-                        reverse=True)
-    prs, issues = {pr} - {None}, {issue} - {None}
-    rows = []
-    linked_ids = set(incoming_links)
-    selected_ids = set()
-    while True:
-        added = False
-        for row, ctx, links, _ in candidates:
-            if row["task_id"] in selected_ids:
-                continue
-            row_issue = ctx.get("issue", ctx.get("issue_number"))
-            row_pr = row["pr_number"]
-            if (row_pr in prs or (type(row_issue) is int and row_issue in issues)
-                    or row["task_id"] in linked_ids or links & linked_ids):
-                rows.append((row, ctx))
-                selected_ids.add(row["task_id"])
-                linked_ids.update(links | {row["task_id"]})
-                if type(row_pr) is int:
-                    prs.add(row_pr)
-                if type(row_issue) is int:
-                    issues.add(row_issue)
-                added = True
-        if not added:
-            break
+    authority_rows = _authority_rows(parsed, pr=pr, issue=issue, links=incoming_links)
     if ("issue" in context and "issue_number" in context
             and context["issue"] != context["issue_number"]):
         metadata_error = "conflicting_lineage_issue"
-    authority_rows = rows
     # A self-root declaration is not a persisted edge, whether or not the
     # request carries a PR. Keep non-root self-links for cycle validation.
     seeds, _ = _lineage_links({
@@ -4859,53 +5111,17 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return None
     # Shared owner authority remains issue-wide, including fresh roots;
     # unrelated capability and legacy facts do not.
-    # #1194: one batched probe per table, then the same per-row order of checks.
-    # human_gate_state is TEXT NOT NULL with no JSON CHECK, so the batch must
-    # not json_extract a row the ordered loop may never reach: classify each
-    # receipt version here and let the loop raise the first refusal it meets.
-    # #1428: a receipt holds only while its owner gate is still live:
-    # human_gate_state PENDING/DENIED (JSON string or object), runtime_state
-    # HOLD/STOP/PARK, or decision='HUMAN_GATE' on a non-terminal row. A
-    # terminal row's HUMAN_GATE receipt clears only for unique-key
-    # NOT_REQUIRED/APPROVED or a unique-key CEA GRANTED object with a valid
-    # nonempty string decision_id; duplicate JSON object keys (including
-    # escaped names decoding to the same key) are rejected as corrupt/held and
-    # every other shape fails closed.
-    open_receipt_verdicts = {}
-    terminal_receipt_verdicts = {}
-    for r in conn.execute(
-        "SELECT receipt_id, decision, runtime_state, "
-        "json_valid(human_gate_state) AS gate_valid, "
-        "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
-        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
-        (json.dumps([row["receipt_id"] for row, _ in authority_rows
-                     if row["receipt_id"] is not None]),),
-    ):
-        rid = r["receipt_id"]
-        gate_valid = bool(r["gate_valid"])
-        parsed_gate = None
-        if gate_valid:
-            try:
-                parsed_gate = _strict_json(r["gate_json"])
-            except (ValueError, TypeError, RecursionError):
-                gate_valid = False
-        live_hold = (
-            r["runtime_state"] in _LIVE_RUNTIME_STATES
-            or (gate_valid and _is_live_human_gate_state(parsed_gate))
-        )
-        human_gate = r["decision"] == "HUMAN_GATE"
-        # Any held version holds the receipt, as the per-row EXISTS did.
-        if live_hold or human_gate:
-            open_receipt_verdicts[rid] = "owner_gate:receipt"
-        elif not gate_valid:
-            open_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
-
-        if live_hold:
-            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
-        elif not gate_valid:
-            terminal_receipt_verdicts.setdefault(rid, "owner_gate:receipt_corrupt")
-        elif human_gate and not _is_cleared_human_gate_state(parsed_gate):
-            terminal_receipt_verdicts[rid] = "owner_gate:receipt"
+    # #1194: one batched probe per table, then the same per-row order of checks:
+    # the loop raises the first refusal it meets.
+    open_receipt_verdicts, terminal_receipt_verdicts, denied = _receipt_verdicts(
+        conn, authority_rows)
+    merged_at = (pr_states or {}).get((_MERGED_CHAIN_FACTS, context.get("repo")))
+    ended_denials = set()
+    if denied and merged_at and _is_new_root_request(
+            context, seeds=seeds, bound=(), pr=pr, parsed=parsed):
+        ended_denials = _denials_ended_by_merge(
+            conn, parsed, denied, project=project, target_repo=context["repo"],
+            merged_at=merged_at)
     canary_held = {r["task_id"] for r in conn.execute(
         "SELECT task_id FROM tokenomics_shadow_receipts "
         "WHERE task_id IN (SELECT value FROM json_each(?)) "
@@ -4918,7 +5134,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                         if row["status"] in TERMINAL_STATUSES
                         else open_receipt_verdicts)
             verdict = verdicts.get(str(row["receipt_id"]))
-            if verdict:
+            if verdict and row["task_id"] not in ended_denials:
                 return deny(verdict)
         if row["task_id"] in canary_held:
             return deny("owner_gate:canary_HELD")
