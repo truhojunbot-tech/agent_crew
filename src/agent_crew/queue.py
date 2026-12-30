@@ -43,7 +43,7 @@ from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import notice_policy, pool_signal
 from agent_crew.lineage_human_gate import (
     DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route,
-    check_tier3_round, design_route_binding,
+    check_tier3_round, design_route_binding, model_escalation_refusal, task_failure_rca,
     _LINK_KEYS as _LINEAGE_LINK_KEYS,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
@@ -6625,6 +6625,83 @@ class TaskQueue:
         finally:
             conn.close()
 
+    _REROUTE_REFUSED_MODEL_ESCALATION = "reroute_refused:model_escalation"
+
+    @staticmethod
+    def _family_bound_reroute_families(
+        context: object,
+        *,
+        rca: object = None,
+        rca_override: bool = False,
+        excluded_families: Sequence[str] = (),
+        force_bound: bool = False,
+    ) -> set[str] | None:
+        """Validated RCA-authorized target families for a family-bound admission,
+        or ``None`` if the row is not family-bound (#1417).
+
+        A row carrying ``model_escalation``, a ``corrective_round`` grant, or a
+        #1339 design-corrective binding depends on its implementer family. Only
+        provider families whose ``model_escalation`` passes
+        ``model_escalation_refusal`` against the authoritative RCA (and are not
+        excluded as the corrective triager) may receive a pool-hold reroute.
+        Unvalidated or family-less bindings return an empty set so the row stays
+        parked in ``waiting_pool``.
+        """
+        if not isinstance(context, dict):
+            return set() if force_bound else None
+        has_escalation = "model_escalation" in context
+        grant = context.get("technical_extra_round")
+        is_corrective = (
+            force_bound
+            or (isinstance(grant, dict) and grant.get("grant_kind") == "corrective_round")
+        )
+        if not has_escalation and not is_corrective:
+            return None
+        if not has_escalation:
+            return set()
+        effective_rca = rca if rca_override else task_failure_rca(context)
+        if model_escalation_refusal(context, effective_rca) is not None:
+            return set()
+        families = {
+            provider_family(family)
+            for family in context["model_escalation"]
+        }
+        if is_corrective and isinstance(effective_rca, dict):
+            triager = effective_rca.get("triager_family")
+            if isinstance(triager, str) and triager.strip():
+                families.discard(provider_family(triager))
+        for excluded in excluded_families:
+            if isinstance(excluded, str) and excluded.strip():
+                families.discard(provider_family(excluded))
+        return families
+
+    def family_bound_reroute_families(
+        self,
+        task: TaskRequest,
+        conn: Optional[sqlite3.Connection] = None,
+    ) -> set[str] | None:
+        """Validated RCA-authorized reroute families for ``task``, consulting
+        any durable #1339 ``design_route_binding`` receipt when present (#1417)."""
+        own_conn = conn is None
+        db = self._connect() if own_conn else conn
+        try:
+            try:
+                binding = design_route_binding(db, task.task_id)
+            except LineageHumanGateError:
+                return set()
+        finally:
+            if own_conn:
+                db.close()
+        if binding is not None:
+            return self._family_bound_reroute_families(
+                task.context,
+                rca=binding["failure_rca"],
+                rca_override=True,
+                excluded_families=(binding["triager_family"],),
+                force_bound=True,
+            )
+        return self._family_bound_reroute_families(task.context)
+
     def _reroute_parked_binding(self, task_id: str, pool: str) -> list[str]:
         if self.pool_route is None:
             return []
@@ -6648,6 +6725,39 @@ class TaskQueue:
                     return None
                 return row
 
+            def refuse_model_escalation(target: str | None = None) -> list[str]:
+                already = conn.execute(
+                    "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? AND event_id>?",
+                    (task_id, self._REROUTE_REFUSED_MODEL_ESCALATION, row["event_id"]),
+                ).fetchone()
+                if already is not None:
+                    return []
+                conn.execute("PRAGMA busy_timeout=0")
+                conn.execute("BEGIN IMMEDIATE")
+                if (candidate() != row or self._stop_active_in_txn(conn)
+                        or conn.execute(
+                            "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? "
+                            "AND event_id>?",
+                            (task_id, self._REROUTE_REFUSED_MODEL_ESCALATION, row["event_id"]),
+                        ).fetchone() is not None):
+                    conn.rollback()
+                    return []
+                grant = task.context.get("technical_extra_round")
+                grant_kind = grant.get("grant_kind") if isinstance(grant, dict) else None
+                park_fields = json.loads(row["fields"] or "{}")
+                self._append_exec_event_on(
+                    conn, task_id, self._REROUTE_REFUSED_MODEL_ESCALATION, time.time(),
+                    pool=pool,
+                    agent_override=task.context.get("agent_override"),
+                    implementer_agent=task.context.get("implementer_agent"),
+                    target=target,
+                    model_escalation=task.context.get("model_escalation"),
+                    grant_kind=grant_kind,
+                    park_event_id=row["event_id"],
+                    reason=park_fields.get("reason"))
+                conn.commit()
+                return []
+
             row = candidate()
             if row is None:
                 return []
@@ -6662,9 +6772,18 @@ class TaskQueue:
                 return []
             if _signed_receipt.DISPATCH_BINDING in ((receipt or {}).get("provenance") or {}):
                 return []
+            allowed_families = self.family_bound_reroute_families(task, conn=conn)
+            pool_family = provider_family(pool)
+            if allowed_families is not None and not (allowed_families - {pool_family}):
+                return refuse_model_escalation()
             route = self.pool_route(task, pool)
             if route is None:
+                if allowed_families is not None:
+                    return refuse_model_escalation()
                 return []
+            if (allowed_families is not None
+                    and provider_family(route.implementer) not in allowed_families):
+                return refuse_model_escalation(target=route.implementer)
             context = dict(task.context, agent_override=route.implementer,
                            implementer_agent=route.implementer, reviewer_agent=route.reviewer)
             fields = {"claim_source": "", "context": json.dumps(context)}
