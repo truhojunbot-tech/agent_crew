@@ -27,7 +27,6 @@ from urllib.parse import quote
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request, Response
 from pydantic import BaseModel
-from starlette.types import Receive, Scope, Send
 
 from agent_crew import instructions
 from agent_crew.cea.input_providers.budget import QuotaBudgetProvider
@@ -3702,7 +3701,7 @@ class _CrewApp(FastAPI):
         super().__init__(**kwargs)
         self._refusals = RefusalLog(db_path)
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def __call__(self, scope, receive, send) -> None:
         if (scope["type"] != "http" or scope["method"] != "POST"
                 or scope["path"] not in ("/tasks", "/work-intents/admit")
                 or os.getenv("AGENT_CREW_REFUSAL_LOG") == "0"):

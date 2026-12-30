@@ -526,17 +526,6 @@ def test_17_integration_pr_in_a_batch_project_gets_no_row(crew, body):
         assert crew.events(name, "covered_by_union") == []
 
 
-def test_listing_uses_the_index_on_the_event_name(crew):
-    with crew.queue._connect() as conn:
-        plan = [row[3] for row in conn.execute(
-            "EXPLAIN QUERY PLAN SELECT e.task_id, e.at, e.fields FROM task_exec_events e "
-            "WHERE e.event=? AND NOT EXISTS (SELECT 1 FROM task_exec_events c "
-            "WHERE c.task_id=e.task_id AND c.event=?) ORDER BY e.event_id", ("a", "b"))]
-    print("\n".join(plan))
-    assert any("idx_task_exec_events_event" in step for step in plan)
-    assert not any(step.startswith("SCAN") for step in plan)
-
-
 def test_a_covering_check_reads_git_outside_the_write_lock(crew, monkeypatch):
     crew.queue.enqueue(union_task(crew.union, constituents((988, crew.first))))
     crew.approve("r988", 988, crew.first)

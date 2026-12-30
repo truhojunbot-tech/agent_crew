@@ -658,8 +658,11 @@ def _valid_cap_history(history):
             and history.get("terminal_rounds", 0) >= 0)
 
 
-def _parsed_root(by_id, task_id):
-    """Walk stored edges in the parsed rows to the lineage root."""
+def _parsed_root(by_id, task_id, *, parsed_links=None):
+    """Walk stored edges in the parsed rows to the lineage root.
+
+    ``parsed_links`` holds the ``(links, error)`` already read for each row.
+    """
     # Validate all explicit ancestry, not only the preferred root/prev edge.
     active, finished = set(), set()
     stack = [(task_id, False, 0)]
@@ -676,7 +679,7 @@ def _parsed_root(by_id, task_id):
         ctx = by_id[current][1]
         if not isinstance(ctx, dict) or not ctx:
             return None
-        links, error = _lineage_links(ctx)
+        links, error = parsed_links[current] if parsed_links else _lineage_links(ctx)
         if error:
             return None
         if "cap_inherited_from" in ctx:
@@ -690,7 +693,8 @@ def _parsed_root(by_id, task_id):
         stack.append((current, True, depth))
         stack.extend((link, False, depth + 1) for link in links - {current})
     roots = {node for node in finished
-             if not (_lineage_links(by_id[node][1])[0] - {node})}
+             if not ((parsed_links[node] if parsed_links
+                      else _lineage_links(by_id[node][1]))[0] - {node})}
     return next(iter(roots)) if len(roots) == 1 else None
 
 
@@ -4091,7 +4095,8 @@ def _denial_root_created_at(context, *, seeds, parsed):
     # _parsed_root validates every parent edge, including cycles and self-links.
     by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed
              if ctx.get("repo") == repo}
-    roots = {_parsed_root(by_id, node) for node in seeds}
+    parsed_links = {row["task_id"]: (links, error) for row, _, links, error in parsed}
+    roots = {_parsed_root(by_id, node, parsed_links=parsed_links) for node in seeds}
     if None in roots or len(roots) != 1:
         return None
     root = roots.pop()
@@ -4569,7 +4574,8 @@ def _landing_metadata(pr_states, repo, pr, branch, *, tips, deadline=None):
 
 
 def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
-                          work_intent=None, inherited_roots=(), pr_states=None):
+                          work_intent=None, inherited_roots=(), pr_states=None,
+                          receipt_reads=None):
     """Fetch PR merge metadata for candidate landed lineages before entering the write lock.
 
     Populates ``pr_states[(repo, pr_number)]`` using
@@ -4631,22 +4637,21 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     seeds = parents | set(inherited_roots)
     # Linked requests can use merge facts only for receipts. Their failed
     # corrections still go through the usual work-intent landing checks.
-    linked_denials = merged_chains and bool(parents)
+    cutoff = (_denial_root_created_at(context, seeds=parents, parsed=parsed)
+              if merged_chains else None)
     merged_chains = merged_chains and _is_new_root_request(
         context, seeds=parents, bound=bound, pr=pr, parsed=parsed)
     denied = {}
-    if (merged_chains or linked_denials) and target[0]:
+    if (merged_chains or cutoff) and target[0]:
         issue = context.get('issue', context.get('issue_number'))
         *_, denied = _receipt_verdicts(conn, _authority_rows(
             parsed, pr=pr, issue=issue if type(issue) is int and issue > 0 else None,
-            links=linked))
-        if linked_denials and denied:
-            # Walk to the root only when a denial exists. No lookup for a
-            # receipt first denied after the root. Admission checks every
-            # version against the last merge, even on a retry.
-            cutoff = _denial_root_created_at(context, seeds=parents, parsed=parsed)
+            links=linked), receipt_reads)
+        if cutoff:
+            # No lookup for a receipt first denied after the root. Admission
+            # checks every version against the last merge, even on a retry.
             denied = {node: times for node, times in denied.items()
-                      if cutoff and any(at is not None and at < cutoff for at in times)}
+                      if any(at is not None and at < cutoff for at in times)}
     if not denied and not _landed_prefetch_needed(
             conn, parsed, task_id=task_id, pr=pr, seeds=seeds, bound=bound, target=target,
             target_ids=target_ids, merged_chains=merged_chains, approved_prs=approved_prs):
@@ -5106,7 +5111,28 @@ def _names_no_decision(authority_source):
     return isinstance(source, dict) and source.get("decision_ids") == []
 
 
-def _receipt_verdicts(conn, rows):
+def _receipt_rows(conn, ids, reads):
+    """Every version of the receipts ``ids``, in one query for those not in ``reads``.
+
+    ``reads`` lives for one admission snapshot: the merge prefetch and the gate
+    ask for the same receipts, and a commit in between voids the snapshot.
+    """
+    reads = {} if reads is None else reads
+    missing = [rid for rid in dict.fromkeys(ids) if rid not in reads]
+    if missing:
+        reads.update((rid, []) for rid in missing)
+        for r in conn.execute(
+            "SELECT receipt_id, decision, runtime_state, issued_at, authority_source, "
+            "json_valid(human_gate_state) AS gate_valid, "
+            "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
+            "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(missing),),
+        ):
+            reads[r["receipt_id"]].append(r)
+    return [r for rid in dict.fromkeys(ids) for r in reads[rid]]
+
+
+def _receipt_verdicts(conn, rows, reads=None):
     """``(open, terminal, denied)`` verdicts of the receipts of ``rows``.
 
     The first two map a receipt id to its refusal, for an open and for a
@@ -5130,14 +5156,8 @@ def _receipt_verdicts(conn, rows):
     open_receipt_verdicts = {}
     terminal_receipt_verdicts = {}
     denials, held = {}, set()
-    for r in conn.execute(
-        "SELECT receipt_id, decision, runtime_state, issued_at, authority_source, "
-        "json_valid(human_gate_state) AS gate_valid, "
-        "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
-        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
-        (json.dumps([row["receipt_id"] for row, _ in rows
-                     if row["receipt_id"] is not None]),),
-    ):
+    ids = [str(row["receipt_id"]) for row, _ in rows if row["receipt_id"] is not None]
+    for r in _receipt_rows(conn, ids, reads):
         rid = r["receipt_id"]
         gate_valid = bool(r["gate_valid"])
         parsed_gate = None
@@ -5184,7 +5204,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              current_pr_head=None, verify_execute_start=None,
                              admitted_receipt=None, branch=None, rebuild_facts=None,
                              pr_states=None, allow_pr_state_lookup=False, verified_snapshot=None,
-                             design_prs=None):
+                             design_prs=None, receipt_reads=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -5320,7 +5340,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # #1194: one batched probe per table, then the same per-row order of checks:
     # the loop raises the first refusal it meets.
     open_receipt_verdicts, terminal_receipt_verdicts, denied = _receipt_verdicts(
-        conn, authority_rows)
+        conn, authority_rows, receipt_reads)
     merged_at = (pr_states or {}).get((_MERGED_CHAIN_FACTS, context.get("repo")))
     ended_denials = set()
     if denied and merged_at and not _is_new_root_request(

@@ -931,11 +931,6 @@ _DDL_TASK_EXEC_EVENTS_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_task_exec_events_task ON task_exec_events(task_id, event_id)"
 )
 
-#: #1329/#1431: the watchdog lists open events by name on every tick.
-_DDL_TASK_EXEC_EVENTS_NAME_INDEX = (
-    "CREATE INDEX IF NOT EXISTS idx_task_exec_events_event ON task_exec_events(event, event_id)"
-)
-
 _DDL_ATTRIBUTION = """
 CREATE TABLE IF NOT EXISTS task_attribution (
     task_id          TEXT PRIMARY KEY,
@@ -1969,7 +1964,6 @@ class TaskQueue:
                 pass  # column already exists
         conn.execute(_DDL_TASK_EXEC_EVENTS)
         conn.execute(_DDL_TASK_EXEC_EVENTS_INDEX)
-        conn.execute(_DDL_TASK_EXEC_EVENTS_NAME_INDEX)
         try:
             conn.execute(_DDL_MIGRATE_CLAIM_SOURCE)
         except Exception as exc:
@@ -3639,6 +3633,7 @@ class TaskQueue:
                      or _normalize_pr_number(context.get("pr_number")))
         original_root = context.get("lineage_root_task_id")
         inherited_roots = declared_supersession_roots(parsed or [], task.description, context)
+        receipt_reads = {}
         # #1092: a fallback reuses only previously fetched PR evidence.
         if allow_pr_state_lookup and parsed:
             if design_prs is None:
@@ -3647,7 +3642,8 @@ class TaskQueue:
             pr_states = read_landed_pr_states(
                 conn, parsed, project=scope, context=context,
                 task_id=task.task_id, pr=pr_number, work_intent=work_intent,
-                inherited_roots=inherited_roots, pr_states=pr_states)
+                inherited_roots=inherited_roots, pr_states=pr_states,
+                receipt_reads=receipt_reads)
         # A declared supersession reaches the lineage it names; the RCA behind
         # it is judged by admit_superseding_root after the lineage gate, so a
         # dangling explicit edge is refused as such first (#1216).
@@ -3671,7 +3667,8 @@ class TaskQueue:
                 comment_records=comment_records,
                 verify_execute_start=_cea_store.consumed_by_execute_start,
                 current_pr_head=current_pr_head, admitted_receipt=receipt,
-                branch=task.branch, rebuild_facts=rebuild_facts, verified_snapshot=preview)
+                branch=task.branch, rebuild_facts=rebuild_facts, verified_snapshot=preview,
+                receipt_reads=receipt_reads)
 
         def dry_run(candidate):
             # The gate itself judges the hint; nothing is recorded (record=False).
