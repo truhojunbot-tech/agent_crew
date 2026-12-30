@@ -2822,7 +2822,7 @@ def _merge_existing_review(queue, db: str, review_id: str, repo: str, project: s
 @click.option("--reviewer", default="", help="Agent for review (claude/codex/gemini)")
 @click.option("--auto-merge", is_flag=True, help="Auto-merge PR via gh after review and test gates pass")
 @click.option("--review-id", metavar="ID",
-              help="With --auto-merge, use an existing external PR review and its test evidence. Omit TASK.")
+              help="Use an existing external PR review and its test evidence for --auto-merge. Omit TASK.")
 def run_cmd(task: str | None, db: str, project: str, allow_cross_project: bool, base: str,
             max_iter: int, no_tester: bool, branch: str, risk_tier: int | None,
             issue: int | None, artifact_kind: str | None, timeout: int,
