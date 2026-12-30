@@ -404,18 +404,24 @@ def commit_contains(repo, head, ancestor, *, timeout=5.0):
                for key in ("base_commit", "merge_base_commit"))
 
 
-def _integration_lists(body, number, sha):
-    """Accept the auto_batch trailer only with a single, unambiguous leaf binding."""
+def _integration_entries(body):
+    """The ``#number@sha`` tokens of the one auto_batch trailer; none if malformed."""
     if not isinstance(body, str):
-        return False
+        return []
     lines = [line for line in body.splitlines() if line.startswith("Integration-of:")]
     if len(lines) != 1:
-        return False
+        return []
     entries = lines[0].removeprefix("Integration-of:").split()
     if not all(re.fullmatch(r"#[1-9][0-9]*@[0-9a-fA-F]{40}", token) for token in entries):
-        return False
+        return []
+    return [token.lower() for token in entries]
+
+
+def _integration_lists(body, number, sha):
+    """Accept the auto_batch trailer only with a single, unambiguous leaf binding."""
     prefix = f"#{number}@"
-    return [token.lower() for token in entries if token.startswith(prefix)] == [prefix + sha]
+    return [token for token in _integration_entries(body)
+            if token.startswith(prefix)] == [prefix + sha]
 
 
 def landing_base_tip(repo, branch, *, timeout=5.0):
@@ -500,6 +506,46 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
             or _pull_identity(bindings[0], slug, number) != identity):
         return None
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
+
+
+def replaced_integration_at(repo, number, meta, branch, tip, *, deadline, timeout=5.0):
+    """When the work of a closed, unmerged integration started to land (#1543).
+
+    At least one constituent must have landed at exactly its listed sha, and
+    every other one must be an open pull at the listed sha or a later one. The
+    earliest landing is returned, so that an approval older than it is older
+    than all of them. The body line can be edited, so every listed sha must be
+    in the history of the integration's final head. ``None`` for anything else,
+    including a read that failed or a constituent whose reads were not started
+    before ``deadline`` (``time.monotonic()``).
+    """
+    slug = _repo_slug(repo)
+    pull = meta.get("pull")
+    identity = _pull_identity(pull, slug, number)
+    if (not slug or not tip or not identity or identity[0] != meta["head_sha"]
+            or identity[3] != branch or meta["state"] != "closed" or pull.get("merged") is not False):
+        return None
+    listed = [token[1:].split("@") for token in _integration_entries(pull.get("body"))]
+    parts = {int(part): sha for part, sha in listed}
+    if len(parts) != len(listed) or number in parts:
+        return None
+    landed = []
+    for part, sha in parts.items():
+        if time.monotonic() >= deadline:
+            return None
+        if not commit_contains(slug, identity[0], sha, timeout=timeout):
+            return None
+        found = pr_landing_metadata(part, slug, timeout=timeout)
+        if found["state"] == "open":
+            if not commit_contains(slug, found["head_sha"], sha, timeout=timeout):
+                return None
+            continue
+        at = (verified_landing_at(slug, part, found, branch, tip, timeout=timeout)
+              if found["head_sha"] == sha else None)
+        if at is None:
+            return None
+        landed.append(at)
+    return min(landed, default=None)
 
 
 def _pull_file_pages(slug, number, timeout):
