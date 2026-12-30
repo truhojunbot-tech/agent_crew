@@ -1084,7 +1084,15 @@ def small_histories():
             else:
                 facts = merge_facts(head=builds[-1], landings=tuple(landings), independent=True,
                                     earlier_head=builds[-1], heads={b: (b, 10) for b in builds})
-                yield word, rows, facts, live, unspent
+                # Enumerate partitions of builds into PRs, including a return
+                # to the original PR after a takeover on a different PR.
+                for layout in product(*(range(i+1) for i in range(len(builds)))):
+                    if max(layout)+1 != len(set(layout)):
+                        continue
+                    prs = dict(zip(builds, (41+n for n in layout)))
+                    history_rows = [replace(r, pr=prs[r.build]) for r in rows]
+                    events = tuple(replace(e, pr=prs[e.head]) for e in landings)
+                    yield (word, layout), history_rows, replace(facts, landings=events), live, unspent
 
 
 def test_generated_lineage_properties():
@@ -1136,6 +1144,35 @@ def test_generated_lineage_properties():
                         without = decide(retry, reduced+[fresh], observation)
                         verify("P3", actual == without, ("fresh", without), actual)
 
+        # P6. Extend every active takeover with real decisions through
+        # exhaustion. A shared number must neither reopen nor skip a step.
+        if len(live) > 1:
+            extended = rows.copy()
+            charged = sum(r.kind == "implement" and r.build == build and not r.free_pair
+                          and r.before != r.after for r in rows)
+            for number in range(charged, 5):
+                source = live[-2] if number == 0 else build
+                source_pr = next(r.pr for r in rows if r.build == source)
+                review = replace(REVIEW, id=f"review{number}", build=source, head=source,
+                                 pr=source_pr, end=100+number*2)
+                extended.append(review)
+                q = replace(manual, prev=review.id, id=f"charge{number}", finding=review.id)
+                answer = decide(q, extended, facts)
+                if number == 4:
+                    code = "takeovers_spent" if len(live) == 3 else "rounds_spent"
+                    verify("P6", answer.code == code, code, answer)
+                    successor = decide(replace(T, prev=review.id, supersedes=(pr,)), extended, facts)
+                    ok = (successor.code == "takeovers_spent" if len(live) == 3 else
+                          successor.step == 3 and successor.parents == (build,))
+                    verify("P6", ok, "takeover limit", successor)
+                    break
+                ok = answer.step == number+3 and answer.build == build and not answer.free_pair
+                verify("P6", ok, number+3, answer)
+                if not ok:
+                    break
+                extended.append(work(answer.step, id=q.id, build=build, pr=pr, head=build,
+                                     prev=review.id, finding=q.finding, end=review.end+1))
+
         # P2. Land the latest changed takeover, then vary each side in turn.
         if len(live) > 1 and not unspent:
             event = replace(BATCH, pr=pr, head=build, at=50)
@@ -1145,7 +1182,10 @@ def test_generated_lineage_properties():
                     continue
                 side_pr = next(r.pr for r in rows if r.build == side)
                 other_pr = next(r.pr for r in rows if r.build == other)
-                q = replace(R, pr=side_pr)
+                # Only the newest build owns a shared number. Name older
+                # sides explicitly when probing a finished declaration.
+                shared = any(r.pr == side_pr and r.build != side for r in rows)
+                q = replace(R, root=side) if shared else replace(R, pr=side_pr)
                 expected = decide(q, rows, landed)
                 for step, held in ((0, ""), (1, ""), (0, "owner")):
                     after = work(step, id="later", pr=other_pr, build=other, head="new",
@@ -1186,8 +1226,8 @@ def test_generated_lineage_properties():
                 verify("P5", actual.code == "held" and actual.block == row.id, (row.id, q.pr), actual)
 
     print(f"{histories} histories, checks {counts}, failures {failures}")
-    assert histories == 1594
-    assert set(counts) == {"P1", "P2", "P3", "P4", "P5"}
+    assert histories == 2265
+    assert set(counts) == {"P1", "P2", "P3", "P4", "P5", "P6"}
     assert not examples, "\n".join(f"{p} {examples[p]}" for p in sorted(examples))
 
 
@@ -1245,3 +1285,160 @@ def test_no_work_does_not_return_admitted_coverage():
     attempt = work(4, after="a", start_head="h", automatic=True, coverage=grant.id, prev=review.id)
     rows = history(2)[:-1]+[grant, review, attempt]
     check(replace(Q, automatic=True), rows, "round_needs:coordinator", replace(F, coordinator=False))
+
+
+@pytest.mark.parametrize("depth", (1, 2))
+@pytest.mark.parametrize("link", ({"pr": 41}, {"context_pr": 41}))
+def test_78_shared_pr_continues_latest_takeover(depth, link):
+    rows = history(6)+[takeover(pr=41)]
+    if depth == 2:
+        rows.append(takeover("third", "second", 41))
+    newest = rows[-1].build
+    rows.append(replace(REVIEW, id="refusal", build=newest, end=100))
+    q = replace(R, prev="refusal", finding="new cause", **link)
+    assert check(q, rows, 4).build == newest
+    check(replace(q, root="root"), rows, "lineage_conflict")
+
+
+def test_78a_shared_pr_supersedes_only_the_latest_build():
+    rows = history(6)+[takeover(pr=41), replace(second_review(), pr=41)]
+    q = replace(T, prev="r2")
+    assert check(q, rows, 3).parents == ("second",)
+    check(replace(T, prev=None), rows+[takeover("third", "second", 41)], "takeovers_spent")
+    check(replace(R, pr=41), [work(), work(id="other", build="other")], "lineage_conflict")
+    check(replace(T, prev=None), [work(), work(id="other", build="other")], "lineage_conflict")
+    cycle = [work(parents=("second",)), takeover(pr=41)]
+    check(replace(R, pr=41), cycle, "lineage_conflict")
+    check(replace(T, prev=None), cycle, "lineage_conflict")
+    # Even after a landing releases the closure, the declaration identifies the PR.
+    check(replace(R, pr=41), [work(), takeover(pr=41, admitted=11)], 0,
+          replace(F, landings=(BATCH,)))
+    indirect = [work(), takeover(), takeover("third", "second", 41)]
+    assert check(replace(Q, prev="r3"), indirect+[replace(REVIEW, id="r3", build="third")], 4).build == "third"
+
+
+@pytest.mark.parametrize("pr", (None, 41))
+@pytest.mark.parametrize("kind,status", (("review", "completed"), ("test", "cancelled"), ("test", "queued")))
+def test_79_assessment_link_stays_on_own_build(pr, kind, status):
+    row = replace(approval(), kind=kind, verdict="approve" if kind == "review" else "",
+                  active=status == "queued", end=None if status == "queued" else 80)
+    answer = check(replace(R, prev=row.id, pr=pr), [work(), row], 1)
+    assert answer.build == "root"
+
+
+def test_80_nested_cause_is_the_same_finding():
+    from scripts.replay_lineage_rule import request
+
+    def read(**fields):
+        return request({"task_id": "next", "context": {"risk_tier": 2, "pr_number": 41,
+                       "prev_task_id": "review", **fields}}, "repo")
+
+    cause = {"observed": "bad output", "root_cause": "off by one"}
+    nested = {"failure_rca": cause}
+    q = read(technical_extra_round=nested)
+    assert q.finding == read(failure_rca=cause).finding
+    check(q, history(2), 3)
+    other = {"observed": "other", "root_cause": "different"}
+    assert read(failure_rca=other, technical_extra_round=nested).finding == read(failure_rca=other).finding
+    assert read(finding="first", technical_extra_round=nested).finding == read(finding="first").finding
+    check(read(technical_extra_round={"failure_rca": {"observed": "why?"}}), history(2),
+          "round_needs:finding")
+
+
+def replay_record(tid, at, *, kind="implement", repo="repo", pr=41, **fields):
+    return {"task_id": tid, "task_type": kind, "created_at": at, "status": "completed",
+            "context": {"repo": repo, "pr_number": pr, "risk_tier": 2, **fields},
+            "status_changed_at": at+1, "result_posted_at": at+1, "pr_number": pr,
+            "dispatch_agent": "codex", "automatic": False, "verdict": None}
+
+
+@pytest.mark.parametrize("kind", ("review", "test"))
+def test_81_stored_root_row_alias(tmp_path, kind):
+    from scripts.replay_lineage_rule import History
+
+    h = History(tmp_path, "main", 200, repo="repo")
+    h.add(replay_record("root", 10), True)
+    h.deltas["root"] = ("a", "b")
+    h.add(replay_record("alias", 20, kind=kind, prev_task_id="root"), True)
+    h.add(replay_record("child", 30, kind="test", pr=None, lineage_root_task_id="alias"), True)
+    assert h.ids["child"]["build"] == "root"
+    q = replay_record("next", 40, pr=None, lineage_root_task_id="alias")
+    for stored in (False, True):
+        assert h.evaluate(q, 40, stored)[:2] == (True, "step 1")
+        assert h.last.build == "root"
+    foreign = replay_record("foreign", 50, repo="other", pr=None, lineage_root_task_id="alias")
+    assert h.evaluate(foreign, 50, True)[0] is False
+    assert h.last.code == "lineage_conflict"
+    h.add(foreign, True)
+    assert h.ids["foreign"]["build"] != "root"
+
+
+def test_82_ancestor_landing_on_same_pr_only(tmp_path, git):
+    from scripts.replay_lineage_rule import History
+
+    branch(git, tmp_path)
+    old = git("rev-parse", "HEAD").strip().decode()
+    edit(git, tmp_path/"later", b"next")
+    new = git("rev-parse", "HEAD").strip().decode()
+    for head, landed, pr, expected in [(old, new, 41, 0), (new, old, 41, 1),
+                                       (old, "f"*40, 41, 1), (old, new, 42, 1)]:
+        event = replace(BATCH, head=landed, pr=pr)
+        h = History(tmp_path, "main", 200, repo="repo", landings=(event,))
+        h.add(replay_record("root", 10, result_commit=head), True)
+        h.deltas["root"] = ("a", "b")
+        q = replay_record("next", 60)
+        assert h.evaluate(q, 49, False)[:2] == (True, "step 1")
+        assert h.evaluate(q, 60, False)[:2] == (True, f"step {expected}")
+
+
+@pytest.mark.parametrize("cascade", (False, True))
+def test_83_automatic_successor_poster_evidence(tmp_path, cascade, monkeypatch):
+    from scripts import replay_lineage_rule as reader
+
+    h = reader.History(tmp_path, "main", 200, repo="repo")
+    for i in range(3):
+        tid = f"work{i}"
+        h.add(dict(replay_record(tid, 10*i+1, result_commit="h"), automatic=cascade), True)
+        h.deltas[tid] = ("a", "b")
+    review = replay_record("refusal", 40, kind="review", reviewed_sha="h")
+    h.add(dict(review, verdict="request_changes", findings='["cause"]'), True)
+    q = dict(replay_record("auto", 50, prev_task_id="refusal", admission_head_sha="h"),
+             automatic=True, admission_pr_open=True, branch="topic")
+    result = h.evaluate(q, 50, True)
+    if cascade:
+        assert result[:2] == (False, "round_needs:coordinator")
+    else:
+        assert result[0] is None and "missing poster proof" in result[1] and "work2" in result[1]
+        h.posters = {"work2"}
+        assert h.evaluate(q, 50, True)[:2] == (True, "step 3")
+        h.posters = set()
+        monkeypatch.setattr(reader, "History", lambda *args, **kwargs: h)
+        monkeypatch.setattr(reader, "read_rows", lambda *args: [q])
+        report = reader.replay(tmp_path/"tasks.db", tmp_path, [], 200)
+        assert report["not_available"] == 1 and report["rows"][0]["block"] == "work2"
+
+
+def test_athena1538_missing_cancelled_attempt_end(tmp_path):
+    from scripts.replay_lineage_rule import History
+
+    h = History(tmp_path, "main", 200, repo="repo")
+    tid = "fix-review-athena1538-part2-design-cl-r0-r1"
+    h.add(dict(replay_record(tid, 10), status="cancelled", status_changed_at=0, result_posted_at=None), True)
+    result = h.evaluate(replay_record("athena1538-3src-search-cx", 60), 60, True)
+    assert result[0] is None and "status_changed_at" in result[1] and tid in result[1]
+    assert h.block == tid
+
+
+def test_replay_names_missing_facts_without_saved_payload_text(tmp_path, monkeypatch):
+    from scripts import replay_lineage_rule as reader
+
+    monkeypatch.setattr(reader, "read_rows", lambda *args: [])
+    saved = []
+    for fields in ({}, {"risk_tier": 2, "supersedes": [["private text"]]}):
+        payload = {"task_id": "private id", "task_type": "implement", "context": {"repo": "repo", **fields}}
+        saved.append({"at": "2026-12-30T00:00:00Z", "number": len(saved),
+                      "answer": '{"error":"LINEAGE_HUMAN_GATE"}', "command": json.dumps(payload)})
+    result = reader.replay(tmp_path/"tasks.db", tmp_path, saved, 1798640000)
+    assert result["not_available"] == 2
+    assert [r["reason"] for r in result["rows"]] == ["missing risk_tier", "missing or invalid supersedes"]
+    assert "private" not in json.dumps(result)

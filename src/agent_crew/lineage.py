@@ -220,9 +220,7 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         return Decision(None, code, block, action, actor, build=root, parents=declared, threshold=step)
 
     def correct(code, block, action, actor="coordinator"):
-        if f.impossible:
-            return refuse(code, block, REFER)
-        return refuse(code, block, action, actor)
+        return refuse(code, block, REFER) if f.impossible else refuse(code, block, action, actor)
 
     def conflict(block, stored=False):
         if stored:
@@ -249,11 +247,17 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         return conflict(f"pr_number {q.pr} / context.pr_number {q.context_pr}")
     pr = q.pr or q.context_pr
     by_id = {r.id: r for r in rows}
-    builds = {r.build for r in rows if r.repo == q.repo}
-    links = {r.build for r in rows if pr and r.pr == pr and r.repo == q.repo}
     previous = by_id.get(q.prev)
     local = [r for r in rows if r.repo == q.repo]
+    builds = {r.build for r in local}
     work = [r for r in local if r.kind == "implement"]
+    raw = {r.build: r.parents for r in work if r.parents}
+
+    def pr_builds(number):
+        matches = {r.build for r in local if r.pr == number}
+        return {b for b in matches if b not in linked_builds(matches - {b}, raw)}
+
+    links = pr_builds(pr) if pr else set()
     targets = set()
     missing = None
     references = {q.prev, q.root, pr, *q.supersedes} - {None}
@@ -269,8 +273,8 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         if ref == q.prev or ref == q.root and named:
             found = {named.build} if named and named.repo == q.repo else set()
         else:
-            found = {r.build for r in local if ref in (r.build, r.pr)}
-        if not found:
+            found = pr_builds(ref) if isinstance(ref, int) else builds.intersection({ref})
+        if len(found) != 1:
             if named or any(ref in (r.build, r.pr) for r in rows):
                 return conflict(str(ref))
             missing = str(ref)
@@ -279,7 +283,7 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         if ref in q.supersedes:
             targets.update(found)
     try:
-        TopologicalSorter({r.build: r.parents for r in work if r.parents}).prepare()
+        TopologicalSorter(raw).prepare()
         TopologicalSorter({r.id: [r.prev] for r in local if r.prev} | {q.id: [q.prev]}).prepare()
     except CycleError as exc:
         return conflict(exc.args[1][0], stored=True)
@@ -287,9 +291,7 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
         return conflict("supersedes", stored=True)
     reset, parents = periods(work, f)
     heads = f.heads or {}
-    for b in targets.copy():
-        if b not in reset:
-            continue
+    for b in targets.intersection(reset):
         target_head, changed = heads.get(b, (None, None))
         unresolved = any(r.build == b and (r.active or not r.settled or not r.after or not r.before
                          or r.end is None or r.end >= reset[b] and r.after != r.before) for r in work)
@@ -472,14 +474,12 @@ def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
     if free:
         return Decision(step, build=root, free_pair=pair)
     finding = newest.finding if coverage and newest else q.finding
-    if coverage and not finding:
-        return need("finding", "Supply what failed and why")
     repeated = [r for r in reserved if finding and finding == r.finding]
     if step == 4 and any(r.step == 3 and r in spent for r in repeated):
         step = 5
     elif repeated:
         return need("finding", "Supply a new unused finding and its cause")
-    if step in (3, 4, 6) and not finding.strip():
+    if (coverage and not finding) or (step in (3, 4, 6) and not finding.strip()):
         return need("finding", "Supply what failed and why")
     if (step == 5 or first) and not valid_design:
         if repeated:

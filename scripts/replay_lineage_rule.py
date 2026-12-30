@@ -36,7 +36,7 @@ from agent_crew.lineage import (
 from agent_crew.lineage_human_gate import (
     _is_cleared_human_gate_state,
     _is_live_human_gate_state,
-    _parse_human_gate_state,
+    _strict_json,
     _technical_refusal,
 )
 from agent_crew.role_mapping import provider_family
@@ -65,18 +65,42 @@ def canonical(finding):
     return hashlib.sha256(json.dumps(finding, sort_keys=True).encode()).hexdigest()
 
 
+class MissingFact(ValueError):
+    """Only field names and stored IDs may enter the report."""
+
+    def __init__(self, field, tid=None):
+        super().__init__(f"missing or invalid {field}" + (f" on {tid}" if tid else ""))
+        self.tid = tid
+
+
 def request(payload, repo=None):
     x = payload["context"]
+    if not isinstance(x, dict):
+        raise MissingFact("context")
+    if not isinstance(payload.get("task_id"), str):
+        raise MissingFact("task_id")
+    if x.get("eligible_families") is not None and not isinstance(x["eligible_families"], (list, tuple)):
+        raise MissingFact("eligible_families")
+    for key in ("prev_task_id", "lineage_root_task_id", "repo", "admission_head_sha"):
+        if x.get(key) is not None and not isinstance(x[key], str):
+            raise MissingFact(key)
+    for source in (payload, x):
+        if source.get("pr_number") is not None and type(source["pr_number"]) is not int:
+            raise MissingFact("pr_number")
     refs = x.get("supersedes") or []
     if isinstance(refs, dict):
         refs = [refs[k] for k in ("pr_number", "lineage_root_task_id") if refs.get(k)]
     if not isinstance(refs, list):
         refs = [refs]
+    if any(type(ref) not in (int, str) for ref in refs):
+        raise MissingFact("supersedes")
     finding = x.get("finding")
-    if not finding and isinstance(x.get("failure_rca"), dict):
-        rca = x["failure_rca"]
-        if rca.get("observed") and rca.get("root_cause"):
-            finding = [rca["observed"], rca["root_cause"]]
+    if not finding:
+        for source in (x, x.get("technical_extra_round")):
+            rca = source.get("failure_rca") if isinstance(source, dict) else None
+            if isinstance(rca, dict) and rca.get("observed") and rca.get("root_cause"):
+                finding = [rca["observed"], rca["root_cause"]]
+                break
     identity = canonical(finding)
     exclusion = _technical_refusal(x, tier3=x.get("risk_tier") == 3) or ""
     if not (payload.get("pr_number") or x.get("pr_number")):
@@ -260,7 +284,7 @@ def cause(answer):
 
 def receipt_hold(receipt, done):
     try:
-        state = _parse_human_gate_state(receipt["human_gate_state"])
+        state = _strict_json(receipt["human_gate_state"])
     except (ValueError, TypeError, RecursionError):
         return "unreadable"
     if receipt["runtime_state"] in ("HOLD", "STOP", "PARK"):
@@ -318,6 +342,18 @@ def read_rows(path, end):
     return rows
 
 
+def incomplete_reason(exc):
+    if isinstance(exc, KeyError) and exc.args[0] in {
+        "context", "task_id", "risk_tier", "created_at", "status_changed_at", "status",
+        "dispatch_agent", "verdict", "task_type", "mtime", "text", "at",
+        "recorded_at", "human_gate_state", "runtime_state", "decision",
+    }:
+        return f"missing {exc.args[0]}"
+    if isinstance(exc, json.JSONDecodeError):
+        return "invalid findings JSON"
+    return "invalid request context"
+
+
 class History:
     """Store the admission classification once. Expose results only after settlement."""
 
@@ -326,6 +362,11 @@ class History:
         self.git = Git(clone)
         self.repo = repo or self.git.repository()
         self.landings = landings
+        self.by_pr = collections.defaultdict(list)
+        for event in landings:
+            if event.verified and event.on_base and event.at is not None and event.head:
+                self.by_pr[event.repo, event.pr].append(event)
+        self.ancestry = {}
         self.posters = posters
         self.default = default
         self.ids = {}
@@ -341,6 +382,36 @@ class History:
         self.reservations = collections.defaultdict(list)
         self.pairs = collections.defaultdict(list)
         self.last = None
+        self.block = None
+
+    def landed_heads(self, rows, at):
+        """Expand exact bindings only with verified Git ancestry on that same PR."""
+        events = set()
+        for row in rows:
+            if row.kind != "implement" or not row.head or row.end is None or not row.pr:
+                continue
+            for event in self.by_pr[row.repo, row.pr]:
+                if not row.end < event.at < at:
+                    continue
+                if row.head == event.head:
+                    events.add(event)
+                    continue
+                pair = (event.head, row.head)
+                if pair not in self.ancestry:
+                    self.ancestry[pair] = self.git.contains(*pair)
+                if self.ancestry[pair] is True:
+                    events.add(replace(event, head=row.head))
+        return tuple(events)
+
+    def root_build(self, ref, repo, at):
+        named = self.ids.get(ref)
+        if not named:
+            return None
+        posted = named.get("result_posted_at")
+        has_pr = named["context"].get("pr_number") or (
+            posted is not None and posted < at and named.get("pr_number"))
+        actual = self.repo if has_pr else named["context"].get("repo")
+        return named["build"] if repo and repo == actual else None
 
     def advance(self, at):
         while self.pending and self.pending[0][0] < at:
@@ -355,16 +426,19 @@ class History:
         pr = x.get("pr_number")
         repo = self.repo if pr else x.get("repo")
         prev = x.get("prev_task_id")
-        previous = self.ids.get(prev, {})
-        build = self.prs.get((repo, pr)) or x.get("lineage_root_task_id") or previous.get("build") or tid
+        ref = x.get("lineage_root_task_id")
+        root = self.root_build(ref, repo, at)
+        build = root or self.prs.get((repo, pr))
+        if not build:
+            build = (ref if ref not in self.ids else None) or self.root_build(prev, repo, at) or tid
         kind = r["task_type"]
         parents = ()
         if kind == "implement":
             if tid not in self.decisions:
                 try:
                     self.evaluate(r, at, True)
-                except (ValueError, TypeError, KeyError, AttributeError):
-                    r["unknown"] = True
+                except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                    r["unknown"] = incomplete_reason(exc)
             decision = self.decisions.get(tid)
             if decision and decision.code not in ("lineage_conflict", "unknown_reference"):
                 build, parents = decision.build, decision.parents
@@ -406,11 +480,11 @@ class History:
             finished = posted is not None and posted <= at
         done = end is not None and end <= at and finished and (posted is None or posted <= at)
         if not end and r["status"] in TERMINAL_STATUSES and r["kind"] == "implement":
-            raise ValueError("unknown end")
+            raise MissingFact("status_changed_at", tid)
         pr = x.get("pr_number")
         if posted is not None and posted < at and r.get("pr_number"):
             if pr and pr != r["pr_number"]:
-                raise ValueError("inconsistent historical PR")
+                raise MissingFact("pr_number binding", tid)
             pr = r["pr_number"]
         repo = self.repo if pr else x.get("repo")
         decision = self.decisions.get(tid)
@@ -456,7 +530,14 @@ class History:
                        family=provider_family(r["dispatch_agent"]))
 
     def evaluate(self, payload, at, stored):
-        self.last = None
+        self.last = self.block = None
+        try:
+            return self._evaluate(payload, at, stored)
+        except MissingFact as exc:
+            self.block = exc.tid
+            return None, str(exc), None
+
+    def _evaluate(self, payload, at, stored):
         self.advance(at)
         x = payload["context"]
         # Result columns and worker preparation are unavailable at enqueue.
@@ -466,6 +547,8 @@ class History:
         prev = self.ids.get(q.prev, {})
         builds = {self.prs.get((q.repo, ref)) if isinstance(ref, int) else ref
                   for ref in q.supersedes}
+        # Include the named row even if foreign. decide checks its repository
+        # before resolving the original root reference to that row's build.
         builds.update((self.ids.get(q.root, {}).get("build", q.root),
                        self.prs.get((q.repo, pr)), prev.get("build")))
         builds.discard(None)
@@ -503,14 +586,14 @@ class History:
         # trusted admission observations may establish that state.
         open_pr = payload.get("admission_pr_open") if stored else None
         if any(l.verified and l.repo == q.repo and l.pr == pr and not l.carrier
-               and l.at < at for l in self.landings):
+               and l.at is not None and l.at < at for l in self.landings):
             open_pr = False
         grant = x.get("fix_round_grant")
         owner = _technical_refusal(x, tier3=q.risk == 3) == "owner_gate"
         facts = Facts(at, head=head, coordinator=q.id in self.posters and not q.automatic,
                       hold=hold_at(payload, at, False) if stored else "owner" if owner else "",
                       limits=(grant,) if type(grant) is int else (),
-                      landings=self.landings, earlier_head=earlier, independent=independent,
+                      landings=self.landed_heads(rows, at), earlier_head=earlier, independent=independent,
                       heads=heads, prior=prior, base=base, conflict=conflict,
                       open_pr=open_pr is True, family=provider_family(x.get("agent_override") or ""),
                       families=tuple(x.get("eligible_families") or ()))
@@ -523,20 +606,36 @@ class History:
         # Raw edges are needed for validation, but a finished chain no longer
         # shares a round total or depends on the other side's later evidence.
         selected = linked_builds(answer.parents or (answer.build,), parents, both_ways=True)
-        rows = [r for r in rows if r.build in selected]
-        records = [r for r in records if r["build"] in selected]
+        observed = rows
+        rows = [r for r in observed if r.build in selected]
         rounds = sum(r.kind == "implement" and not r.free_pair and r.before != r.after
                      and r.end is not None and r.end >= reset.get(r.build, 0) and
                      (r.id != self.first_impl[r.build] or bool(r.parents)) for r in rows)
         if not q.repo or any(not r.repo for r in rows):
             return None, "missing repository", rounds
-        if any(r.get("unknown") for r in records) or any(
-                r.kind == "implement" and not r.active and (not r.before or not r.after) for r in rows):
-            return None, "missing history evidence", rounds
+        for row in rows:
+            record = self.ids[row.id]
+            if record.get("unknown"):
+                self.block = row.id
+                return None, record["unknown"], rounds
+            if row.kind == "implement" and not row.active and (not row.before or not row.after):
+                self.block = row.id
+                field = "before" if not row.before else "after"
+                return None, f"missing {field} digest on {row.id}", rounds
         if stored and payload.get("automatic") is None and q.id not in self.posters:
             return None, "missing origin receipt", rounds
         if not stored and x.get("admission_head_sha"):
             return None, "unverified request head", rounds
+        if q.automatic and answer.code == "round_needs:coordinator":
+            change = next((r for r in reversed(rows) if r.build == answer.build
+                           and r.kind == "implement" and not r.free_pair and not r.no_work), None)
+            if change and not change.coordinator and self.ids[change.id].get("automatic") is False:
+                # The missing proof matters only if verifying it would change
+                # this refusal. Never store the hypothetical grant.
+                trial = [replace(r, coordinator=True) if r == change else r for r in observed]
+                if decide(q, trial, facts).code != answer.code:
+                    self.block = change.id
+                    return None, f"missing poster proof on {change.id}", rounds
         if answer.code in ("unknown_reference", "not_authorized"):
             return None, "missing reference or poster proof", rounds
         if approved and not (pr or q.root or q.supersedes) and independent is None:
@@ -592,7 +691,7 @@ def replay(path, clone, saved, end, landings=(), posters=()):
         if stored and (at < start or item["task_type"] != "implement"):
             history.add(item, at >= start)
             continue
-        history.last = None
+        history.last = history.block = None
         payload = item if stored else None
         admitted, reason, rounds = None, "missing payload or timestamp", None
         group = "implement" if stored else "refused"
@@ -607,9 +706,9 @@ def replay(path, clone, saved, end, landings=(), posters=()):
                     whole = "refused"
             if payload:
                 admitted, reason, rounds = history.evaluate(payload, at, stored)
-        except (ValueError, TypeError, KeyError, AttributeError):
-            reason = "incomplete typed facts"
-        decision = history.last
+        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            reason = incomplete_reason(exc)
+        decision, blocker = history.last, history.block
         if stored:
             history.add(item, True)
         if admitted is None:
@@ -621,7 +720,7 @@ def replay(path, clone, saved, end, landings=(), posters=()):
         # Output only database IDs and opaque corpus row numbers. No user text.
         identifier = item["task_id"] if stored else f"saved-{item.get('number', 0)}"
         code = (decision.code or "admitted") if decision and admitted is not None else NA
-        block = decision.block if decision and decision.block in history.ids else ""
+        block = blocker or (decision.block if decision and decision.block in history.ids else "")
         result["rows"].append({"id": identifier, "code": code, "block": block, "group": group,
                                "outcome": outcome, "reason": reason,
                                "whole_enqueue": whole, "new_whole_enqueue": NA, "rounds": rounds,
