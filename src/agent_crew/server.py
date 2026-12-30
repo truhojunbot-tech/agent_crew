@@ -118,6 +118,7 @@ from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
 from agent_crew import pool_signal as _pool_signal
 from agent_crew import notice_policy as _notice_policy
+from agent_crew import post_review as _post_review
 from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
@@ -326,6 +327,9 @@ COORDINATOR_NOTICE_CLASS: dict[str, str] = {
     "pool_hold_parked": "state",
     "chatgpt_review_reposted": "state",
     "superseded_by_union": "state",
+    "awaiting_batch_overdue": "actionable",
+    "batch_switch_pending": "actionable",
+    "union_coverage_lost": "actionable",
 }
 
 
@@ -420,6 +424,12 @@ def _coordinator_notice_fix_hint(
         return "push branch, open PR, and enqueue review with pr_number"
     if notice_kind == TEST_COMMAND_NOTICE:
         return "remove or replace that word in test_command in state.json"
+    if notice_kind == "awaiting_batch_overdue":
+        return "land these PRs in a batch or enqueue a test row by hand"
+    if notice_kind == "batch_switch_pending":
+        return "cancel the rows the batch will cover or let them run"
+    if notice_kind == "union_coverage_lost":
+        return "enqueue a test row for each PR or a new union test"
     if notice_kind == "malformed_stored_row":
         return "inspect quarantined task row and repair or cancel"
 
@@ -532,7 +542,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                     detail = (_lineage_end_task_detail(queue, task)
                               + " refusal_reason=fix_rounds_exhausted")
         lineage_end = notice_kind == "lineage_end" or notice_kind.startswith("lineage_end:")
-        detail_limit = 800 if lineage_end else 300
+        detail_limit = (800 if lineage_end else
+                        _post_review.LIST_LIMIT if notice_kind in _post_review.LIST_KINDS else 300)
         safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:detail_limit]
         notice_class, state_reason = _classify_coordinator_notice(
             queue, task, notice_kind, lineage_end=lineage_end)
@@ -5252,6 +5263,8 @@ def create_app(
                 return
         _test_command_seen[0] = stamp
 
+    post_review_state: dict = {}
+
     def _watchdog_tick(now: float) -> dict:
         """One pass of the heartbeat watchdog. Returns a summary of actions for
         observability and tests:
@@ -5283,6 +5296,11 @@ def create_app(
             _check_test_command()
         except Exception:
             logger.exception("watchdog: test_command check failed")
+        try:
+            _post_review.tick(q(), project or q().queue_project, _coordinator_notice,
+                              now=now, state=post_review_state)
+        except Exception:
+            logger.exception("watchdog: post-review test notices failed")
         # #499 r0 HIGH: claude_cloud dispatches have no pane and are
         # otherwise invisible to this pane-oriented watchdog (every check
         # below resolves a pane per row and skips rows with none) — without
