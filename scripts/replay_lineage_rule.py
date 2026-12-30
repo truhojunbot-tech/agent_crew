@@ -9,6 +9,7 @@ import bisect
 import collections
 import datetime as dt
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -22,8 +23,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from agent_crew.lineage import Facts, Request, Row, decide, digest
-from agent_crew.lineage_human_gate import _receipt_verdicts, _technical_refusal
+from agent_crew.lineage import Facts, Landing, Request, Row, decide, digest, periods
+from agent_crew.lineage_human_gate import (
+    _is_cleared_human_gate_state,
+    _is_live_human_gate_state,
+    _parse_human_gate_state,
+    _technical_refusal,
+)
 from agent_crew.role_mapping import provider_family
 from agent_crew.task_state import TERMINAL_STATUSES
 
@@ -42,13 +48,15 @@ def readonly(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
-def snapshot(path, destination):
-    with closing(readonly(path)) as source, closing(sqlite3.connect(destination)) as copy:
-        source.backup(copy)
-    destination.chmod(0o400)
+def canonical(finding):
+    if not finding:
+        return ""
+    if isinstance(finding, list) and len(finding) == 1:
+        finding = finding[0]
+    return hashlib.sha256(json.dumps(finding, sort_keys=True).encode()).hexdigest()
 
 
-def request(payload):
+def request(payload, repo=None):
     x = payload["context"]
     refs = x.get("supersedes") or []
     if isinstance(refs, dict):
@@ -60,12 +68,14 @@ def request(payload):
         rca = x["failure_rca"]
         if rca.get("observed") and rca.get("root_cause"):
             finding = [rca["observed"], rca["root_cause"]]
-    identity = hashlib.sha256(json.dumps(finding, sort_keys=True).encode()).hexdigest() if finding else ""
+    identity = canonical(finding)
     exclusion = _technical_refusal(x, tier3=x.get("risk_tier") == 3) or ""
-    return Request(payload["task_id"], x["repo"], int(x["risk_tier"]), x.get("issue"),
+    if not (payload.get("pr_number") or x.get("pr_number")):
+        repo = x.get("repo")
+    return Request(payload["task_id"], repo, x["risk_tier"], x.get("issue"),
                    payload.get("pr_number"), x.get("pr_number"), x.get("prev_task_id"),
                    x.get("lineage_root_task_id"), tuple(refs), identity,
-                   automatic="fix_round" in x, prohibited="excluded" if "excluded" in exclusion else "")
+                   automatic=payload.get("automatic") is True, prohibited="excluded" if "excluded" in exclusion else "")
 
 
 class Git:
@@ -85,21 +95,88 @@ class Git:
         except (OSError, subprocess.SubprocessError):
             return None
 
-    def delta(self, head, branch, at):
-        if not isinstance(head, str) or not SHA.fullmatch(head) or not at:
+    def repository(self):
+        remote = self.read("remote", "get-url", "origin")
+        match = re.search(rb"github[.]com[:/]([\w.-]+/[\w.-]+)$", (remote or b"").strip())
+        return match[1].decode().removesuffix(".git") if match else None
+
+    def tip(self, branch, at):
+        if not at:
             return None
         if not re.fullmatch(r"[\w./-]+", branch):
             return None
         if branch not in self.tips:
             log = self.read("log", "--first-parent", "--format=%ct %H",
                             "refs/remotes/origin/" + branch, "--")
-            self.tips[branch] = sorted((int(t), h.decode()) for t, h in
-                                       (line.split() for line in (log or b"").splitlines()))
+            # First-parent order resolves equal commit seconds. A newer
+            # descendant cannot be available earlier than its parent.
+            ordered = []
+            for line in reversed((log or b"").splitlines()):
+                t, h = line.split()
+                ordered.append((max(int(t), ordered[-1][0] if ordered else 0), h.decode()))
+            self.tips[branch] = ordered
         tips = self.tips[branch]
         i = bisect.bisect_left(tips, (at,))
         if not i:
             return None
-        tip = tips[i-1][1]
+        return tips[i-1][1]
+
+    def conflict(self, head, tip):
+        if not all(SHA.fullmatch(h or "") for h in (head, tip)):
+            return None
+        objects = self.read("rev-parse", "--git-path", "objects")
+        if not objects:
+            return None
+        # Modern merge-tree writes objects. Isolate those writes from the clone.
+        with TemporaryDirectory() as tmp:
+            env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="",
+                       GIT_OBJECT_DIRECTORY=tmp,
+                       GIT_ALTERNATE_OBJECT_DIRECTORIES=str((self.clone/objects.decode().strip()).resolve()))
+            try:
+                result = subprocess.run(
+                    ["git", "--no-optional-locks", "-C", str(self.clone), "merge-tree",
+                     "--write-tree", head, tip], check=False, env=env, timeout=15,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                return None
+        if result.returncode in (0, 1) and re.match(rb"^[0-9a-f]{40}\n", result.stdout):
+            return result.returncode == 1
+        if result.returncode not in (128, 129):
+            return None
+        # Git < 2.38. Accept only explicit three-way conflict markers.
+        base = self.read("merge-base", "--all", head, tip)
+        if not base or len(base.splitlines()) != 1:
+            return None
+        trial = self.read("merge-tree", base.strip().decode(), head, tip)
+        if trial is None:
+            return None
+        if re.search(rb"(?m)^\+<<<<<<< \.our$[\s\S]*^\+=======$[\s\S]*^\+>>>>>>> \.their$", trial):
+            return True
+        return None if b"changed in both" in trial else False
+
+    def contains(self, head, commit):
+        if not all(SHA.fullmatch(h or "") for h in (head, commit)):
+            return None
+        base = self.read("merge-base", head, commit)
+        return base.strip().decode() == commit if base else None
+
+    def independent(self, branch, start, earlier_branch, earlier, tip):
+        if not all((branch, start, earlier_branch, earlier, tip)):
+            return None
+        if branch == earlier_branch or start == earlier:
+            return False
+        if not all(SHA.fullmatch(h) for h in (start, earlier, tip)):
+            return None
+        # Earlier commits not already in the base or starting history.
+        own = self.read("rev-list", earlier, "--not", tip, "--")
+        missing = self.read("rev-list", earlier, "--not", tip, start, "--")
+        if own is not None and missing is not None:
+            return not own or bool(missing)
+
+    def delta(self, head, branch, at):
+        tip = self.tip(branch, at)
+        if not tip or not isinstance(head, str) or not SHA.fullmatch(head):
+            return None
         key = (tip, head)
         if key not in self.cache:
             base = self.read("merge-base", tip, head)
@@ -172,81 +249,131 @@ def cause(answer):
     return "unclassified"
 
 
+def receipt_hold(receipt, done):
+    try:
+        state = _parse_human_gate_state(receipt["human_gate_state"])
+    except (ValueError, TypeError, RecursionError):
+        return "unreadable"
+    if receipt["runtime_state"] in ("HOLD", "STOP", "PARK"):
+        return receipt["runtime_state"]
+    if _is_live_human_gate_state(state):
+        return (state if isinstance(state, str) else state["state"]).lower()
+    if receipt["decision"] == "HUMAN_GATE" and not (done and _is_cleared_human_gate_state(state)):
+        return "owner"
+    return ""
+
+
+def hold_at(r, at, done):
+    if r.get("hold"):
+        return r["hold"]
+    if r.get("canary_at") is not None and r["canary_at"] <= at:
+        return "canary"
+    for receipt in r.get("receipts", ()):
+        if receipt["recorded_at"] <= at and (reason := receipt_hold(receipt, done)):
+            return reason
+    return ""
+
+
 def read_rows(path, end):
     with closing(readonly(path)) as db:
         db.row_factory = sqlite3.Row
-        rows = [dict(r) for r in db.execute("""
+        available = {r[1] for r in db.execute("pragma table_info(tasks)")}
+        extra = ", ".join(c if c in available else "NULL AS "+c for c in ("branch", "findings", "admission_pr_open"))
+        rows = [dict(r) for r in db.execute(f"""
             SELECT task_id, task_type, created_at, context, status, pr_number, receipt_id,
-                   status_changed_at, verdict, dispatch_agent, result_posted_at FROM tasks
+                   status_changed_at, verdict, dispatch_agent, result_posted_at, {extra} FROM tasks
             WHERE task_type IN ('implement','review','test') AND created_at < ?
             ORDER BY created_at, task_id""", (end,))]
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        opened, finished = {}, {}
+        receipts = collections.defaultdict(list)
         if "authorization_receipts" in tables:
-            opened, finished, _ = _receipt_verdicts(db, [(r, None) for r in rows])
-        canary = set()
+            for r in db.execute("""SELECT task_id, receipt_id, recorded_at, caller_provenance,
+                    issuer, caller_identity, human_gate_state, decision, runtime_state
+                    FROM authorization_receipts WHERE recorded_at < ? ORDER BY recorded_at""", (end,)):
+                receipts[r["task_id"], r["receipt_id"]].append(r)
+        canary = {}
         if "tokenomics_shadow_receipts" in tables:
-            canary.update(r[0] for r in db.execute("SELECT task_id FROM tokenomics_shadow_receipts "
+            canary = dict(db.execute("SELECT task_id, canary_resolved_at FROM tokenomics_shadow_receipts "
                           "WHERE canary_applied=1 AND canary_cea_receipt_id IS NOT NULL"))
     for r in rows:
         x = r["context"] = json.loads(r["context"] or "{}")
-        verdicts = finished if r["status"] in TERMINAL_STATUSES else opened
-        r["hold"] = verdicts.get(str(r["receipt_id"]), "")
-        if r["task_id"] in canary:
-            r["hold"] = "canary"
-        if _technical_refusal(x, tier3=x.get("risk_tier") == 3) == "owner_gate":
-            r["hold"] = "owner"
+        if r["admission_pr_open"] in (0, 1):
+            r["admission_pr_open"] = bool(r["admission_pr_open"])
+        r["receipts"] = receipts[r["task_id"], r["receipt_id"]]
+        origins = {v["caller_provenance"] for v in r["receipts"]
+                   if v["recorded_at"] <= r["created_at"] and v["issuer"] == "agent_crew.cea.engine"
+                   and v["caller_identity"] == "agent_crew.in_process:" + str(v["caller_provenance"])}
+        r["automatic"] = origins == {"cascade"} if len(origins) == 1 else None
+        r["canary_at"] = canary.get(r["task_id"])
+        r["hold"] = "owner" if _technical_refusal(x, tier3=x.get("risk_tier") == 3) == "owner_gate" else ""
     return rows
 
 
 class History:
-    """Index typed links in observation order. Only reconstruct selected builds."""
+    """Store the admission classification once. Expose results only after settlement."""
 
-    def __init__(self, clone, default, end):
+    def __init__(self, clone, default, end, repo=None, landings=(), posters=()):
         self.end = end
         self.git = Git(clone)
+        self.repo = repo or self.git.repository()
+        self.landings = landings
+        self.posters = posters
         self.default = default
         self.ids = {}
         self.prs = {}
+        self.pending = []
         self.builds = collections.defaultdict(list)
         self.related = collections.defaultdict(set)
         self.roots = collections.defaultdict(set)
         self.takeovers = {}
-        self.takeover_builds = set()
         self.first_impl = {}
         self.deltas = {}
+        self.decisions = {}
+        self.reservations = collections.defaultdict(list)
+        self.pairs = collections.defaultdict(list)
+        self.last = None
 
-    def targets(self, q):
-        return {self.prs.get((q.repo, ref)) if isinstance(ref, int) else ref
-                for ref in q.supersedes} - {None}
+    def advance(self, at):
+        while self.pending and self.pending[0][0] < at:
+            _, tid = heapq.heappop(self.pending)
+            r = self.ids[tid]
+            self.prs[self.repo, r["pr_number"]] = r["build"]
 
     def add(self, r, in_window):
         x, tid = r["context"], r["task_id"]
-        repo = x.get("repo")
-        pr = r["pr_number"] or x.get("pr_number")
-        previous = self.ids.get(x.get("prev_task_id"), {})
-        build = self.prs.get((repo, pr)) or x.get("lineage_root_task_id")
-        if not build and previous.get("kind") != "design":
-            build = previous.get("build")
+        at = r.get("created_at", 0)
+        self.advance(at)
+        pr = x.get("pr_number")
+        repo = self.repo if pr else x.get("repo")
+        prev = x.get("prev_task_id")
+        previous = self.ids.get(prev, {})
+        build = self.prs.get((repo, pr)) or x.get("lineage_root_task_id") or previous.get("build") or tid
         kind = r["task_type"]
-        if kind == "review" and r["verdict"] == "approve" and x.get("design_binding"):
-            kind = "design"
-        parents = set()
-        if kind == "implement" and x.get("supersedes") and not self.prs.get((repo, pr)):
-            parents = self.targets(request(r))
-            build = tid
-            self.takeover_builds.add(tid)
-            if in_window:
-                self.takeovers[tid] = parents
-        build = build or tid
+        parents = ()
         if kind == "implement":
+            if tid not in self.decisions:
+                try:
+                    self.evaluate(r, at, True)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    r["unknown"] = True
+            decision = self.decisions.get(tid)
+            if decision and decision.code not in ("lineage_conflict", "unknown_reference"):
+                build, parents = decision.build, decision.parents
+                if decision.free_pair:
+                    self.pairs[decision.free_pair[1]].append(tid)
+            if parents and in_window:
+                self.takeovers[tid] = set(parents)
+            if prev:
+                self.reservations[prev].append(tid)
             self.first_impl.setdefault(build, tid)
-        if in_window and kind == "implement" and x.get("issue"):
-            self.roots[(repo, str(x["issue"]))].add(build)
+            if in_window and x.get("issue"):
+                self.roots[repo, str(x["issue"])].add(build)
         if pr:
             self.prs[repo, pr] = build
+        if r.get("pr_number") and r.get("result_posted_at") is not None:
+            heapq.heappush(self.pending, (r["result_posted_at"], tid))
         self.ids[tid] = r
-        r.update(build=build, kind=kind, pr=pr, parents=tuple(parents))
+        r.update(build=build, kind=kind, parents=parents)
         self.builds[build].append(r)
         for parent in parents:
             self.related[parent].add(build)
@@ -264,81 +391,156 @@ class History:
 
     def row(self, r, at):
         x, tid = r["context"], r["task_id"]
-        end = r["status_changed_at"]
+        end, posted = r["status_changed_at"], r.get("result_posted_at")
         finished = r["status"] in TERMINAL_STATUSES
         if r["kind"] == "implement" and r["status"] == "needs_human":
-            posted = r.get("result_posted_at")
             finished = posted is not None and posted <= at
-        done = end is not None and end <= at and finished
+        done = end is not None and end <= at and finished and (posted is None or posted <= at)
         if not end and r["status"] in TERMINAL_STATUSES and r["kind"] == "implement":
             raise ValueError("unknown end")
-        row = Row(tid, r["build"], x.get("repo"), r["pr"], kind=r["kind"],
-                  parents=r["parents"], prev=x.get("prev_task_id"), hold=r["hold"],
+        pr = x.get("pr_number")
+        if posted is not None and posted < at and r.get("pr_number"):
+            if pr and pr != r["pr_number"]:
+                raise ValueError("inconsistent historical PR")
+            pr = r["pr_number"]
+        repo = self.repo if pr else x.get("repo")
+        decision = self.decisions.get(tid)
+        row = Row(tid, r["build"], repo, pr, kind=r["kind"], admitted=r.get("created_at"),
+                  parents=r["parents"], prev=x.get("prev_task_id"), hold=hold_at(r, at, done),
                   end=end if done else None, active=not done)
         if row.kind != "implement":
-            return replace(row, head=x.get("reviewed_sha") or x.get("expected_head_sha"),
-                           adverse=done and (r["verdict"] in ("request_changes", "fail")
-                                             or row.kind == "test" and r["status"] == "failed"))
+            verdict = r["verdict"] if done else ""
+            if done and row.kind == "test" and r["status"] == "failed":
+                verdict = "fail"
+            kind = "design" if verdict == "approve" and x.get("design_binding") else row.kind
+            return replace(row, kind=kind, head=x.get("reviewed_sha") or x.get("expected_head_sha"),
+                           verdict=verdict, adverse=verdict in ("request_changes", "fail"),
+                           finding=canonical(json.loads(r.get("findings") or "[]")) if done else "")
         if not done:
             return row
         before, after = self.changes(r)
-        # Counterfactual starts for declared takeovers only. Ordinary rule-1
-        # chains retain their original step-zero mapping. Missing pairs make
-        # the entire comparison unavailable in evaluate().
-        step = None
-        if r["build"] in self.takeover_builds:
+        pair = decision.free_pair if decision else None
+        step = decision.step if decision else None
+        if step is None and decision:
+            step = decision.threshold
+        if step is None and self.builds[row.build][0]["parents"]:
+            # A refused historical row still happened. Keep its actual change
+            # in the takeover period instead of restarting as a rule-1 root.
             step = 3
-            for earlier in self.builds[r["build"]]:
+            for earlier in self.builds[row.build]:
                 if earlier is r:
                     break
-                if earlier["kind"] == "implement":
+                if (earlier["kind"] == "implement" and earlier.get("status_changed_at")
+                        and earlier["status_changed_at"] <= at):
                     old, new = self.changes(earlier)
-                    if old and new and old != new:
-                        step += 1
-        exclusion = _technical_refusal(x, tier3=x.get("risk_tier") == 3) or ""
-        return replace(row, step=step, before=before, after=after, head=x.get("result_commit"),
-                       prohibited="excluded" if "excluded" in exclusion else "",
+                    prior = self.decisions.get(earlier["task_id"])
+                    if old and new and old != new and not (prior and prior.free_pair):
+                        step = max(step + 1, (prior.step + 1) if prior and prior.step else 0)
+        q = request(dict(r, pr_number=pr), self.repo)
+        head = x.get("result_commit")
+        return replace(row, step=step, before=before, after=after, head=head,
+                       prohibited=q.prohibited, automatic=q.automatic, free_pair=pair,
+                       incorporated=self.git.contains(head, pair[1]) if pair and before != after else None,
+                       coordinator=tid in self.posters and not q.automatic,
+                       coverage=decision.coverage if decision else "", finding=r.get("finding", q.finding),
                        start_head=x.get("admission_head_sha") or x.get("worktree_base_sha"),
                        family=provider_family(r["dispatch_agent"]))
 
     def evaluate(self, payload, at, stored):
+        self.last = None
+        self.advance(at)
         x = payload["context"]
-        # tasks.pr_number is a result, often assigned long after enqueue.
-        q = request(dict(payload, pr_number=None) if stored else payload)
-        builds = self.targets(q) | {
-            self.ids.get(q.root, {}).get("build", q.root),
-            self.prs.get((q.repo, q.pr or q.context_pr)),
-            self.ids.get(q.prev, {}).get("build"),
-        } - {None}
+        # Result columns and worker preparation are unavailable at enqueue.
+        original = dict(payload, pr_number=None) if stored else dict(payload, automatic=False)
+        q = request(original, self.repo)
+        pr = q.pr or q.context_pr
+        prev = self.ids.get(q.prev, {})
+        builds = {self.prs.get((q.repo, ref)) if isinstance(ref, int) else ref
+                  for ref in q.supersedes}
+        builds.update((self.ids.get(q.root, {}).get("build", q.root),
+                       self.prs.get((q.repo, pr)), prev.get("build")))
+        builds.discard(None)
         pending = list(builds)
         while pending:
             linked = self.related[pending.pop()] - builds
             pending.extend(linked)
             builds.update(linked)
-        rows = [self.row(r, at) for b in sorted(builds) for r in self.builds[b]]
-        if any(r.kind == "implement" and not r.active and (not r.before or not r.after) for r in rows):
-            return None, "missing history commit", None
-        if stored and (not payload["status_changed_at"] or payload["status_changed_at"] > self.end
-                       or not all(self.changes(payload))):
-            return None, "missing commit or base", None
-        rounds = sum(r.kind == "implement" and r.before != r.after and
-                     (r.id != self.first_impl[r.build] or bool(r.parents)) for r in rows)
+        records = sorted((r for b in builds for r in self.builds[b]),
+                         key=lambda r: (r.get("created_at", 0), r["task_id"]))
+        rows = [self.row(r, at) for r in records]
+        previous = next((r for r in rows if r.id == q.prev), None)
+        approved = previous and previous.kind == "review" and previous.verdict == "approve"
+        head = x.get("admission_head_sha") if stored else None
+        base = self.git.tip(self.default, at)
+        heads, branches = {}, {}
+        for row in sorted(rows, key=lambda r: r.end or 0):
+            if row.head and row.end and row.kind == "implement":
+                branches[row.build] = self.ids[row.id].get("branch")
+                if row.before != row.after or row.build not in heads:
+                    heads[row.build] = (row.head, row.end)
+                else:
+                    heads[row.build] = (row.head, heads[row.build][1])
+        earlier = heads.get(prev.get("build"), (None,))[0]
+        independent = conflict = None
+        if approved and pr:
+            conflict = self.git.conflict(head, base)
+        elif approved and not (q.root or q.supersedes):
+            independent = self.git.independent(payload.get("branch"), head,
+                                               branches.get(previous.build), earlier, base)
+        extras = set(self.reservations[q.prev]) | set(self.pairs[base])
+        prior = tuple(self.row(self.ids[tid], at) for tid in extras if self.ids[tid]["build"] not in builds)
+        # A server-stamped head is not proof that the PR was open. Only
+        # trusted admission observations may establish that state.
+        open_pr = payload.get("admission_pr_open") if stored else None
+        if any(l.verified and l.repo == q.repo and l.pr == pr and not l.carrier
+               and l.at < at for l in self.landings):
+            open_pr = False
         grant = x.get("fix_round_grant")
-        if (not stored and x.get("admission_head_sha") and
-                self.git.delta(x["admission_head_sha"], x.get("base_branch") or self.default, at) is None):
-            return None, "missing request commit", None
-        request_hold = "owner" if _technical_refusal(x, tier3=q.risk == 3) == "owner_gate" else ""
-        facts = Facts(at, head=x.get("admission_head_sha") or x.get("worktree_base_sha"),
-                      hold=request_hold, limits=(grant,) if type(grant) is int else ())
-        answer = decide(q, rows, facts)
+        owner = _technical_refusal(x, tier3=q.risk == 3) == "owner_gate"
+        facts = Facts(at, head=head, coordinator=q.id in self.posters and not q.automatic,
+                      hold=hold_at(payload, at, False) if stored else "owner" if owner else "",
+                      limits=(grant,) if type(grant) is int else (),
+                      landings=self.landings, earlier_head=earlier, independent=independent,
+                      heads=heads, prior=prior, base=base, conflict=conflict,
+                      open_pr=open_pr is True, family=provider_family(x.get("agent_override") or ""),
+                      families=tuple(x.get("eligible_families") or ()))
+        answer = self.last = decide(q, rows, facts)
+        if stored:
+            self.decisions[q.id] = answer
+            if q.automatic and previous:
+                payload["finding"] = previous.finding
+        reset, _ = periods([r for r in rows if r.kind == "implement"], facts)
+        rounds = sum(r.kind == "implement" and not r.free_pair and r.before != r.after
+                     and r.end is not None and r.end >= reset.get(r.build, 0) and
+                     (r.id != self.first_impl[r.build] or bool(r.parents)) for r in rows)
+        if not q.repo or any(not r.repo for r in rows):
+            return None, "missing repository", rounds
+        if any(r.get("unknown") for r in records) or any(
+                r.kind == "implement" and not r.active and (not r.before or not r.after) for r in rows):
+            return None, "missing history evidence", rounds
+        if stored and payload.get("automatic") is None and q.id not in self.posters:
+            return None, "missing origin receipt", rounds
+        if not stored and x.get("admission_head_sha"):
+            return None, "unverified request head", rounds
         if answer.code in ("unknown_reference", "not_authorized"):
             return None, "missing reference or poster proof", rounds
+        if approved and not (pr or q.root or q.supersedes) and independent is None:
+            return None, "missing approval relation", rounds
+        if (approved and pr and not q.automatic and conflict is not False and open_pr is not False
+                and (conflict is None or open_pr is None)):
+            return None, "missing conflict or open PR evidence", rounds
+        if answer.code == "round_needs:family" and not facts.families:
+            return None, "missing eligible families", rounds
+        if (q.automatic and not answer.code and not (
+                previous and previous.adverse and previous.finding and head and head == previous.head
+                and open_pr and payload.get("branch") not in (None, self.default))):
+            return None, "missing cascade guard evidence", rounds
+        if answer.code == "held" and ("evidence" in answer.action or "closure" in answer.action):
+            return None, "missing required evidence", rounds
         if answer.code:
             block = answer.block if answer.block in self.ids else ""
-            if answer.code == "held" and block and any(r.id == block and r.hold for r in rows):
-                return False, f"held (receipt, owner or canary) on {block}", rounds
             return False, answer.code + (f" on {block}" if block else ""), rounds
-        return True, f"step {answer.step}", rounds
+        return True, "free merge" if answer.free_pair else f"step {answer.step}", rounds
 
     def fit(self):
         depth = collections.Counter()
@@ -352,7 +554,10 @@ class History:
             known = parents and all(b in self.builds and self.builds[b] for b in seen)
             depth[sum(bool(self.takeovers.get(b)) for b in seen) if known else NA] += 1
             fixes = [r for r in self.builds[root] if r["kind"] == "implement"]
-            pairs = [self.changes(r) for r in fixes]
+            pairs = [self.changes(r) if r.get("status_changed_at") and r["status_changed_at"] < self.end
+                     and (r.get("result_posted_at") or 0) < self.end else (None, None)
+                     for r in fixes if not (self.decisions.get(r["task_id"]) and
+                                            self.decisions[r["task_id"]].free_pair)]
             if not pairs or not all(all(pair) for pair in pairs):
                 changes[NA] += 1
             else:
@@ -360,9 +565,10 @@ class History:
         return {"changed_per_takeover": dict(changes), "takeover_depth": dict(depth)}
 
 
-def replay(path, clone, saved, end):
+def replay(path, clone, saved, end, landings=(), posters=()):
     start = end - WINDOW
-    history = History(clone, "master" if path.parent.name == "alfred" else "main", end)
+    default = "master" if path.parent.name == "alfred" else "main"
+    history = History(clone, default, end, landings=landings, posters=posters)
     result = {"same": 0, "newly_refused": 0, "newly_admitted": 0, "not_available": 0, "rebuilt": 0, "rows": []}
     events = [(r["created_at"], True, r) for r in read_rows(path, end)]
     for item in saved:
@@ -371,6 +577,7 @@ def replay(path, clone, saved, end):
         if stored and (at < start or item["task_type"] != "implement"):
             history.add(item, at >= start)
             continue
+        history.last = None
         payload = item if stored else None
         admitted, reason, rounds = None, "missing payload or timestamp", None
         group = "implement" if stored else "refused"
@@ -387,6 +594,7 @@ def replay(path, clone, saved, end):
                 admitted, reason, rounds = history.evaluate(payload, at, stored)
         except (ValueError, TypeError, KeyError, AttributeError):
             reason = "incomplete typed facts"
+        decision = history.last
         if stored:
             history.add(item, True)
         if admitted is None:
@@ -397,9 +605,12 @@ def replay(path, clone, saved, end):
         result[outcome] += 1
         # Output only database IDs and opaque corpus row numbers. No user text.
         identifier = item["task_id"] if stored else f"saved-{item.get('number', 0)}"
-        result["rows"].append({"id": identifier, "group": group, "outcome": outcome, "reason": reason,
-                                   "whole_enqueue": whole, "new_whole_enqueue": NA, "rounds": rounds,
-                                   "cause": cause(item.get("answer", "")) if not stored else ""})
+        code = (decision.code or "admitted") if decision and admitted is not None else NA
+        block = decision.block if decision and decision.block in history.ids else ""
+        result["rows"].append({"id": identifier, "code": code, "block": block, "group": group,
+                               "outcome": outcome, "reason": reason,
+                               "whole_enqueue": whole, "new_whole_enqueue": NA, "rounds": rounds,
+                               "cause": cause(item.get("answer", "")) if not stored else ""})
     result.update(history.fit())
     result["admitted_by_cause"] = dict(collections.Counter(
         r["cause"] for r in result["rows"] if r["outcome"] == "newly_admitted"))
@@ -428,8 +639,8 @@ def write_report(results, output, *, excluded=0, until=DEFAULT_END):
               ("Rebuilt overlaps compared rows. Missing evidence never counts as agreement. "
               "Stored tasks show the original enqueue. No new whole enqueue was attempted."),
               ("The local target tip is reconstructed at each observation. No unverified landing "
-              "resets steps. Historical receipt states may reflect later changes."),
-              "Declared takeovers start at step 3 in this reconstruction. Each changed attempt advances one step.",
+              "resets steps. Receipt versions are filtered by observation time."),
+              "Declared takeovers start at step 3. Free merges are excluded from charged changes.",
               ("Takeovers fit steps 3–6 at up to four changes. Depth fits at up to two. "
               "Histograms below show counts by value, excluding unknowns from conclusions.")]
     for name, result in results.items():
@@ -450,10 +661,34 @@ def write_report(results, output, *, excluded=0, until=DEFAULT_END):
                   f"\nTakeover depth {result['takeover_depth']}",
                   f"\nNewly admitted by cause {dict(causes)}", "", "Newly admitted with 6+ changed fixes", ""]
         lines.extend([f"- `{r['id']}` ({r['rounds']})" for r in admitted if r["rounds"] >= 6] or ["None."])
-        lines += ["", "Newly refused", ""]
-        lines.extend(f"- `{r['id']}` — {r['reason']}" for r in rows if r["outcome"] == "newly_refused")
+        for outcome in ("newly_refused", "newly_admitted"):
+            lines += ["", outcome.replace("_", " ").capitalize(), "",
+                      "| Row | Code | Blocking row | Reason |", "|---|---|---|---|"]
+            lines.extend(f"| `{r['id']}` | {r['code']} | {r['block'] or '—'} | {r['reason']} |"
+                         for r in rows if r["outcome"] == outcome)
     (output / "lineage.json").write_text(json.dumps(results, indent=2) + "\n")
     (output / "lineage.md").write_text("\n".join(lines) + "\n")
+
+
+def inputs(path, name, repo, *, posters=False):
+    """JSON by crew. Values are task IDs or verified base landings (pr, head, at, carrier)."""
+    if not path:
+        return ()
+    data = json.loads(path.read_text())
+    items = data.get(name, []) if isinstance(data, dict) else data
+    if posters:
+        return frozenset(items)
+    result = []
+    for item in items:
+        binding = item.get("repo") or (repo if isinstance(data, dict) else None)
+        at = item.get("at", item.get("time"))
+        if isinstance(at, str):
+            at = timestamp(at)
+        if binding == repo and binding and isinstance(at, (int, float)) and SHA.fullmatch(item["head"]):
+            result.append(Landing(item["pr"], item["head"], at, carrier=item["carrier"],
+                                  repo=binding, on_base=item.get("on_base", True) is True,
+                                  verified=item.get("verified", True) is True))
+    return tuple(result)
 
 
 def main():
@@ -461,6 +696,8 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--home", type=Path, default=Path.home()/".agent_crew")
     parser.add_argument("--until", default=DEFAULT_END)
+    parser.add_argument("--landings", type=Path, help="JSON by crew of verified {pr, head, at, carrier} lists")
+    parser.add_argument("--posters", type=Path, help="JSON by crew of verified coordinator task IDs")
     args = parser.parse_args()
     saved = collections.defaultdict(list)
     with (args.home/"replay_payloads_1092/refused.jsonl").open() as source:
@@ -475,12 +712,10 @@ def main():
     results = {}
     for name in CREWS:
         print(f"Replaying {name}", flush=True)
-        with TemporaryDirectory() as folder:
-            path = Path(folder)/name/"tasks.db"
-            path.parent.mkdir()
-            snapshot(args.home/name/"tasks.db", path)
-            results[name] = replay(path, args.home/"worktrees"/name/"codex",
-                                   saved[name], timestamp(args.until))
+        clone = args.home/"worktrees"/name/"codex"
+        repo = Git(clone).repository()
+        results[name] = replay(args.home/name/"tasks.db", clone, saved[name], timestamp(args.until),
+                               inputs(args.landings, name, repo), inputs(args.posters, name, repo, posters=True))
     write_report(results, args.output, excluded=len(saved["other"]), until=args.until)
     print(f"Out of scope or unidentified saved commands: {len(saved['other'])}")
 

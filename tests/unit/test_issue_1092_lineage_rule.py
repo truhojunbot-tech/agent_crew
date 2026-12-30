@@ -1,4 +1,4 @@
-"""Design v4.2 §5 and §10, PR 1. Times are seconds, heads are opaque."""
+"""Design v4.3 §5 and §10, PR 1. Times are seconds, heads are opaque."""
 import json
 import os
 import sqlite3
@@ -41,7 +41,7 @@ def history(n):
 def check(q, rows, expected, facts=F):
     answer = decide(q, rows, facts)
     if isinstance(expected, int):
-        assert answer == Decision(step=expected)
+        assert answer.step == expected and not answer.code, answer
     else:
         assert answer.code == expected and answer.step is None, answer
         assert answer.block and answer.action and answer.actor
@@ -157,10 +157,24 @@ def test_09_conflict_resolution_changes_diff(git, tmp_path, monkeypatch):
     path.write_bytes(b"resolved\n")
     git("add", ".")
     git("rebase", "--continue")
+    from scripts.replay_lineage_rule import Git
+    head = git("rev-parse", "topic@{1}").strip().decode()
+    base = git("rev-parse", "main").strip().decode()
+    assert Git(tmp_path).conflict(head, base) is True
+    facts = replace(F, head=head, base=base, conflict=True, open_pr=True)
+    for approved in (True, False):
+        assessment = replace(REVIEW, head=head, adverse=not approved,
+                             verdict="approve" if approved else "request_changes")
+        rows = [work(head=head), assessment]
+        result = check(Q, rows, 1, facts)
+        assert result.free_pair == ((head, base) if approved else None)
+        changed = work(1, before=before, after=patch(git), free_pair=result.free_pair,
+                       incorporated=True, prev=assessment.id)
+        check(replace(Q, prev=None), rows+[changed], 1 if approved else 2, facts)
     check(Q, [work(), work(1, before=before, after=patch(git)), REVIEW], 2)
 
 
-BATCH = Landing(41, "h", 50, carrier=100)
+BATCH = Landing(41, "h", 50, carrier=100, repo="repo", verified=True)
 
 
 def test_10_followup_after_batch():
@@ -562,10 +576,10 @@ def test_replay_needs_human_as_of_request(tmp_path, posted, end, expected):
         conn.execute("create table tasks (task_id, task_type, created_at, context, status, "
                      "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent, result_posted_at)")
         conn.execute("insert into tasks values (?,?,?,?,?,?,?,?,?,?,?)",
-                     ("root", "implement", 90, json.dumps({"repo": "repo", "risk_tier": 2}),
+                     ("root", "implement", 90, json.dumps({"repo": "repo", "risk_tier": 2, "pr_number": 41}),
                       "needs_human", 41, None, end, None, "codex", posted))
     record, = read_rows(path, 200)
-    history = History(tmp_path, "main", 200)
+    history = History(tmp_path, "main", 200, repo="repo")
     history.add(record, True)
     history.deltas["root"] = ("a", "b")
     row = history.row(record, 100)
@@ -579,11 +593,11 @@ def test_replay_needs_human_as_of_request(tmp_path, posted, end, expected):
 def test_replay_takeover_cannot_restart_at_zero(tmp_path):
     from scripts.replay_lineage_rule import History
 
-    history = History(tmp_path, "main", 200)
+    history = History(tmp_path, "main", 200, repo="repo")
 
     def add(name, pr, before, after, **ctx):
         record = {"task_id": name, "task_type": "implement", "pr_number": pr,
-                  "context": {"repo": "repo", "risk_tier": 2, **ctx},
+                  "context": {"repo": "repo", "risk_tier": 2, "pr_number": pr, **ctx},
                   "status": "completed", "status_changed_at": 100,
                   "dispatch_agent": "codex", "hold": ""}
         history.add(record, True)
@@ -596,4 +610,423 @@ def test_replay_takeover_cannot_restart_at_zero(tmp_path):
     assert add("fix", 42, "d", "e").step == 4
     payload = {"task_id": "next", "context": {"repo": "repo", "risk_tier": 2,
                "pr_number": 42, "fix_round": 2}}
-    assert history.evaluate(payload, 150, False)[:2] == (False, "round_needs:coordinator")
+    assert history.evaluate(payload, 150, False)[0] is None  # no verified poster
+    payload["automatic"] = True
+    assert history.evaluate(payload, 150, True)[:2] == (False, "round_needs:coordinator")
+
+
+def approval(**kw):
+    return replace(REVIEW, adverse=False, verdict="approve", **kw)
+
+
+def merge_facts(**kw):
+    return replace(replace(F, open_pr=True, base="tip", conflict=True), **kw)
+
+
+def second_review(**kw):
+    return replace(REVIEW, id="r2", build="second", pr=42, **kw)
+
+
+def test_61_repeat_declared_predecessors_only():
+    rows = history(6)+[takeover(), second_review(), work(id="other", build="other", pr=43)]
+    q = replace(Q, pr=42, supersedes=(41,), prev="r2")
+    check(q, rows, 4)
+    check(replace(q, supersedes=(41, 43)), rows, "lineage_conflict", replace(F, joined=("other",)))
+    check(replace(q, root="other"), rows, "lineage_conflict")
+    check(replace(q, supersedes=(42,)), rows, "lineage_conflict")
+
+
+def test_61a_repeat_before_and_after_change():
+    rows = history(6)+[takeover(after="a", start_head="h", prev="review")]
+    for link in ({"pr": 42}, {"root": "second"}):
+        q = replace(T, **link, design=replace(D, takeover="second"))
+        check(replace(q, design=None), rows, "round_needs:design_ref")
+        check(q, rows, 3)
+        changed = history(6)+[takeover(), second_review()]
+        check(q, changed, "lineage_conflict")
+        check(replace(q, prev="r2"), changed, 4)
+        for attempts in (rows, changed):
+            check(replace(q, prev="review" if attempts is rows else "r2"),
+                  [replace(attempts[0], hold="owner")]+attempts[1:], "held")
+
+
+def test_62_landing_filters_targets():
+    facts = replace(F, landings=(BATCH,), heads={"root": ("h", 16)})
+    check(replace(T, prev=None), history(6), 0, facts)
+    check(T, history(6)[:-1]+[replace(REVIEW, end=40)], 3, replace(facts, now=49))
+    rows = history(6)+[work(id="second", build="second", pr=42), second_review()]
+    q = replace(T, supersedes=(41, 42), prev="r2")
+    check(q, rows, 3, facts)
+    check(replace(q, prev=None, pr=41), rows, "lineage_conflict", facts)
+
+
+def test_62a_order_and_independent_join():
+    check(T, history(6)[:-1]+[replace(REVIEW, end=40)], 3,
+          replace(F, now=50, landings=(BATCH,), heads={"root": ("h", 16)}))
+    facts = replace(F, now=100, heads={"root": ("h", 16)}, landings=(BATCH, replace(BATCH, at=101, carrier=101)))
+    check(replace(T, prev=None), history(6), 0, facts)
+    other = work(6, id="other", build="other", pr=42)
+    for change, expected in [({}, "rounds_spent"), ({"hold": "owner"}, "held"),
+                             ({"active": True}, "sibling_active")]:
+        check(Q, history(6)+[replace(other, **change)], expected, replace(facts, joined=("other",)))
+
+
+def test_63_verified_base_only():
+    facts = replace(F, heads={"root": ("h", 16)})
+    for landing in (replace(BATCH, on_base=False), replace(BATCH, verified=False),
+                    replace(BATCH, repo="other"), replace(BATCH, head="wrong")):
+        check(T, history(6), 3, replace(facts, landings=(landing,)))
+    check(replace(T, prev=None), history(6), 0, replace(facts, landings=(BATCH,)))
+
+
+def finish():
+    return replace(F, landings=(replace(BATCH, pr=42),), heads={"root": ("h", 16)})
+
+
+def test_64_latest_takeover_lands():
+    rows = history(6)+[takeover(admitted=20)]
+    check(replace(T, prev=None), rows, 0, finish())
+    check(Q, rows, 0, finish())
+    check(replace(Q, pr=42, prev=None), rows, 0, finish())
+
+
+def test_65_xdp_orphan_changed_predecessor():
+    rows = history(6)+[takeover(admitted=20), work(1, id="after", end=60)]
+    check(replace(T, design=None), rows, "round_needs:design_ref", finish())
+    check(T, rows, 3, finish())
+    facts = replace(finish(), heads={"root": ("new", 60)})
+    rows = history(6)+[takeover(admitted=20), replace(REVIEW, id="new", head="new", end=90)]
+    check(T, rows, "round_needs:finding", facts)
+    check(replace(T, prev="new"), rows, 3, facts)
+
+
+def test_65a_keep_late_spend_and_later_takeovers():
+    rows = history(6)+[takeover(admitted=20), work(2, id="after", admitted=40, end=60)]
+    check(Q, rows, 3, finish())
+    rows += [takeover("third", "root", 43, admitted=100, end=110),
+             takeover("fourth", "third", 44, admitted=120, end=130)]
+    check(replace(T, supersedes=(44,), prev=None), rows, "takeovers_spent", finish())
+
+
+def test_66_third_takeover_still_refused():
+    rows = history(6)+[takeover(), takeover("third", "second", 43)]
+    check(replace(T, supersedes=(43,), prev=None), rows, "takeovers_spent", merge_facts())
+
+
+def test_67_approval_starts_independent_part():
+    facts = replace(F, independent=True, earlier_head="h")
+    q = replace(R, prev="review")
+    check(q, [work(), approval()], 0, facts)
+    check(q, history(0), 1, facts)
+
+
+def test_68_stale_or_related_approval():
+    q = replace(R, prev="review")
+    rows = [work(), approval()]
+    for extra, change in [([replace(REVIEW, id="later", end=90)], {}),
+                          ([], {"earlier_head": "new"}), ([], {"independent": False}),
+                          ([replace(REVIEW, id="unknown", adverse=False, end=90)], {})]:
+        facts = replace(replace(F, independent=True, earlier_head="h"), **change)
+        check(q, rows+extra, 1, facts)
+    check(Q, rows, 1, replace(F, independent=True, earlier_head="h"))
+
+
+def test_68a_first_request_and_used_assessment():
+    rows = [work(), approval()]
+    facts = replace(F, independent=True, earlier_head="h")
+    q = replace(R, prev="review")
+    check(q, rows, 1, replace(facts, independent=None))
+    check(q, rows+[replace(REVIEW, id="tie")], 1, facts)
+    check(q, rows+[replace(REVIEW, id="test", kind="test", end=90)], 1, facts)
+    check(replace(q, context_pr=41), rows, 1, facts)
+    check(replace(q, supersedes=(41,)), rows, 0,
+          replace(facts, landings=(BATCH,), heads={"root": ("h", 10)}))
+    split = check(q, rows, 0, facts)
+    rows += [work(id="next", build=split.build, pr=42, prev="review"),
+             replace(REVIEW, id="later", end=90)]
+    check(replace(R, id="later-fix", pr=42), rows, 1, facts)
+    check(replace(R, id="later-fix", pr=42), rows+[work(6)], "rounds_spent",
+          replace(facts, joined=("root",)))
+    answer = check(replace(q, id="another"), rows, "round_needs:finding", replace(facts, landings=(BATCH,)))
+    assert answer.actor == "coordinator" and "fresh" in answer.action
+
+
+def test_69_free_at_exhaustion_then_new_pair():
+    rows = history(6)[:-1]+[approval()]
+    facts = merge_facts()
+    pair = check(Q, rows, 7, facts).free_pair
+    assert pair == ("h", "tip")
+    rows += [work(7, prev="review", free_pair=pair, incorporated=True), approval(id="fresh", end=90)]
+    q = replace(Q, prev="fresh")
+    check(q, rows, "rounds_spent", facts)
+    check(q, rows, "rounds_spent", replace(facts, conflict=None))
+    assert check(q, rows, 7, replace(facts, base="new")).free_pair == ("h", "new")
+
+
+def test_69a_coordinator_pair_and_writer_guards():
+    for n in (2, 3, 5, 6):
+        rows = history(n)[:-1]+[approval()]
+        assert check(Q, rows, n+1, merge_facts()).free_pair
+        check(Q, rows, "not_authorized", merge_facts(coordinator=False))
+    rows += [work(7, free_pair=("old", "tip"), incorporated=False)]
+    check(Q, rows, "rounds_spent", merge_facts())
+    check(Q, history(6)[:-1]+[approval(), takeover()], "lineage_conflict", merge_facts())
+    rows = history(5)+[work(6, id="free", free_pair=("old", "tip"), incorporated=True,
+                           end=50, family="c")]
+    check(Q, rows, 6)
+    for family in ("a", "b"):
+        check(Q, rows, "round_needs:family", replace(F, family=family))
+
+
+def test_70_merge_text_is_no_proof():
+    for conflict in (False, None):
+        check(replace(Q, finding="merge main"), history(6)[:-1]+[approval()], "rounds_spent",
+              merge_facts(conflict=conflict))
+
+
+def test_71_free_merge_preserves_guards():
+    rows = history(6)[:-1]+[approval()]
+    check(Q, rows, "held", merge_facts(hold="STOP"))
+    check(Q, rows+[work(1, active=True)], "sibling_active", merge_facts())
+    check(replace(Q, prohibited="external"), rows, "held", merge_facts())
+    check(replace(Q, risk=3), rows, "held", merge_facts())
+
+
+def test_72_free_after_same_head_no_work():
+    rows = history(5)[:-1]+[approval()]
+    pair = check(Q, rows, 6, merge_facts()).free_pair
+    rows.append(work(6, free_pair=pair, start_head="h", after="a", prev="review"))
+    assert check(Q, rows, 6, merge_facts()).free_pair == pair
+
+
+def test_72a_free_retry_requires_settlement_and_new_signature():
+    q = replace(Q, risk=3, issue=9)
+    row = work(3, free_pair=("h", "tip"), start_head="h", after="a", prev="review")
+    rows = history(2)[:-1]+[approval()]
+    facts = merge_facts(signature=SIG)
+    for change in ({"settled": False}, {"after": None}, {"after": "b", "incorporated": None}):
+        assert check(q, rows+[replace(row, **change)], "held", facts).block == row.id
+    check(q, rows+[row], "held", replace(facts, signature=replace(SIG, used=True)))
+    assert check(q, rows+[row], 3, facts).free_pair
+
+
+def test_73_repository_from_actual_pr(tmp_path):
+    from scripts.replay_lineage_rule import History
+    h = History(tmp_path, "main", 200, repo="repo")
+    original = {"task_id": "root", "task_type": "implement", "pr_number": 41, "created_at": 10,
+                    "context": {"repo": "issue-repo", "risk_tier": 2}, "status": "completed",
+                    "status_changed_at": 20, "result_posted_at": 20, "dispatch_agent": "codex", "hold": ""}
+    h.add(original, True)
+    h.deltas["root"] = ("old", "new")
+    assert h.row(original, 15).pr is None
+    row = h.row(original, 30)
+    assert row.repo == "repo"
+    check(replace(R, pr=41), [row], 1)
+
+
+def test_73a_bare_number_cannot_join():
+    check(replace(R, pr=41), [work(repo="other")], 0)
+    check(replace(R, pr=41, repo=""), [work()], "held")
+    check(Q, history(0), 1, replace(F, landings=(replace(BATCH, repo="other"),)))
+
+
+def test_74_one_covered_automatic_fix():
+    rows = history(2)[:-1]+[replace(REVIEW, finding=Q.finding), work(3, coordinator=True)]
+    q = replace(Q, automatic=True)
+    facts = replace(F, coordinator=False, limits=(1,))
+    assert check(q, rows, 4, facts).coverage == "fix3"
+    check(q, rows, "round_needs:coordinator", replace(facts, limits=(0,)))
+    check(q, rows+[work(4, coordinator=True)], "round_needs:design_ref", facts)
+    refusal = check(replace(q, risk=3), rows, "held", facts)
+    assert refusal.block == q.id and refusal.actor == "coordinator" and "signature" in refusal.action
+
+
+def test_74a_covered_repetition_and_grant_boundaries():
+    rows = history(6)+[takeover(coordinator=True, finding=Q.finding), second_review(finding=Q.finding)]
+    q = replace(Q, pr=42, prev="r2", automatic=True, supersedes=(41,))
+    facts = replace(F, coordinator=False, limits=(1,))
+    check(q, rows, "round_needs:design_ref", facts)
+    assert check(replace(q, design=D), rows, 5, facts).coverage == "second"
+    check(replace(q, design=D, risk=3, issue=9), rows, "held", replace(facts, signature=SIG))
+    used = work(5, id="auto", build="second", pr=42, coverage="second", automatic=True)
+    later = replace(q, prev="r3", finding="new")
+    for attempt in range(3):
+        for history_rows in (rows+[used, replace(second_review(), id="r3", end=100)], history(2)):
+            answer = check(later if used in history_rows else replace(Q, automatic=True),
+                           history_rows, "round_needs:coordinator", facts)
+            assert answer.actor == "coordinator"
+            assert answer.action == "Review the attached assessment and submit the correction"
+    check(replace(R, automatic=True), [], "round_needs:coordinator", replace(facts, limits=(0,)))
+    check(replace(Q, automatic=True), history(6), "rounds_spent", facts)
+    for extra in ([work(3, coordinator=True, build="other", pr=43, id="other")],
+                  [work(3, coordinator=True, free_pair=("h", "tip"), incorporated=True)]):
+        check(replace(Q, automatic=True), history(2)+extra, "round_needs:coordinator",
+              replace(facts, joined=("other",) if extra[0].build == "other" else ()))
+    reset = history(2)+[work(3, coordinator=True), work(2, id="late", end=60)]
+    check(replace(Q, automatic=True), reset, "round_needs:coordinator", replace(facts, landings=(BATCH,)))
+
+
+def test_75_cascade_receipt_only(tmp_path):
+    from scripts.replay_lineage_rule import read_rows, request
+    path = tmp_path/"tasks.db"
+    with sqlite3.connect(path) as db:
+        db.execute("create table tasks (task_id, task_type, created_at, context, status, "
+                   "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent, result_posted_at)")
+        db.execute("create table authorization_receipts (task_id, receipt_id, recorded_at, issuer, "
+                   "caller_provenance, caller_identity, decision, runtime_state, human_gate_state)")
+        for i, origin in enumerate(("direct", "cascade")):
+            ctx = {"repo": "repo", "risk_tier": 2, **({} if i else {"fix_round": 1})}
+            db.execute("insert into tasks values (?,?,?,?,?,?,?,?,?,?,?)",
+                       (origin, "implement", 10, json.dumps(ctx), "completed", 41, i, 20, None, None, 20))
+            db.execute("insert into authorization_receipts values (?,?,?,?,?,?,?,?,?)",
+                       (origin, i, 9, "agent_crew.cea.engine", origin, "agent_crew.in_process:"+origin,
+                        "PROCEED", "RUN", '"NOT_REQUIRED"'))
+    for row in read_rows(path, 100):
+        assert request(row).automatic == (row["task_id"] == "cascade")
+
+
+def test_combined_landing_repeat_approval_free_merge_and_covered_fix():
+    facts = finish()
+    rows = history(6)+[takeover(admitted=20, end=30), work(id="restart", end=60)]
+    rows.append(replace(REVIEW, id="refuse", end=90))
+    first = check(replace(T, prev="refuse"), rows, 3, facts)
+    rows.append(takeover("next", "root", 43, admitted=100, end=110, coordinator=True,
+                         prev="refuse", finding=Q.finding))
+    assert first.parents == ("root",)
+    rows.append(approval(id="ok", build="next", pr=43, end=120))
+    merge = replace(R, id="merge", pr=43, prev="ok", supersedes=(41,))
+    trial = replace(facts, base="tip", conflict=True, open_pr=True)
+    free = check(merge, rows, 4, trial)
+    assert free.free_pair == ("h", "tip")
+    rows.append(work(4, id="merge", build="next", pr=43, end=130, prev="ok",
+                     free_pair=free.free_pair, incorporated=True, coordinator=True, family="c"))
+    rows.append(replace(REVIEW, id="fix", build="next", pr=43, end=140, finding="different"))
+    auto = replace(merge, id="covered", prev="fix", automatic=True)
+    launch = replace(trial, coordinator=False)
+    result = check(auto, rows, 4, launch)
+    assert result.coverage == "next"
+    check(replace(auto, risk=3), rows, "held", launch)
+    check(auto, rows+[work(id="busy", active=True)], "sibling_active", launch)
+    check(auto, rows+[work(id="stop", hold="STOP")], "held", launch)
+    rows.append(work(4, id="covered", build="next", pr=43, end=150, automatic=True,
+                     coverage="next", prev="fix", finding="different"))
+    for step in (5, 6):
+        review = replace(REVIEW, id=f"r{step}", pr=43, build="next", end=150+step*2)
+        rows.append(review)
+        q = replace(merge, id=f"charge{step}", prev=review.id, finding=review.id, design=D)
+        check(q, rows, step, facts)
+        rows.append(work(step, id=q.id, pr=43, build="next", end=review.end+1, prev=review.id))
+    check(replace(merge, id="extra", prev=None), rows, "rounds_spent", facts)
+    rows.append(takeover("last", "next", 44, admitted=200, end=210))
+    check(replace(T, id="again", supersedes=(44,), prev=None), rows, "takeovers_spent", facts)
+
+
+def test_table_b_right_refusals():
+    check(replace(R, pr=41), [work(active=True)], "sibling_active")
+    check(T, [work(hold="owner"), REVIEW], "held")
+    check(Q, history(2)+[work(3, prev="review", automatic=True)], "round_needs:finding")
+    rows = history(6)+[takeover()]+[work(i, build="second", pr=42, id=f"f{i}") for i in range(4, 7)]
+    check(replace(R, pr=42), rows, "rounds_spent")
+    check(replace(R, pr=41), history(6)+[work(7)], "rounds_spent")
+    check(T, history(6)+[work(1, id="live", prohibited="external")], "held")
+
+
+def test_launch_reservations_and_outside_uses():
+    rows = history(6)[:-1]+[approval()]
+    own = work(7, id=Q.id, prev="review", active=True, free_pair=("h", "tip"))
+    facts = merge_facts(prior=(own,))
+    assert check(Q, rows, 7, facts).free_pair == own.free_pair
+    check(Q, rows, "rounds_spent", replace(facts, base="moved"))
+    check(Q, rows, "rounds_spent", replace(facts, prior=(replace(own, id="someone"),)))
+    check(Q, rows, "rounds_spent", replace(facts, head="moved", heads={"root": ("h", 10)}))
+    check(Q, rows, "rounds_spent", replace(facts, open_pr=False))
+    check(Q, rows, "rounds_spent", replace(facts, base=""))
+    check(T, history(6), 3, replace(F, landings=(BATCH,), heads={"root": ("h", None)}))
+    check(T, history(6), 3, replace(F, landings=(BATCH,)))
+    grant = work(3, coordinator=True)
+    rows = history(2)[:-1]+[grant, replace(REVIEW, finding="cause")]
+    q = replace(Q, automatic=True)
+    own = replace(own, coverage=grant.id, free_pair=None)
+    assert check(q, rows, 4, replace(F, prior=(own,))).coverage == grant.id
+    check(q, rows, "round_needs:coordinator", replace(F, prior=(replace(own, id="someone"),)))
+
+
+def test_replay_files_and_historical_git_relations(tmp_path, git):
+    from scripts.replay_lineage_rule import Git, inputs
+    branch(git, tmp_path)
+    earlier = git("rev-parse", "HEAD").strip().decode()
+    tip = git("rev-parse", "main").strip().decode()
+    reader = Git(tmp_path)
+    assert reader.independent("later", tip, "topic", earlier, tip)
+    assert not reader.independent("topic", tip, "topic", earlier, tip)
+    edit(git, tmp_path/"new", b"extra")
+    new = git("rev-parse", "HEAD").strip().decode()
+    assert not reader.independent("later", new, "topic", earlier, tip)
+    assert reader.contains(new, tip)
+    assert reader.conflict(new, tip) is False
+    assert reader.conflict(new, None) is None
+    data = tmp_path/"inputs.json"
+    data.write_text(json.dumps({"athena": [{"pr": 41, "head": earlier, "time": 50, "carrier": 88}]}))
+    assert inputs(data, "athena", "repo") == (replace(BATCH, carrier=88, head=earlier),)
+    data.write_text(json.dumps({"athena": ["task"]}))
+    assert inputs(data, "athena", "repo", posters=True) == {"task"}
+    assert not inputs(data, "alfred", "repo", posters=True)
+
+
+def test_replay_keeps_first_classification_and_delays_later_facts(tmp_path, monkeypatch):
+    from scripts.replay_lineage_rule import History
+
+    h = History(tmp_path, "main", 200, repo="repo", posters={"split"})
+    monkeypatch.setattr(h.git, "tip", lambda *_: "tip")
+    monkeypatch.setattr(h.git, "independent", lambda *args: args == ("new", "start", "old", "h", "tip"))
+
+    def record(tid, start, end, pr, kind="implement", branch="old", **context):
+        return {"task_id": tid, "task_type": kind, "created_at": start, "branch": branch,
+                "context": {"repo": "repo", "risk_tier": 2, **context}, "pr_number": pr,
+                "status": "completed", "status_changed_at": end, "result_posted_at": end,
+                "dispatch_agent": "codex", "hold": "", "automatic": False}
+
+    old = record("old", 5, 10, 41, result_commit="h")
+    h.add(old, True)
+    h.deltas["old"] = ("a", "b")
+    assert not h.prs
+    review = record("approval", 15, 20, 41, "review", pr_number=41, reviewed_sha="h")
+    review["verdict"] = "approve"
+    h.add(review, True)
+    assert h.row(review, 18).verdict == ""
+    later = record("later", 21, 60, 41, "review", pr_number=41, reviewed_sha="h")
+    later["verdict"] = "request_changes"
+    h.add(later, True)
+    new = record("split", 30, 50, 42, branch="new", admission_head_sha="start",
+                 prev_task_id="approval", result_commit="other")
+    h.add(new, True)
+    h.deltas["split"] = ("a", "c")
+    assert h.row(new, 40).pr is None
+    assert h.row(new, 65).build == "split"
+    assert h.row(later, 65).adverse
+    after = record("after", 70, 80, 42, pr_number=42)
+    assert h.evaluate(after, 70, True)[:2] == (True, "step 1")
+    assert h.decisions["after"].build == "split"
+
+
+def test_replay_lists_both_outcomes_with_blocker(tmp_path):
+    from scripts.replay_lineage_rule import replay, write_report
+
+    path = tmp_path/"tasks.db"
+    with sqlite3.connect(path) as db:
+        db.execute("create table tasks (task_id, task_type, created_at, context, status, "
+                   "pr_number, receipt_id, status_changed_at, verdict, dispatch_agent, result_posted_at)")
+        for i, ctx in enumerate(({}, {"prev_task_id": "first"})):
+            db.execute("insert into tasks values (?,?,?,?,?,?,?,?,?,?,?)",
+                       (("first", "second")[i], "implement", 1798588801+i,
+                        json.dumps({"repo": "repo", "risk_tier": 2, **ctx}), "completed", 41,
+                        None, 1798588880, None, None, 1798588880))
+    item = {"at": "2026-12-30T00:00:00Z", "number": 7, "answer": '{"error":"LINEAGE_HUMAN_GATE"}',
+            "command": json.dumps({"task_id": "new", "task_type": "implement",
+                                   "context": {"repo": "repo", "risk_tier": 2}})}
+    result = replay(path, tmp_path, [item], 1798640000, posters={"first", "second"})
+    assert result["newly_admitted"] == result["newly_refused"] == 1
+    write_report({"agent_crew": result}, tmp_path)
+    report = (tmp_path/"lineage.md").read_text()
+    assert "| `saved-7` | admitted |" in report
+    assert "| `second` | sibling_active | first |" in report
