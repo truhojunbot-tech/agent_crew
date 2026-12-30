@@ -17,17 +17,27 @@ _PRIVATE_HOME_LITERAL = re.compile(
     r"""(['"])[^'"\n]*?/home/[^/'"\s]+/""" + "alf" + r"""red/[^'"\n]*?\1""")
 
 
-def _registry_capability_for_paths(project: str, paths: set[str], registry_path: str,
-                                   *, repo: str = "") -> str:
-    """Find the one active, project-owned capability best supported by changed paths."""
-    if not paths or not registry_path:
-        return ""
+def _registry_records(registry_path: str) -> list | None:
+    """Every registry record in any lifecycle state, or None when unreadable."""
     try:
         with open(registry_path, encoding="utf-8") as fh:
             records = json.load(fh)["records"]
     except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return records if isinstance(records, list) else None
+
+
+def _registry_capability_for_paths(project: str, paths: set[str], registry_path: str,
+                                   *, repo: str = "", records: list | None = None) -> str:
+    """Find the one active, project-owned capability best supported by changed paths.
+
+    ``records`` reuses an already loaded registry instead of reading the file.
+    """
+    if not paths or not registry_path:
         return ""
-    if not isinstance(records, list):
+    if records is None:
+        records = _registry_records(registry_path)
+    if records is None:
         return ""
 
     def locations(value: object) -> list[str]:
@@ -241,8 +251,22 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                            "ref": f"issue#{issue}" if issue else f"pr#{pr_number}"},
         "evidence_source": {},
     }
-    if isinstance(ctx.get("capability_id"), str) and ctx["capability_id"].strip():
-        change["capability_id"] = ctx["capability_id"].strip()
+    registry_path = capability_registry_path(os.environ)
+    registry_records = _registry_records(registry_path)
+    declared_id = ctx.get("capability_id")
+    declared_id = declared_id.strip() if isinstance(declared_id, str) else ""
+    # #1535: an id with no record has no owner, so every foreign match would be a
+    # false OWNER_CONFLICT. Retired records still count (RETIRED_COMPONENT must
+    # BLOCK), a create declares a new id, and an unreadable registry proves nothing.
+    if (declared_id and change["change_type"] == "modify"
+            and registry_records is not None
+            and not any(isinstance(record, dict) and record.get("capability_id") == declared_id
+                        for record in registry_records)):
+        change["evidence_source"]["capability_id_ignored"] = declared_id
+        change["evidence_source"]["capability_id_ignored_reason"] = "not_in_registry"
+        declared_id = ""
+    if declared_id:
+        change["capability_id"] = declared_id
         change["evidence_source"]["capability_id"] = "context"
     else:
         change["capability_id"] = (project.replace("_", "-") +
@@ -302,7 +326,7 @@ def _conformance_gate_allows_merge(queue, task_id: str, *, project: str,
                 change["text"] += "\n" + "\n".join(sorted(paths)[:20])
             if change["evidence_source"]["capability_id"] == "derived":
                 cap_id = _registry_capability_for_paths(
-                    project, paths, capability_registry_path(os.environ), repo=repo)
+                    project, paths, registry_path, repo=repo, records=registry_records)
                 if cap_id:
                     change["capability_id"] = cap_id
                     change["evidence_source"]["capability_id"] = "registry_path"

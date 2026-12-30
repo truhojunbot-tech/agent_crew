@@ -54,6 +54,11 @@ def gate(tmp_path, monkeypatch):
     log = tmp_path / "gate.log"
     monkeypatch.setenv("AGENT_CREW_CONFORMANCE_GATE_CMD", f"{sys.executable} {script}")
     monkeypatch.setenv("FAKE_GATE_LOG", str(log))
+    # #1535: a context id must be registered to win; never read the host registry.
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"records": [
+        {"capability_id": "cap.widget", "owning_project": "proj", "lifecycle_state": "active"}]}))
+    monkeypatch.setenv("AGENT_CREW_CEA_REGISTRY_PATH", str(registry))
     real_run = subprocess.run
 
     def run(cmd, *args, **kwargs):
