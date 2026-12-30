@@ -26,7 +26,7 @@ If the cases of part A do not fit in 500 lines, the work stops and Alfred is tol
 - **Assessment:** a finished review or test. **Adverse:** a review that requests changes, or a failed test.
 - **Takeover:** a new build that declares, with `supersedes`, that it replaces an earlier one.
 - **Closed build:** a build that a takeover has replaced, until a landing finishes it (A4.4). Every other build is a **current build**.
-- **Chain:** a build with the builds it declares as predecessors, direct or further back, and the builds that declare it. **Group:** a chain with all chains joined to it (A2, rule 10).
+- **Chain:** a build with the builds it declares as predecessors, direct or further back, and the builds that declare it. **Group:** a chain with all chains joined to it, directly or through other chains (A2, rule 10).
 - **Head:** the last commit of a PR. **Base:** the branch the PR merges into.
 
 The function reads only what it is given. A fact that is unknown is given as unknown. It never becomes "no".
@@ -43,10 +43,10 @@ Only typed fields link. Issue number, titles, task text, quoted findings and the
 | `supersedes` (PR numbers or build ids) | the builds that this request replaces |
 
 1. **Repository.** Every row and request uses the repository of its actual PR. `context.repo` counts only when no PR is known. The same number in two repositories links nothing. If the repository of a named row is unknown, the answer is `held` for missing evidence.
-2. **The build of a row** is the build it was admitted to. A review or test belongs to the build of its `prev_task_id`; without one, to the only newest build on its PR at that time. If several were newest it belongs to none, in whatever order the rows come. It is then no build's assessment: a request that needs one gets `round_needs:finding`, and a fresh review that names a row of its build is the way on.
+2. **The build of a row** is the build it was admitted to. A review or test belongs to the build of its `prev_task_id`; without one, to the only newest build on its PR at that time. If there were several, or none, it belongs to no build, in whatever order the rows come. A link to such a row counts as a link to its PR number (rule 3). It is no build's assessment: a request that needs one gets `round_needs:finding`, and a fresh review that names a row of its build is the way on.
 3. **PR number.** A PR can carry several builds. The newest are those that no other build on that PR declares as predecessor. As a link, the number must leave exactly one. If several are left: `lineage_conflict`, and the action is a takeover that supersedes the PR. An existing PR without a stored build starts a new build at step 0.
 4. **`prev_task_id`** links whatever the verdict or status of the row is. An approved design review is a parent, not a link: any number of builds may start from it, and that does not use it up.
-5. **`supersedes`** makes the request a takeover of its targets. A PR number there means all newest builds on that PR. A `pr_number` or `prev_task_id` that leads to a target then only says where to work and which assessment is cited; it is no link.
+5. **`supersedes`** makes the request a takeover of its targets. A PR number there means all newest builds on that PR. A `pr_number` that `supersedes` names too, or a `pr_number` or `prev_task_id` that leads to a target, then only says where to work and which assessment is cited; it is no link. If A4.6 drops all targets, the request is no takeover and these fields link as usual.
    - **The same takeover again:** if the root, the parent or the PR number leads to a build that already replaced a target under this number or id, that target is ignored. If all are ignored, the request is the next round of that build. One new target beside an ignored one is `lineage_conflict`. To replace a build that works on the PR of its own target, name its build id.
    - Until a takeover has changed something, its retry may cite an assessment of a build it replaced.
 6. **A closed build** cannot be linked to or replaced again: `lineage_conflict`, naming the current build. The two uses in rule 5 are no links.
@@ -73,7 +73,8 @@ This table is the only place that says how far something reaches.
 
 | What | Counted over | Ends |
 |---|---|---|
-| step, writers, automatic fixes, prohibited work | the current build and the current builds joined to it | with a landing (A4.4); prohibited work never |
+| step, writers, automatic fixes | the current build and the current builds of its group that joins connect to it, directly or through others | with a landing (A4.4) |
+| prohibited work | the same builds; for a takeover also the builds it replaced, until it has changed something | never |
 | takeovers, charged rows | the group, each row and takeover once, also when several ways lead to it | with a landing (A4.4) |
 | holds, open slots | the group | only when the hold is cleared or the slot released |
 | used findings | the group | never |
@@ -93,13 +94,13 @@ This table is the only place that says how far something reaches.
 1. A landing is a verified merge of this PR with this head into the base branch, directly or through one integration PR that names both. A merge into another branch, an unverified merge and an unknown order give no reset.
 2. If two different merged integration PRs name the same PR and the same head, neither counts. Two landings of different heads of one PR are two landings.
 3. The landing must be earlier than the request. Later landings never change an earlier answer.
-4. **A landing finishes the landed build and every build it replaced, directly or further back.** Their rows that finished strictly before it no longer count as steps, charged rows or takeovers, and the replaced builds are open for new work again. Rows that finished after it still count. A closed build that lands stays closed. A revert neither restores nor repeats anything.
+4. **A landing finishes the current builds that are the newest on the landed PR, and every build they replaced, directly or further back.** Their rows that finished strictly before it no longer count as steps, charged rows or takeovers, and the replaced builds are open for new work again. Rows that finished after it still count. If the newest build on the landed PR is closed, the landing finishes nothing: the build that replaced it goes on. A revert neither restores nor repeats anything.
 5. Nothing else ends with a landing: not the rows of a build that is only joined, and none of what A2.2 keeps.
-6. A target in `supersedes` is dropped when it is finished, or its current head landed, and nothing changed in it after that. If all targets are dropped and nothing else links, the request is step 0. If something changed after the landing, superseding it is a real takeover.
+6. A target in `supersedes` is dropped when it is finished, nothing changed in it after that, and no row of its group carries a live hold or an open slot. If all targets are dropped and nothing else links, the request is step 0. If something changed after the landing, superseding it is a real takeover.
 
 ## A5. The table of steps
 
-The next step is the highest step spent (A2.2), plus one. If none is spent it is 0, for a takeover 3.
+The next step is the highest step spent (A2.2), plus one, or 0 if none is spent. For a takeover that has neither changed anything nor landed it is at least 3. After its landing a takeover is a build like any other.
 
 | Step | Who may post | What it must carry |
 |---|---|---|
@@ -144,7 +145,7 @@ An approved PR that conflicts with its base may be brought up to date without sp
 
 ### A5.4 Prohibited work and risk
 
-- Work with external impact, irreversible work and excluded capabilities get no step 3 or later, signed or not. A takeover may continue only the internal, reversible part, with a design that confirms the complete separation. After that only the takeover's own rows are looked at. Leaving the mark out of a later request of the same build changes nothing.
+- Work with external impact, irreversible work and excluded capabilities get no step 3 or later, signed or not. A takeover may continue only the internal, reversible part, with a design that confirms the complete separation. Which rows carry the mark for a request is in A2.2; leaving it out of the request changes nothing.
 - The risk tier is asked for from step 3 on; if it is missing: `round_needs:risk`. Tier 3 needs from step 3 on a signed decision for exactly this repository, issue, PR, root, assessment, head and task. It is valid for at most 48 hours and once. A signature for another task is refused, and the answer says that this task needs its own.
 
 ## A6. Order of the checks
@@ -216,6 +217,7 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 78a | Two unrelated builds on one PR: (i) continuation; (ii) `supersedes` with the PR; (iii) a third takeover, each naming the build id of the one before; (iv) the closed build named as root | (i) `lineage_conflict`, action: supersede the PR; (ii) step 3, takes over both; (iii) `takeovers_spent`; (iv) `lineage_conflict` | every state needs a way on, and the count stays |
 | 93 | Two unrelated newest builds A and B on one PR, an adverse review without `prev_task_id`; a takeover cites it; the rows in the other order; a fresh review with a row of A as parent | `round_needs:finding`, twice; step 3, takes over both, required head is A's | nobody guesses the build by row order |
 | 93a | As 93, with a takeover of both on the same PR that was cancelled and never started | both builds are still newest, same answers | no worker, no use |
+| 93b | The review of case 93 as the only link, by parent and by root; a review without a parent on an open PR that never had a build | `lineage_conflict`, twice; step 0 | such a row links like its PR number |
 | 94 | B on PR 200 replaced A on PR 100. A request names PR 100; A's review as parent; `supersedes` with PR 100; B's own next round that still carries `supersedes` with PR 100 | `lineage_conflict` naming B, three times; next step of B | one current build, no second branch |
 | 95 | An open PR without a stored build; a PR number that does not exist; `supersedes` with a PR that has no stored build | step 0; `unknown_reference`; `unknown_reference` | |
 | 96 | A takeover on the PR of its target: first request with PR number, `supersedes` and the target's review; its retry with the root of the takeover and the same review | step 3; step 3, no further takeover | the fields have roles, not three links |
@@ -266,6 +268,9 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 64 | A spent step 6, B took over and landed: a new request names A as root; works on A's PR; the same with A and B on one PR; the same while A carries a live hold | step 0, three times; `held` | the chain is finished, holds stay |
 | 64a | As 64, and after the landing A is joined with an unrelated build C at step 4 | step 5 | the landing cleared nothing of C |
 | 64b | After B's landing, the request supersedes A and nothing changed in A since | step 0 | A4.6 |
+| 64d | As 64b, but a row of A's group carries a live hold | `held` | a dropped target must not hide a hold |
+| 64e | B replaced A and has not landed; A's PR is merged; a request supersedes A; names A as root; names a build that A replaced; B's next round | `lineage_conflict` naming B, three times; next step of B | A4.4 |
+| 64f | Two unrelated builds on one PR, which lands; then one of them changes something; a request supersedes the PR and cites that build's review | step 3 on that PR | the other target is dropped, the PR number is no link |
 | 64c | After B's landing, A and B each get new fixes, 14 together, then one more on A | `takeovers_spent` | they still count together |
 | 65 | As 64, but A changed after the landing, and the request supersedes A | without a design `round_needs:design_ref`; complete: step 3, takeover 1 | that work never landed |
 | 65a | As 65, then a second and a third takeover | the third is `takeovers_spent` | count since the finish |
@@ -286,6 +291,8 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 91 | Two unrelated builds spend steps 1 to 6 each and are then joined; a takeover; its next fix; a third charged round | step 3; step 4; `takeovers_spent` | 12 + 2 = 14, counted together |
 | 91a | The join is found when 16 rows already count; a free merge there; one of the two chains lands | `takeovers_spent`; admitted; only that chain's rows stop counting | a late join adds nothing |
 | 91b | The joined builds share an earlier row | that row counts once | |
+| 91c | A joined with B0, B1 replaced B0, C joined with B1; A, B0, B1 and C have 14 charged rows; C asks for a fix; the same with a live hold on A | `takeovers_spent`; `held` | a group reaches through other chains |
+| 91d | A takeover whose first commits join it to a build at step 0, or at step 1 | step 3, twice | at least 3 |
 | 92 | Two builds start from one approved design review; each later cites it as `design_ref` | both step 0; the first is admitted, the second `round_needs:design_ref` | a parent is no use |
 | 61a | The takeover is retried before it changed anything; after | all of step 3 again; assessment of its own head | |
 
@@ -325,6 +332,7 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 53 | Takeover of an old build with a live hold | `held` | |
 | 58 | Each kind of prohibited work: step 3; takeover that keeps it; separated takeover; separated with a live hold | `held`; `held`; step 3; `held` | |
 | 58a | The first row was marked as prohibited work: step 3 of the same build without the mark; the separated takeover, then its step 4 | `held`; step 3, step 4 | the mark stays with its build |
+| 58b | A takeover without the mark whose design confirms no separation; its retry before a change, with such a design; a separated takeover joined later to another marked build | `held`, three times | A2.2 |
 | 97 | No risk tier: at steps 0 to 2; at step 3 | admitted; `round_needs:risk` | asked for where it decides |
 | 98 | Step 6, the family of one of the last two changed rounds is unknown | `held` | |
 | 60 | Every code, every reason for `held` and every fallback | exactly the one action and actor of A7 | |
