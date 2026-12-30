@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+import time
 from pathlib import PurePosixPath
 from typing import Optional
 from urllib.parse import quote
@@ -346,6 +347,46 @@ def _landing_api(path, timeout):
         return json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         return None
+
+
+def merged_pr_times(repo, numbers, *, timeout=10.0):
+    """Merge time of each PR in ``numbers`` that GitHub reports as merged (#1414).
+
+    One GraphQL query per 100 PRs, all within ``timeout`` seconds. A PR that is
+    open, closed, missing from the reply or not read in time is left out; this
+    never raises. A missing PR makes ``gh`` exit nonzero next to valid data for
+    the others, so the reply is read whatever the exit code.
+    """
+    slug = _repo_slug(repo)
+    if not slug:
+        return {}
+    owner, name = slug.split("/")
+    wanted = sorted(numbers)
+    deadline = time.monotonic() + timeout
+    merged = {}
+    for start in range(0, len(wanted), 100):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        fields = " ".join(f"p{n}:pullRequest(number:{n}){{number state mergedAt}}"
+                          for n in wanted[start:start + 100])
+        try:
+            result = subprocess.run(
+                ["gh", "api", "graphql", "-f",
+                 f'query={{repository(owner:"{owner}",name:"{name}"){{{fields}}}}}'],
+                capture_output=True, text=True, timeout=remaining)
+            nodes = json.loads(result.stdout)["data"]["repository"]
+            for n in wanted[start:start + 100]:
+                node = nodes.get(f"p{n}")
+                if (isinstance(node, dict) and node.get("number") == n
+                        and node.get("state") == "MERGED"):
+                    at = _parse_github_iso_timestamp(node.get("mergedAt"))
+                    if at is not None:
+                        merged[n] = at
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError,
+                AttributeError) as exc:
+            logger.warning("merged PR lookup failed for %s: %s", slug, type(exc).__name__)
+    return merged
 
 
 def commit_contains(repo, head, ancestor, *, timeout=5.0):
