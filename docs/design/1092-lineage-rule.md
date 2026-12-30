@@ -34,23 +34,23 @@ The function reads only what it is given. A fact that is unknown is given as unk
 Only typed fields link: `lineage_root_task_id`, `prev_task_id`, the PR number (`pr_number` or `context.pr_number`) and `supersedes` (PR numbers or row ids). Issue number, titles, task text, quoted findings and the age of rows are never read.
 
 1. **Repository.** Every row and request uses the repository of its actual PR. `context.repo` counts only when no PR is known. The same number in two repositories links nothing. If the repository of a named row is unknown, the answer is `held` for missing evidence.
-2. **Connected rows are one build.** Connected are: all rows on one PR; a row and every row or PR that its typed fields name; builds that part C found to share commits (a join). It works in both directions and through other rows. Neither a landing nor a takeover undoes it. The verdict and status of a named row do not matter. Two exceptions: a row that never started (A3.3) connects nothing, and an approved design review as `prev_task_id` is a parent, not a link: any number of builds may start from it, and that does not use it up.
+2. **Connected rows are one build.** Connected are: all rows on one PR; a row and every row or PR that its typed fields name; builds that part C found to share commits (a join). It works in both directions and through other rows. Neither a landing nor a takeover undoes it. The verdict and status of a named row do not matter. Two exceptions: an implement row that never started, or finished without a change, connects nothing unless it carries a live hold (a request that names it follows its links); and an approved design review as `prev_task_id` is a parent, not a link: any number of builds may start from it, and that does not use it up.
 3. **All links of a request lead to one build.** If they lead to several: `lineage_conflict`, unless `supersedes` names each of these builds. A PR without a stored row is no build and conflicts with nothing.
 4. **`lineage_conflict`** is also the answer when both PR fields are set and differ, and when a reference leads to another project.
 5. **`unknown_reference`:** the named row or PR does not exist.
 6. **No link:** a new build at step 0, whatever else happened on the issue.
 
-**When `supersedes` counts.** A name in it is spent when an earlier changed row of the build carried the same name, also before a landing, or when every changed row it stands for was replaced. If all names are spent, or no step in the build counts, the request is an ordinary next round. Otherwise it is a takeover of the whole build, and of every further build it names. To take over a build once more, the coordinator names its last changed row.
+**When `supersedes` counts.** A name in it is spent when an earlier changed row of the build carried the same name, also before a landing, or when no changed row it stands for still counts as a step. If all names are spent, the request is an ordinary next round. Otherwise it is a takeover of the whole build, and of every further build it names. To take over a build once more, the coordinator names its last changed row.
 
 ### A2.1 New work after an approval
 
-An approval on another PR is a normal link (rule 4), except when the request is the first part of new work. Then the link is dropped and the build starts at step 0. All of these must hold:
+An approval on another PR is a normal link (rule 2), except when the request is the first part of new work. Then the link is dropped and the build starts at step 0. All of these must hold:
 
-- the request has `prev_task_id` and no PR field, no root and no `supersedes`, and never had one that another rule removed;
+- the request has `prev_task_id` and no PR field, no root and no `supersedes`;
 - the approval was not used by another row;
 - it is the only newest finished assessment on the current head of the earlier PR, and it approves that head;
 - no row of the earlier PR's build carries a live hold;
-- it is proven that the start of the new branch is not on the earlier PR's branch, is not its head and contains none of its own commits.
+- it is proven that the start of the new branch is not on the earlier PR's branch, is not its head and contains none of its own commits that are not in the base.
 
 Anything unknown keeps the link. The decision is stored with the row. A later refusal on the earlier PR does not change it. A join by commits that is found later still applies.
 
@@ -58,8 +58,8 @@ Anything unknown keeps the link. The decision is stored with the row. A later re
 
 Everything is counted over the build. Two events end the count of earlier rows:
 
-- **A changed takeover** replaces every row that was in its build, or in a build it names, when it was admitted. Rows that are joined later were not replaced and count.
-- **A landing** (A4) clears the rows on the landed PR that finished strictly before it, and every row that a takeover on that PR had replaced.
+- **A changed takeover** replaces every row that was in its build, or in a build it names, when it was admitted. It does so from the moment it finished. Rows that are joined later were not replaced and count.
+- **A landing** (A4) clears what finished strictly before it: the rows on the landed PR, the rows that such a takeover on that PR had replaced, and the rows on every closed, unmerged PR whose own commits the landed head all contains.
 
 | What | Rows that no longer count |
 |---|---|
@@ -76,7 +76,7 @@ A row works on its PR. Without a PR number it is the PR of its branch, otherwise
 
 1. **Digest.** The diff of a head against its own merge base, without line numbers and without text blob ids, but with whitespace, file modes and binary ids. A clean rebase keeps it. A changed space changes it.
 2. **A changed row has spent its step,** also when it failed or was cancelled. An unchanged row has spent nothing.
-3. **A row that never started** counts for nothing: no step, no takeover, no slot, no connection, no use of a review, finding or design. "Never started" needs proof that no worker was given the row. Without that proof the row is judged like every other.
+3. **A row that never started** counts for nothing: no step, no takeover, no slot, no use of a review, finding or design. "Never started" needs proof that no worker was given the row. Without that proof the row is judged like every other.
 4. **Commits come from the recorded fields and the branch only:** the stored heads, `commit`, `commit_sha`, `result_commit` and what Git shows on the branch. A word in a summary, a finding or an error text that looks like a commit is never one.
 5. **Unknown digest or end** of a row that is not proven never started: `held` for missing evidence, naming the row.
 6. **Old rows** (written before the rule) have no stored step. The first implementation is step 0. Each later changed row adds one, at most 6. An old row with `supersedes` is a takeover like any other.
@@ -86,7 +86,7 @@ A row works on its PR. Without a PR number it is the PR of its branch, otherwise
 1. A landing is a verified merge of this PR with this head into the base branch, directly or through one integration PR that names both. A merge into another branch, an unverified merge and an unknown order give no reset.
 2. If two different merged integration PRs name the same PR and the same head, neither counts. Two landings of different heads of one PR are two landings.
 3. The landing must be earlier than the request. Later landings never change an earlier answer.
-4. What a landing clears is in A2.2. Rows on the landed PR that finished after it, and rows on another PR that no takeover on the landed PR had replaced, still count. A revert neither restores nor repeats anything.
+4. What a landing clears is in A2.2. Rows on the landed PR that finished after it, and rows on another PR that A2.2 does not name, still count. A revert neither restores nor repeats anything.
 
 ## A5. The table of steps
 
@@ -139,7 +139,7 @@ An approved PR that conflicts with its base may be brought up to date without sp
 
 ## A6. Order of the checks
 
-1. Connect the rows (A2). Then apply takeovers and landings in the order in which they happened (A2.2).
+1. Connect the rows (A2). Then apply takeovers and landings in the order in which they finished (A2.2).
 2. Holds of the request and of every row in the build or builds it names.
 3. The slot, over the same rows: an unfinished row, a row whose workers may still push, a row with missing evidence.
 4. Unknown references and conflicts.
@@ -205,7 +205,7 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 78 | A takeover works on the PR of what it replaces and is refused in review; the same with a takeover of that takeover | next step after the last takeover | one PR, one build |
 | 78a | Two pieces of work meet on one PR, at steps 2 and 4: (i) next round; (ii) `supersedes` with the PR; (iii) two more takeovers, each naming the last changed row; (iv) the first row of all as root | (i) step 5; (ii) step 3; (iii) step 3, then `takeovers_spent`; (iv) next step | the PR connects them, no choice is needed |
 | 93 | On the PR of case 78a, a review without `prev_task_id` is cited; the rows in the other order; the same on an open PR that never had an implement row | next step of the build, twice; step 0 | the review is on the PR, so it is in the build |
-| 94 | B on PR 200 replaced A on PR 100. A request names PR 100; A's last row as parent; `supersedes` with PR 100; B's own next round still carries `supersedes` with PR 100 | next step after B, four times; from step 3 on A's review is refused as `round_needs:finding` | one build with one count; the name is spent |
+| 94 | B on PR 200 replaced A on PR 100. A request names PR 100; A's last row as parent; `supersedes` with PR 100; B's own next round still carries `supersedes` with PR 100 | the next step is the one after B, four times; as B is at step 3 or later, the request with A's last row as parent is refused as `round_needs:finding` | one build with one count; the name is spent |
 | 95 | An open PR without a stored row; with `supersedes` instead; a PR number that does not exist | step 0; step 0; `unknown_reference` | |
 | 96 | A takeover on the PR of its target, with PR number, `supersedes` and the target's review; its retry with the same fields before it changed anything; the retry without `supersedes` | step 3; step 3; ordinary next step, after step 6 `rounds_spent` | |
 | 78c | A cycle in the stored links, in this build; in another build | ordinary answer; no effect | connection has no direction, so a cycle changes nothing |
@@ -221,7 +221,7 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 |---|---|---|---|
 | 67 | Parent is the newest approval of an earlier PR, independent start; parent is a refusing review | step 0; same build | A2.1 |
 | 68 | A refusal is newer; the approval is for an older head; same PR; common commits; verdict unreadable | same build each time | otherwise an old approval would avoid the count |
-| 68a | Start unknown; two newest verdicts at one time; newer failed test; PR only in the context; `supersedes` that was dropped; the approval, or an older row of its build, with a live hold | same build each time; with the hold: `held`, twice | unknown keeps the link, a hold is never lost |
+| 68a | Start unknown; two newest verdicts at one time; newer failed test; PR only in the context; the approval, or an older row of its build, with a live hold | same build each time; with the hold: `held`, twice | unknown keeps the link, a hold is never lost |
 | 68b | A refusal arrives on the earlier PR after the split; a common commit is found later | stays split; joined | the decision is stored; commits always join |
 
 ### Counting
@@ -237,6 +237,9 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 90 | A tier-3 row stopped without a commit and the head did not move; its summary quotes the comment `c8232145055` (athena PR 1757, `design-1757-read-budget-cl`). It is replaced, with a new signature for the new task | admitted, no step spent, its assessment and design free again | the words of a summary are no commit |
 | 90a | As 90, but `result_commit` or the branch shows another head | the row is a changed row, its step is spent | the recorded facts decide |
 | 57 | An old build with its first implementation and four changed fixes, joined with a build at step 0 | step 5 | A3.6 |
+| 84a | A row with a live hold never started: a fix on its PR; a takeover of that PR | `held`, twice | a hold is never lost |
+| 84b | A takeover of A (step 6) and B (step 0) finished without a change: a fix on B; a fix on B that supersedes A; a request that names only that row; its retry with both names | step 1; `lineage_conflict`, twice; step 3 | it joined nothing |
+| 84c | A landed and B is at step 6, `supersedes` names both; A landed and changed once since, `supersedes` names a row from before the landing | step 3; step 1 | |
 | 84 | A round is cancelled and never started; ten times; the same row started; the same without proof; a takeover that never started | review and finding free, step unchanged; the same; judged like every row, twice; no takeover used and its targets stay two builds | no worker, no use |
 
 ### Landing
@@ -249,8 +252,10 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 12 | Merged, reverted, then a fix | step counted from the landing | a revert restores nothing |
 | 37 | One squash merges two PRs and names both heads | both landed | |
 | 38, 63 | Merge into staging; staging merged into the base later; landing not verified | not landed; landed; not landed | |
-| 39 | A round finished after the landing | its step stays | A4.4 |
-| 62 | `supersedes` a target that landed before the request; one second after it; one of two targets landed | step 0; takeover; takeover of the other | A4.3, A4.6 |
+| 39 | A round finished after the landing; it is a takeover of the landed PR and of another build with 10 charged rows | its step stays; those 10 still count, until the takeover itself lands | A4.4 |
+| 39a | PR 200 holds all own commits of PR 100, which is closed unmerged at step 5, and lands; a follow-up on PR 200; the same with one commit of PR 100 missing | step 0; next step | that work has landed |
+| 39b | PR 100 landed with a merge commit; new work from the base cites its approval | step 0, a new build | its commits are in the base |
+| 62 | `supersedes` a target that landed before the request; one second after it; one of two targets landed | step 0; step 3; step 3 | a name without a counting step is spent |
 | 62a | Two events at the same time; a second carrier in the future; a landing of a joined PR | no reset; earlier answer unchanged; the rows on the other PR keep step, hold and slot | |
 | 64 | A spent step 6, B took over and landed: a new request names A as root; works on A's PR; the same with A and B on one PR; the same while a row of A carries a live hold | step 0, three times; `held` | the landing cleared both, holds stay |
 | 64a | As 64, and after the landing A is joined with an unrelated build C at step 4 | step 5 | the landing cleared nothing of C |
