@@ -43,8 +43,8 @@ def _reject_nonstandard_json_constant(constant: str):
     raise ValueError(f"non-standard JSON constant: {constant!r}")
 
 
-def _parse_human_gate_state(raw_json: str):
-    """Parse ``human_gate_state`` JSON strictly, rejecting duplicate object keys."""
+def _strict_json(raw_json: str):
+    """Reject ambiguous keys and nonstandard constants in gate evidence."""
     return json.loads(
         raw_json,
         object_pairs_hook=_reject_duplicate_json_keys,
@@ -658,8 +658,11 @@ def _valid_cap_history(history):
             and history.get("terminal_rounds", 0) >= 0)
 
 
-def _parsed_root(by_id, task_id):
-    """Walk stored edges in the parsed rows to the lineage root."""
+def _parsed_root(by_id, task_id, *, parsed_links=None):
+    """Walk stored edges in the parsed rows to the lineage root.
+
+    ``parsed_links`` holds the ``(links, error)`` already read for each row.
+    """
     # Validate all explicit ancestry, not only the preferred root/prev edge.
     active, finished = set(), set()
     stack = [(task_id, False, 0)]
@@ -676,7 +679,7 @@ def _parsed_root(by_id, task_id):
         ctx = by_id[current][1]
         if not isinstance(ctx, dict) or not ctx:
             return None
-        links, error = _lineage_links(ctx)
+        links, error = parsed_links[current] if parsed_links else _lineage_links(ctx)
         if error:
             return None
         if "cap_inherited_from" in ctx:
@@ -690,7 +693,8 @@ def _parsed_root(by_id, task_id):
         stack.append((current, True, depth))
         stack.extend((link, False, depth + 1) for link in links - {current})
     roots = {node for node in finished
-             if not (_lineage_links(by_id[node][1])[0] - {node})}
+             if not ((parsed_links[node] if parsed_links
+                      else _lineage_links(by_id[node][1]))[0] - {node})}
     return next(iter(roots)) if len(roots) == 1 else None
 
 
@@ -995,13 +999,74 @@ def _replacement_refusal(conn, child, *, named, review_ctx, current_pr_head):
     and may also use the dispatch baseline on rows predating admission stamps.
     """
     row, ctx = child
-    allowed_statuses = ("failed", "timed_out") if named else ("failed",)
+    allowed_statuses = ("failed", "timed_out", "needs_human") if named else ("failed",)
     if row["status"] not in allowed_statuses:
         return "not_failed"
     reason = _replacement_head_refusal(ctx, current_pr_head, named=named, review_ctx=review_ctx)
     if reason:
         return reason
+    if row["status"] == "needs_human":
+        # A worker stop can legitimately carry a result and repeat the
+        # admission head. It cannot use a review alone as its baseline.
+        head = _norm_sha(ctx.get("admission_head_sha"))
+        if not head:
+            return "unknown_or_moved_pr_head"
+        return _stopped_child_refusal(conn, row["task_id"], ctx, head)
     return _replacement_execution_refusal(conn, row, ctx, mode="named" if named else "void")
+
+
+def _stopped_child_refusal(conn, task_id, ctx, head):
+    """Allow result evidence only when every recorded commit is the admitted head."""
+    def other_commit(fields, summary):
+        if any(fields.get(key) not in (None, "") and _norm_sha(fields[key]) != head
+               for key in _COMMIT_KEYS):
+            return True
+        return summary is not None and (
+            not isinstance(summary, str)
+            or any(not head.startswith(sha.lower()) for sha in _SUMMARY_COMMIT_RE.findall(summary)))
+
+    # submit_result writes these together. The later context patch can be
+    # missing, and the task's error details can change after submission.
+    row = conn.execute(
+        "SELECT t.summary, t.error_info, o.result_json FROM tasks t "
+        "LEFT JOIN cascade_outbox o ON o.parent_task_id=t.task_id WHERE t.task_id=?",
+        (task_id,)).fetchone()
+    if row is None:
+        return "unproved_failure"
+    if other_commit(ctx, row["summary"]):
+        return "commit_recorded"
+    for column in ("error_info", "result_json"):
+        if row[column] is None:
+            continue
+        try:
+            fields = _strict_json(row[column])
+        except (TypeError, ValueError, RecursionError):
+            return f"invalid_{column}"
+        if not isinstance(fields, dict):
+            return f"invalid_{column}"
+        if other_commit(fields, fields.get("summary")):
+            return "commit_recorded"
+        if column == "result_json" and fields.get("error_info") is not None:
+            error = fields["error_info"]
+            if not isinstance(error, dict):
+                return "invalid_error_info"
+            if other_commit(error, error.get("summary")):
+                return "commit_recorded"
+    for event in conn.execute("SELECT event, fields FROM task_exec_events WHERE task_id=?", (task_id,)):
+        try:
+            fields = _strict_json(event["fields"])
+        except (TypeError, ValueError, RecursionError):
+            return "invalid_event_fields"
+        if not isinstance(fields, dict):
+            return "invalid_event_fields"
+        if event["event"] in ("commit", "commit_recorded"):
+            if "sha" in fields and _norm_sha(fields["sha"]) != head:
+                return "commit_recorded"
+            if not any(fields.get(key) for key in (*_COMMIT_KEYS, "sha")):
+                return "invalid_or_commit_event"
+        if other_commit(fields, fields.get("summary")):
+            return "commit_recorded"
+    return None
 
 
 def _root_snapshot_refusal(snapshot, claim, dispatch, windows, attempts, posted):
@@ -1264,7 +1329,7 @@ def _evidence_ref_resolves(conn, members, roots, value, *, allowed_failed_child=
     if ref in by_id:
         row, ctx = by_id[ref]
         if (allowed_failed_child is not None and ref == allowed_failed_child
-                and row["status"] in ("failed", "timed_out")):
+                and row["status"] in ("failed", "timed_out", "needs_human")):
             return True
         return (_is_failed_gate(row, ctx) or durable_cap_refusal(conn, ref) is not None
                 or has_not_run_refusal(conn, row, ctx))
@@ -1632,13 +1697,47 @@ def design_only_root(row, ctx, repo, facts, *, parsed, request=None, own=None, l
             and _fresh_replacement_cap(root, own, ctx["cap_inherited_from"], key[1], parsed))
 
 
-def _replacement_root_count(conn, parsed, by_id, declared, context, *, design_prs=None):
-    """Count admitted implement roots across the issue and its replacement graph."""
+def _slot_prs(ctx, repo):
+    """The PRs a replacement root was admitted to replace, if all are readable.
+
+    None without a repository: a lookup would guess one from the working directory.
+    """
+    numbers = ctx["cap_inherited_from"]["pr_numbers"]
+    if (not isinstance(repo, str) or not repo or ctx.get("repo") != repo
+            or not isinstance(numbers, list)
+            or any(type(n) is not int or n <= 0 for n in numbers)):
+        return ()
+    return numbers
+
+
+def _slot_landed(conn, parsed, ctx, context, pr_states):
+    """Whether every PR a replacement root names has landed (#1543)."""
+    if not pr_states or not _replaced_integration_lands_enabled():
+        return False
+    repo, branch = context.get("repo"), context.get("base_branch", "main")
+    numbers = _slot_prs(ctx, repo)
+
+    def landed(number):
+        meta = pr_states.get((repo, number)) or {}
+        return (meta.get("base_branch") == branch and _valid_epoch(meta.get("landed_at")) is not None
+                or _replaced_integration_landed(conn, parsed, pr_states, repo, number, branch))
+
+    return bool(numbers) and all(landed(number) for number in numbers)
+
+
+def _replacement_root_count(conn, parsed, by_id, declared, context, *, design_prs=None,
+                            pr_states=None):
+    """Count admitted implement roots across the issue and its replacement graph.
+
+    A root whose replaced PRs all landed gives its slot back (#1543), judged
+    only on the facts :func:`read_landed_pr_states` left in ``pr_states``.
+    """
     nodes, replacements, candidates = _replacement_graph(by_id, declared, context)
     # Keep the full graph for reachability and nested admission boundaries.
     reachable = {node for node in replacements & nodes
                  if not design_only_root(*by_id[node], context.get("repo"), design_prs,
-                                         parsed=parsed)}
+                                         parsed=parsed)
+                 and not _slot_landed(conn, parsed, by_id[node][1], context, pr_states)}
     candidates &= reachable
     if not candidates:
         return len(reachable)
@@ -1981,7 +2080,7 @@ def _resolve_supersession(conn, *, project, description, context, task_id, parse
 
 
 def admit_superseding_root(conn, *, project, description, task_context, task_id,
-                           parsed=None, design_prs=None):
+                           parsed=None, design_prs=None, pr_states=None):
     """#1216: a root that supersedes an exhausted lineage needs the same RCA.
 
     Returns ``None`` for an ordinary root, or the context fields the admitted
@@ -2021,7 +2120,8 @@ def admit_superseding_root(conn, *, project, description, task_context, task_id,
     if _design_rebuild_spent(conn, by_id, declared, context):
         raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_rebuild_spent")
     if prs and _replacement_root_count(
-            conn, parsed, by_id, declared, context, design_prs=design_prs) >= 2:
+            conn, parsed, by_id, declared, context, design_prs=design_prs,
+            pr_states=pr_states) >= 2:
         raise LineageHumanGateError(task_id, "replacement_roots_exhausted:design_round_required")
     return {"cap_inherited_from": history}
 
@@ -2278,7 +2378,78 @@ def design_route_binding(conn, task_id):
     return binding
 
 
+def check_tier3_round(task_id, context):
+    """A tier decision accompanies the grant without changing its row identity."""
+    grant = context.get("technical_extra_round")
+    decision = context.get("tier3_decision_id")
+    if (not isinstance(grant, dict)
+            or grant.get("grant_kind") not in ("technical_extra_round", "corrective_round")
+            or not isinstance(decision, str) or not decision or context.get("risk_tier") != 3):
+        raise LineageHumanGateError(task_id, "tier3_authority:invalid_decision")
+    design = "design_reconciliation" in grant or "replaces_task_id" in grant
+    capability = "lineage_design_round" if design else "lineage_tier3_round"
+    if context.get("capability_id") != capability:
+        raise LineageHumanGateError(task_id, "tier3_authority:invalid_decision")
+
+
+def _tier3_suffix(fields):
+    """Named replacement is the fallback when no stronger grant is requested."""
+    if "design_reconciliation" in fields:
+        return ["design_round"]
+    if fields["grant_kind"] == "corrective_round":
+        return ["corrective_round"]
+    if fields.get("replacement_kind") == "named_post_spawn":
+        return ["named_replacement"]
+    return []
+
+
+def _check_tier3_route(conn, task_id, context):
+    """Match the effective route to the spent decision without refreshing authority."""
+    check_tier3_round(task_id, context)
+    decision = context["tier3_decision_id"]
+    parts = decision.split("|")
+    invalid = LineageHumanGateError(task_id, "tier3_authority:invalid_decision")
+    if len(parts) not in (8, 9):
+        raise invalid
+    # The signed root selects the same indexed history as the locked recheck.
+    row = conn.execute(
+        "SELECT fields FROM task_exec_events WHERE task_id=? AND event='lineage_extra_round_admitted' "
+        "AND json_extract(fields, '$.admitted_task_id')=? AND json_extract(fields, '$.tier3_decision_id')=?",
+        (parts[4], task_id, decision)).fetchone()
+    fields = _parse_context(row["fields"]) if row else {}
+    grant = context["technical_extra_round"]
+    if (not fields.get("tier3_policy_hash") or fields.get("grant_kind") != grant["grant_kind"]
+            or fields.get("design_reconciliation") != grant.get("design_reconciliation")):
+        raise invalid
+    design = context["capability_id"] == "lineage_design_round"
+    if design != bool(fields.get("design_decision_id")):
+        raise invalid
+    if design and fields.get("design_policy_hash") != fields["tier3_policy_hash"]:
+        raise invalid
+    if parts[8:] != _tier3_suffix(fields):
+        raise invalid
+    # Admission stamps both replacement modes on the event. Only a named
+    # replacement also carries the target inside the signed grant.
+    kind = fields.get("replacement_kind")
+    target = fields.get("replaces_task_id")
+    if kind in ("named_post_spawn", "void_predispatch"):
+        if not isinstance(target, str) or not target or context.get("replaces_task_id") != target:
+            raise invalid
+    elif kind is not None or "replaces_task_id" in fields or "replaces_task_id" in context:
+        raise invalid
+    if kind == "named_post_spawn":
+        if grant.get("replaces_task_id") != target:
+            raise invalid
+    elif "replaces_task_id" in grant:
+        raise invalid
+    reason = _technical_refusal(context, tier3=True)
+    if reason:
+        raise LineageHumanGateError(task_id, reason)
+
+
 def check_design_route(conn, task_id, context, agent):
+    if "tier3_decision_id" in context:
+        _check_tier3_route(conn, task_id, context)
     binding = design_route_binding(conn, task_id)
     if binding:
         reason = _design_route_refusal(context, binding["failure_rca"], agent)
@@ -3903,6 +4074,47 @@ def _is_new_root_request(context, *, seeds, bound, pr, parsed):
                     pr in (row["pr_number"], ctx.get("pr_number")) for row, ctx, *_ in parsed)))
 
 
+def _failure_times(conn, rows):
+    """When each failed correction in ``rows`` was recorded; ``None`` if unreadable."""
+    failed = _failed_correction_ids(conn, rows)
+    times = [_terminal_result_at(row) for row in rows if row["task_id"] in failed]
+    # A cap refusal recorded after the result is part of the failed correction.
+    times += [_valid_epoch(at) for at, in conn.execute(
+        "SELECT at FROM task_exec_events WHERE event='successor_refused' "
+        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
+        "AND task_id IN (SELECT value FROM json_each(?))",
+        (json.dumps(_TERMINAL_PREFIXES), json.dumps(sorted(failed))))]
+    return times
+
+
+def _denial_root_created_at(context, *, seeds, parsed):
+    """Cutoff for a linked request whose sole ancestor root was new (#1414)."""
+    repo = context.get("repo")
+    if not seeds or not repo or _lineage_links(context)[1]:
+        return None
+    # _parsed_root validates every parent edge, including cycles and self-links.
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed
+             if ctx.get("repo") == repo}
+    parsed_links = {row["task_id"]: (links, error) for row, _, links, error in parsed}
+    roots = {_parsed_root(by_id, node, parsed_links=parsed_links) for node in seeds}
+    if None in roots or len(roots) != 1:
+        return None
+    root = roots.pop()
+    row, ctx = by_id[root]
+    created = _valid_epoch(row["created_at"])
+    pr, conflict = _checked_row_pr(row, ctx)
+    if (not created or conflict or row["task_type"] != "implement"
+            or "technical_extra_round" in ctx):
+        return None
+    # The result can add a PR to the root. Only prior use precludes a new
+    # root. Treat an unknown or tied creation time as possible prior use.
+    prior = (entry for entry in parsed if entry[0]["task_id"] != root
+             and (_valid_epoch(entry[0]["created_at"]) or 0) <= created)
+    if _is_new_root_request(ctx, seeds=(), bound=(), pr=pr, parsed=prior):
+        return created
+    return None
+
+
 def _merged_chain(root, *, conn, by_id, root_prs, retire_index, merge_scope, target_repo,
                   denied_at=()):
     """``(prs, last_failed_at)`` of ``root``'s chain if merges could end it (#1414).
@@ -3934,14 +4146,7 @@ def _merged_chain(root, *, conn, by_id, root_prs, retire_index, merge_scope, tar
         if snap["has_active"] or snap["has_broken"]:
             return None
         scope |= snap["scope_ids"]
-    failed = _failed_correction_ids(conn, [by_id[node][0] for node in scope])
-    times = [_terminal_result_at(by_id[node][0]) for node in failed]
-    # A cap refusal recorded after the result is part of the failed correction.
-    times += [_valid_epoch(at) for at, in conn.execute(
-        "SELECT at FROM task_exec_events WHERE event='successor_refused' "
-        "AND json_extract(fields, '$.terminal_reason') IN (SELECT value FROM json_each(?)) "
-        "AND task_id IN (SELECT value FROM json_each(?))",
-        (json.dumps(_TERMINAL_PREFIXES), json.dumps(sorted(failed))))]
+    times = _failure_times(conn, [by_id[node][0] for node in scope])
     times += denied_at
     if not times or None in times:
         return None
@@ -4217,7 +4422,7 @@ def _failed_correction_ids(conn, rows):
 
 
 def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, target_ids,
-                            merged_chains=False):
+                            merged_chains=False, approved_prs=frozenset()):
     """Cheap superset of the rows the landed pre-fetch could act on (#1092, #1236).
 
     Building the landed index re-parses every lineage context, so it runs only
@@ -4225,6 +4430,7 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
     request's own chain and PR shares its target directly or through a recorded
     intent, and that row's lineage holds a completed PR-bound implement or an approval.
     ``merged_chains`` drops that last condition: a merge can end any chain (#1414).
+    So does a row on one of ``approved_prs``, whose approval may be another root (#1543).
     """
     if not all(target):
         return False
@@ -4245,16 +4451,108 @@ def _landed_prefetch_needed(conn, parsed, *, task_id, pr, seeds, bound, target, 
             continue
         if pr is not None and (row["pr_number"] == pr or _checked_row_pr(row, ctx)[0] == pr):
             continue
-        eligible.append(row)
-    failed = _failed_correction_ids(conn, eligible)
+        eligible.append((row, merged_chains or _checked_row_pr(row, ctx)[0] in approved_prs))
+    failed = _failed_correction_ids(conn, (row for row, _ in eligible))
     return any(row["task_id"] in failed
-               and (merged_chains or _lineage_can_land(parsed, row["task_id"]))
-               for row in eligible)
+               and (can_end or _lineage_can_land(parsed, row["task_id"]))
+               for row, can_end in eligible)
 
 
-def _landing_metadata(pr_states, repo, pr, branch, *, tips):
-    """Share verified PR facts across landing checks. With no tips, read only the cache."""
-    from agent_crew.github import landing_base_tip, verified_landing_at
+#: Seconds within which one enqueue may start the extra reads of #1543.
+_REPLACED_INTEGRATION_READ_S = 30.0
+
+
+def _replaced_integration_lands_enabled():
+    """Off switch of the replaced-integration rule, read at each enqueue (#1543)."""
+    return os.environ.get("AGENT_CREW_REPLACED_INTEGRATION_LANDS", "1").strip() != "0"
+
+
+def _final_approval(conn, parsed, repo, pr):
+    """``(sha, at)`` of the approval that closes the crew record of ``pr``, or ``None``.
+
+    Judged on every stored row of the PR, since each review of an integration
+    is usually its own root. The last review must approve, later than every
+    refusal and failed test, with no implement or review still active.
+    """
+    from agent_crew.github import _repo_slug
+
+    slug = _repo_slug(repo)
+    rows = []
+    for row, ctx, *_ in parsed:
+        if pr not in (row["pr_number"], ctx.get("pr_number")):
+            continue
+        stated = ctx.get("repo")
+        other = _repo_slug(stated) if isinstance(stated, str) else None
+        if other and other != slug:
+            continue
+        if _checked_row_pr(row, ctx)[1] or (
+                row["task_type"] in ("implement", "review")
+                and row["status"] in _ACTIVE_TASK_STATUSES):
+            return None
+        rows.append((row, ctx, other))
+    reviews = [(_terminal_result_at(row), row, ctx, other) for row, ctx, other in rows
+               if row["task_type"] == "review" and row["status"] != "cancelled"]
+    if not slug or not reviews or any(at is None for at, *_ in reviews):
+        return None
+    last = max(at for at, *_ in reviews)
+    shas = {_checked_review_sha(ctx, expected_pr=pr)
+            if (other == slug and row["status"] == "completed" and row["verdict"] == "approve"
+                and _terminal_result_at(row, require_posted=True) is not None) else None
+            for at, row, ctx, other in reviews if at == last}
+    if len(shas) != 1 or None in shas:
+        return None
+    failures = _failure_times(conn, [row for row, *_ in rows])
+    if any(at is None or at >= last for at in failures):
+        return None
+    return shas.pop(), last
+
+
+def _replaced_integration_landed(conn, parsed, pr_states, repo, pr, branch):
+    """Whether a later integration landed the approved work of closed ``pr`` (#1543).
+
+    Reads only the facts already in ``pr_states``; the rows are judged anew.
+    """
+    meta = pr_states.get((repo, pr)) or {}
+    at = _valid_epoch(meta.get("replaced_at"))
+    if at is None or meta.get("base_branch") != branch:
+        return False
+    approval = _final_approval(conn, parsed, repo, pr)
+    return approval is not None and approval[0] == meta["head_sha"] and approval[1] < at
+
+
+def _row_replaced(conn, parsed, pr_states, row, ctx, repo, branch):
+    """Whether failed ``row`` belongs to a replaced integration that landed (#1543)."""
+    if not pr_states or ctx.get("repo") != repo:
+        return False
+    pr = _checked_row_pr(row, ctx)[0]
+    return pr is not None and _replaced_integration_landed(
+        conn, parsed, pr_states, repo, pr, branch)
+
+
+def _read_replacement_slots(conn, parsed, context, declared, pr_states, *, tips, deadline):
+    """Prefetch the landing of the PRs that the counted replacement roots name (#1543)."""
+    if not declared:
+        return
+    repo, branch = context.get("repo"), context.get("base_branch", "main")
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed}
+    nodes, replacements, _ = _replacement_graph(by_id, declared, context)
+    numbers = {n for node in nodes & replacements for n in _slot_prs(by_id[node][1], repo)}
+    for number in sorted(numbers):
+        if time.monotonic() >= deadline:
+            return
+        approved = _final_approval(conn, parsed, repo, number)
+        _landing_metadata(pr_states, repo, number, branch, tips=tips,
+                          deadline=deadline if approved else None)
+
+
+def _landing_metadata(pr_states, repo, pr, branch, *, tips, deadline=None):
+    """Share verified PR facts across landing checks. With no tips, read only the cache.
+
+    With a ``deadline``, also read whether a closed integration was replaced (#1543).
+    """
+    from agent_crew.github import (
+        landing_base_tip, replaced_integration_at, verified_landing_at,
+    )
 
     key = (repo, pr)
     meta = pr_states.get(key)
@@ -4268,12 +4566,16 @@ def _landing_metadata(pr_states, repo, pr, branch, *, tips):
         if repo not in tips:
             tips[repo] = landing_base_tip(repo, branch)
         meta["landed_at"] = verified_landing_at(repo, pr, meta, branch, tips[repo])
+        if deadline is not None and not meta["landed_at"]:
+            meta["replaced_at"] = replaced_integration_at(
+                repo, pr, meta, branch, tips[repo], deadline=deadline)
     meta.pop("pull", None)
     return meta
 
 
 def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
-                          work_intent=None, inherited_roots=(), pr_states=None):
+                          work_intent=None, inherited_roots=(), pr_states=None,
+                          receipt_reads=None):
     """Fetch PR merge metadata for candidate landed lineages before entering the write lock.
 
     Populates ``pr_states[(repo, pr_number)]`` using
@@ -4283,6 +4585,16 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     """
     if pr_states is None:
         pr_states = {}
+    branch = context.get("base_branch", "main")
+    tips = {}
+    approved_prs = set()
+    if parsed and _replaced_integration_lands_enabled():
+        deadline = time.monotonic() + _REPLACED_INTEGRATION_READ_S
+        approved_prs = {_checked_row_pr(row, ctx)[0] for row, ctx, *_ in parsed
+                        if row["task_type"] == "review" and row["status"] == "completed"
+                        and row["verdict"] == "approve"} - {None}
+        _read_replacement_slots(conn, parsed, context, inherited_roots, pr_states,
+                                tips=tips, deadline=deadline)
     merged_chains = _merged_chain_ends_enabled()
     if not parsed or not merged_chains and not any(
         row["status"] == "completed" and (
@@ -4321,24 +4633,34 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                            intent.get('target_issue') or intent.get('issue'))
         if recorded_target == target:
             target_ids.update(intent['task_ids'])
-    seeds = (linked - {task_id}) | set(inherited_roots)
+    parents = linked - {task_id}
+    seeds = parents | set(inherited_roots)
+    # Linked requests can use merge facts only for receipts. Their failed
+    # corrections still go through the usual work-intent landing checks.
+    cutoff = (_denial_root_created_at(context, seeds=parents, parsed=parsed)
+              if merged_chains else None)
     merged_chains = merged_chains and _is_new_root_request(
-        context, seeds=linked - {task_id}, bound=bound, pr=pr, parsed=parsed)
+        context, seeds=parents, bound=bound, pr=pr, parsed=parsed)
     denied = {}
-    if merged_chains and target[0]:
+    if (merged_chains or cutoff) and target[0]:
         issue = context.get('issue', context.get('issue_number'))
         *_, denied = _receipt_verdicts(conn, _authority_rows(
             parsed, pr=pr, issue=issue if type(issue) is int and issue > 0 else None,
-            links=linked))
+            links=linked), receipt_reads)
+        if cutoff:
+            # No lookup for a receipt first denied after the root. Admission
+            # checks every version against the last merge, even on a retry.
+            denied = {node: times for node, times in denied.items()
+                      if any(at is not None and at < cutoff for at in times)}
     if not denied and not _landed_prefetch_needed(
             conn, parsed, task_id=task_id, pr=pr, seeds=seeds, bound=bound, target=target,
-            target_ids=target_ids, merged_chains=merged_chains):
+            target_ids=target_ids, merged_chains=merged_chains, approved_prs=approved_prs):
         return pr_states
     by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
     merge_scope = {}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
         by_id, parsed, intents=intents, landing_conn=conn, merge_scope=merge_scope)
-    if not candidates and not merged_chains:
+    if not candidates and not merged_chains and not approved_prs and not denied:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
     if bound and (None in bound_roots or len(bound_roots) != 1):
@@ -4393,7 +4715,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         blocking.append((row_root, row))
 
     from agent_crew.github import commit_contains, merged_pr_times
-    if merged_chains:
+    if merged_chains or denied:
         denial_index = denied and _root_retirement_index(parsed, roots_by_id, slugs=True)
 
         def chain_of(root, denied_at=()):
@@ -4402,7 +4724,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                 retire_index=denial_index if denied_at else retire_index,
                 merge_scope=merge_scope, target_repo=target[0], denied_at=denied_at)
 
-        chains = {root: chain_of(root) for root, _ in blocking}
+        chains = {root: chain_of(root) for root, _ in blocking} if merged_chains else {}
         ended = [*chains.values(), *(chain_of(roots_by_id.get(node), times)
                                      for node, times in denied.items())]
         numbers = {number for chain in ended if chain for number in chain[0]}
@@ -4411,15 +4733,28 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         facts = (_MERGED_CHAIN_FACTS, target[0])
         if numbers and facts not in pr_states:
             pr_states[facts] = merged_pr_times(target[0], numbers)
-        merged_at = pr_states.get(facts)
-        blocking = [(root, row) for root, row in blocking
-                    if not _ended_by_merge(chains[root], merged_at)]
+        if merged_chains:
+            merged_at = pr_states.get(facts)
+            blocking = [(root, row) for root, row in blocking
+                        if not _ended_by_merge(chains[root], merged_at)]
     routes = [_landing_checks(
         root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
         superseded_by=superseded_by, tainted_roots=tainted_roots,
         target_repo=target[0]) for root, row in blocking]
-    branch = context.get("base_branch", "main")
-    tips = {}
+    if approved_prs:
+        row_prs = [_checked_row_pr(*by_id[row["task_id"]])[0] for _, row in blocking]
+        approved = {number for number in approved_prs.intersection(row_prs)
+                    if _final_approval(conn, parsed, target[0], number)}
+        # Nothing read here can clear a root with a failure that is sure to block.
+        stuck = {root for (root, _), number, options in zip(blocking, row_prs, routes)
+                 if not options and number not in approved}
+        for number in sorted({number for (root, _), number in zip(blocking, row_prs)
+                              if number in approved and root not in stuck}):
+            if time.monotonic() >= deadline:
+                break
+            _landing_metadata(pr_states, target[0], number, branch, tips=tips, deadline=deadline)
+        routes = [options for (_, row), options in zip(blocking, routes) if not _row_replaced(
+            conn, parsed, pr_states, *by_id[row["task_id"]], target[0], branch)]
     # A row's next route is read only when its earlier one did not prove landing.
     while routes:
         needed = {}
@@ -4485,6 +4820,9 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     :func:`read_landed_pr_states`; unknown, unmerged, mismatched, or
     ambiguous state fails closed (stays counted as failed).
 
+    #1543: a failure on a closed integration whose approved work landed in a
+    later one does not block either.
+
     #1414: a new root also skips a failure whose whole chain ended in merged
     PRs, the last merge being later than every failure of that chain. The
     receipt probe of :func:`admit_lineage_extra_round` ends an owner denial on
@@ -4544,6 +4882,7 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
     retired_check_cache = {}
     merge_scope = {}
     merged_cache = {}
+    replaced_lands = _replaced_integration_lands_enabled()
     merged_at = ((pr_states or {}).get((_MERGED_CHAIN_FACTS, target[0]))
                  if _is_new_root_request(context, seeds=seeds, bound=bound, pr=pr, parsed=parsed)
                  else None)
@@ -4611,6 +4950,10 @@ def _intent_lineage(conn, parsed, *, project, context, task_id, pr, work_intent=
                         if merged_cache[row_root]:
                             continue
                     if can_skip_landed:
+                        if replaced_lands and _row_replaced(
+                                conn, parsed, pr_states, row, ctx, target[0],
+                                context.get("base_branch", "main")):
+                            continue
                         options = _landing_checks(
                             row_root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
                             superseded_by=superseded_by, tainted_roots=tainted_roots,
@@ -4762,13 +5105,34 @@ def _authority_rows(parsed, *, pr, issue, links):
 def _names_no_decision(authority_source):
     """True iff a receipt's ``authority_source`` is readable and names no decision."""
     try:
-        source = _parse_human_gate_state(authority_source)
+        source = _strict_json(authority_source)
     except (ValueError, TypeError, RecursionError):
         return False
     return isinstance(source, dict) and source.get("decision_ids") == []
 
 
-def _receipt_verdicts(conn, rows):
+def _receipt_rows(conn, ids, reads):
+    """Every version of the receipts ``ids``, in one query for those not in ``reads``.
+
+    ``reads`` lives for one admission snapshot: the merge prefetch and the gate
+    ask for the same receipts, and a commit in between voids the snapshot.
+    """
+    reads = {} if reads is None else reads
+    missing = [rid for rid in dict.fromkeys(ids) if rid not in reads]
+    if missing:
+        reads.update((rid, []) for rid in missing)
+        for r in conn.execute(
+            "SELECT receipt_id, decision, runtime_state, issued_at, authority_source, "
+            "json_valid(human_gate_state) AS gate_valid, "
+            "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
+            "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
+            (json.dumps(missing),),
+        ):
+            reads[r["receipt_id"]].append(r)
+    return [r for rid in dict.fromkeys(ids) for r in reads[rid]]
+
+
+def _receipt_verdicts(conn, rows, reads=None):
     """``(open, terminal, denied)`` verdicts of the receipts of ``rows``.
 
     The first two map a receipt id to its refusal, for an open and for a
@@ -4792,20 +5156,14 @@ def _receipt_verdicts(conn, rows):
     open_receipt_verdicts = {}
     terminal_receipt_verdicts = {}
     denials, held = {}, set()
-    for r in conn.execute(
-        "SELECT receipt_id, decision, runtime_state, issued_at, authority_source, "
-        "json_valid(human_gate_state) AS gate_valid, "
-        "CASE WHEN json_valid(human_gate_state) THEN human_gate_state END AS gate_json "
-        "FROM authorization_receipts WHERE receipt_id IN (SELECT value FROM json_each(?))",
-        (json.dumps([row["receipt_id"] for row, _ in rows
-                     if row["receipt_id"] is not None]),),
-    ):
+    ids = [str(row["receipt_id"]) for row, _ in rows if row["receipt_id"] is not None]
+    for r in _receipt_rows(conn, ids, reads):
         rid = r["receipt_id"]
         gate_valid = bool(r["gate_valid"])
         parsed_gate = None
         if gate_valid:
             try:
-                parsed_gate = _parse_human_gate_state(r["gate_json"])
+                parsed_gate = _strict_json(r["gate_json"])
             except (ValueError, TypeError, RecursionError):
                 gate_valid = False
         live_hold = (
@@ -4846,7 +5204,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                              current_pr_head=None, verify_execute_start=None,
                              admitted_receipt=None, branch=None, rebuild_facts=None,
                              pr_states=None, allow_pr_state_lookup=False, verified_snapshot=None,
-                             design_prs=None):
+                             design_prs=None, receipt_reads=None):
     """Check and record admission under the task writer's BEGIN IMMEDIATE.
 
     #1194: ``parsed`` is :func:`_project_rows` already read for ``project``.
@@ -4982,11 +5340,17 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     # #1194: one batched probe per table, then the same per-row order of checks:
     # the loop raises the first refusal it meets.
     open_receipt_verdicts, terminal_receipt_verdicts, denied = _receipt_verdicts(
-        conn, authority_rows)
+        conn, authority_rows, receipt_reads)
     merged_at = (pr_states or {}).get((_MERGED_CHAIN_FACTS, context.get("repo")))
     ended_denials = set()
-    if denied and merged_at and _is_new_root_request(
+    if denied and merged_at and not _is_new_root_request(
             context, seeds=seeds, bound=(), pr=pr, parsed=parsed):
+        # Recompute from this snapshot. A later or absent merge leaves a
+        # missing PR, so _ended_by_merge keeps the entire denial in force.
+        cutoff = _denial_root_created_at(context, seeds=seeds, parsed=parsed)
+        merged_at = {number: at for number, at in merged_at.items()
+                     if cutoff and _valid_epoch(at) and at < cutoff}
+    if denied and merged_at:
         ended_denials = _denials_ended_by_merge(
             conn, parsed, denied, project=project, target_repo=context["repo"],
             merged_at=merged_at)
@@ -5028,12 +5392,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             and grant.get("grant_kind") != "technical_extra_round"):
         return deny("invalid_technical_extra_round:grant_kind")
     if tier3:
+        check_tier3_round(task_id, context)
         tier3_id = context["tier3_decision_id"]
-        if (not isinstance(tier3_id, str) or not tier3_id or context.get("risk_tier") != 3
-                or context.get("capability_id") != "lineage_tier3_round"
-                or grant.get("grant_kind") != "technical_extra_round"
-                or "design_reconciliation" in grant or "replaces_task_id" in grant):
-            return deny("tier3_authority:invalid_decision")
     for key, value in expected.items():
         if grant.get(key) != value:
             return deny(f"invalid_technical_extra_round:{key}")
@@ -5469,8 +5829,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             return deny("review_not_from_previous_round")
 
     if tier3:
-        if (predecessor[0]["task_type"] != "review"
-                or (isinstance(identity, dict) and identity.get("capability_id") != "lineage_tier3_round")):
+        if predecessor[0]["task_type"] != "review":
+            return deny("tier3_authority:invalid_decision")
+        if admitted_receipt is not None and (
+                not isinstance(identity, dict) or identity.get("capability_id") != context["capability_id"]):
             return deny("tier3_authority:invalid_decision")
         if (pr is None or successor_pr_identity(pr, context) != (repo, pr)
                 or _checked_row_pr(*predecessor) != (pr, False)):
@@ -5533,6 +5895,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if not record:
         if tier3:
             _signed_round_decision(admission[1], verified_snapshot, "tier3")
+            if decision_id:
+                _signed_round_decision(admission[1], verified_snapshot, "design")
         return admission
     record_lineage_extra_round(conn, admission, verified_snapshot=verified_snapshot)
 
@@ -5627,8 +5991,11 @@ def _signed_round_decision(fields, snapshot, kind):
         # distinct so refusals identify the mismatched field.
         parts = decision_id.split("|")
         binding = fields["tier3_binding"]
-        if len(parts) != 8 or parts[0] != "D-17983-T3":
+        if (len(parts) not in (8, 9) or parts[0] != "D-17983-T3"
+                or fields.get("grant_kind") not in ("technical_extra_round", "corrective_round")):
             refuse("invalid_decision")
+        if parts[8:] != _tier3_suffix(fields):
+            refuse("binding_mismatch:grant_kind")
         for key, part in zip(("repo", "issue", "pr_number", "root_task_id", "review_task_id",
                               "reviewed_sha", "admitted_task_id"), parts[1:]):
             if not part or part != str(binding[key]):

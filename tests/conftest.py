@@ -332,6 +332,16 @@ def _no_merged_pr_times(request, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _no_pull_bodies(request, monkeypatch):
+    """Read every PR body as empty (#1329): a test row would otherwise ask real
+    `gh` about fake repos at admission. Tests of the union line patch it."""
+    if "real_pull_body" not in request.keywords:
+        from agent_crew import github
+        monkeypatch.setattr(github, "pull_body", lambda *a, **k: "")
+    yield
+
+
 @pytest.fixture
 def admit_crew_run(monkeypatch):
     """Opt-in: admit `crew run` without the #44 trigger (#1006).
