@@ -3434,6 +3434,7 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
     # including malformed/unresolved rows so missing/broken successors taint
     # the roots they claim to supersede.
     superseded_by = {}
+    pending_named = []
     # Fetch only stamped descriptions, including on a projection-cache hit.
     # The cached project projection does not track description edits.
     entries = {entry[0]["task_id"]: entry for entry in parsed}
@@ -3496,6 +3497,7 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
                          and (not raw_prs or set(raw_prs) == declared))
         if valid:
             declared_owners = set()
+            claimed_roots = set()
             for p_num in raw_prs or declared:
                 owners, unresolved = _roots_owning_pr(p_num, my_repo)
                 declared_owners.update(owners)
@@ -3504,10 +3506,10 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
                     # cannot supply a replacement edge or resolve a blocker.
                     claims = {roots_by_id[t] for t in rows_by_pr.get(p_num, ())
                               if row_meta[t][2] in (None, my_repo)}
-                    if (not claims <= priors or not claims & named
-                            or claims & tainted_roots):
+                    if not claims <= priors or not claims & named:
                         valid = False
                         break
+                    claimed_roots.update(claims)
                 elif unresolved or len(owners) != 1 or not owners <= priors:
                     valid = False
                     break
@@ -3518,8 +3520,18 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
         if not valid:
             _taint_supersession_refs()
             continue
+        if named:
+            pending_named.append((my_root, named, claimed_roots))
+            continue
         for prior in priors:
             superseded_by.setdefault(prior, set()).add(my_root)
+
+    # A later stamp can taint an earlier claim. Withhold the whole named
+    # stamp's edges without tainting an otherwise valid replacement (#1537).
+    for successor, named, claimed_roots in pending_named:
+        if claimed_roots.isdisjoint(tainted_roots):
+            for prior in named:
+                superseded_by.setdefault(prior, set()).add(successor)
 
     # Ambiguous work_intent membership (e.g. a resolved root grouped with an
     # unresolved task or an unrelated root) taints those roots.
