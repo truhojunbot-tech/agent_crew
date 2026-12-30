@@ -16,9 +16,12 @@ from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import PausedError
 from agent_crew.server import coordinator_notice_once, create_app
 from agent_crew.union_tests import InvalidConstituentsError
-
 from tests.unit.test_issue_1148_union_supersede import (  # noqa: F401
-    add_test, setup as setup, union_task,
+    add_test,
+    union_task,
+)
+from tests.unit.test_issue_1148_union_supersede import (
+    setup as setup,
 )
 
 REPO = "example/project"

@@ -59,7 +59,11 @@ def _send_list(queue, notify, carrier, kind, lead, items, listed_event):
 
 def _entry_state(entry, tips):
     """``landed``, ``closed``, ``moved`` (open at another head) or ``open``."""
-    from agent_crew.github import landing_base_tip, pr_landing_metadata, verified_landing_at
+    from agent_crew.github import (
+        landing_base_tip,
+        pr_landing_metadata,
+        verified_landing_at,
+    )
     repo, pr, head = entry.get("repo"), entry["pr"], entry.get("head")
     if not repo:
         return "open"
