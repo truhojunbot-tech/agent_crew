@@ -4557,20 +4557,24 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         merged_at = pr_states.get(facts)
         blocking = [(root, row) for root, row in blocking
                     if not _ended_by_merge(chains[root], merged_at)]
-    if approved_prs:
-        for number in sorted({_checked_row_pr(*by_id[row["task_id"]])[0]
-                              for _, row in blocking} & approved_prs):
-            if time.monotonic() >= deadline:
-                break
-            if _final_approval(conn, parsed, target[0], number):
-                _landing_metadata(pr_states, target[0], number, branch, tips=tips,
-                                  deadline=deadline)
-        blocking = [(root, row) for root, row in blocking if not _row_replaced(
-            conn, parsed, pr_states, *by_id[row["task_id"]], target[0], branch)]
     routes = [_landing_checks(
         root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
         superseded_by=superseded_by, tainted_roots=tainted_roots,
         target_repo=target[0]) for root, row in blocking]
+    if approved_prs:
+        row_prs = [_checked_row_pr(*by_id[row["task_id"]])[0] for _, row in blocking]
+        approved = {number for number in approved_prs.intersection(row_prs)
+                    if _final_approval(conn, parsed, target[0], number)}
+        # Nothing read here can clear a root with a failure that is sure to block.
+        stuck = {root for (root, _), number, options in zip(blocking, row_prs, routes)
+                 if not options and number not in approved}
+        for number in sorted({number for (root, _), number in zip(blocking, row_prs)
+                              if number in approved and root not in stuck}):
+            if time.monotonic() >= deadline:
+                break
+            _landing_metadata(pr_states, target[0], number, branch, tips=tips, deadline=deadline)
+        routes = [options for (_, row), options in zip(blocking, routes) if not _row_replaced(
+            conn, parsed, pr_states, *by_id[row["task_id"]], target[0], branch)]
     # A row's next route is read only when its earlier one did not prove landing.
     while routes:
         needed = {}
