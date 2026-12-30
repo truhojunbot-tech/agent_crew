@@ -32,7 +32,7 @@ def main(argv=None):
                 project=task['project'], task_id=task['task_id'], task_context=context,
                 issue_number=context.get('issue', context.get('issue_number')),
                 pr_number=normalize_pr_number(task.get('pr_number') or context.get('pr_number')),
-                record=False, pr_states={})
+                record=False, pr_states={}, design_prs={})
             # As in queue admission, never hold a read lock across GitHub.
             # On a racing commit, decide again with only the cached evidence.
             version = conn.execute('PRAGMA data_version').fetchone()[0]

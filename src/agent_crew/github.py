@@ -7,6 +7,7 @@ import math
 import os
 import re
 import subprocess
+from pathlib import PurePosixPath
 from typing import Optional
 from urllib.parse import quote
 
@@ -460,12 +461,24 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
 
 
-def _pull_changes_text(slug, number, path, timeout):
-    """Whether a pull's own diff changes text of ``path``; ``None`` when unreadable."""
+def _pull_file_pages(slug, number, timeout):
+    """Yield pages, including a final None if the list may be incomplete."""
     for page in range(1, 31):  # GitHub lists at most 3000 files
         files = _landing_api(
             f"repos/{slug}/pulls/{number}/files?per_page=100&page={page}", timeout)
-        if not isinstance(files, list) or not all(isinstance(f, dict) for f in files):
+        if (not isinstance(files, list) or len(files) > 100
+                or not all(isinstance(f, dict) for f in files)):
+            break
+        yield files
+        if len(files) < 100:
+            return
+    yield None
+
+
+def _pull_changes_text(slug, number, path, timeout):
+    """Whether a pull's own diff changes text of ``path``; ``None`` when unreadable."""
+    for files in _pull_file_pages(slug, number, timeout):
+        if files is None:
             return None
         entry = next((f for f in files if f.get("filename") == path), None)
         if entry is not None:
@@ -478,9 +491,56 @@ def _pull_changes_text(slug, number, path, timeout):
             if status not in ("added", "modified", "renamed", "copied", "changed"):
                 return None
             return sum(counts) > 0
-        if len(files) < 100:
+    return False
+
+
+def _design_path(path):
+    if not isinstance(path, str) or '\0' in path:
+        return False
+    parts = PurePosixPath(path).parts
+    return len(parts) > 2 and parts[:2] == ('docs', 'design') and '..' not in parts
+
+
+def _pull_diff_identity(slug, number, timeout):
+    pull = _landing_api(f"repos/{slug}/pulls/{number}", timeout)
+    if (not isinstance(pull, dict) or type(pull.get("number")) is not int
+            or pull["number"] != number):
+        return None
+    base, count = pull.get("base"), pull.get("changed_files")
+    target = base.get("repo") if isinstance(base, dict) else None
+    head = pull.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    if (not isinstance(target, dict) or target.get("full_name") != slug
+            or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha)
+            or type(count) is not int or not 0 < count < 3000):
+        return None
+    return sha, count
+
+
+def pr_changes_only_design(repo, number, *, timeout=5.0):
+    """Prove a complete, nonempty docs/design diff on this repo's PR (#1510)."""
+    slug = _repo_slug(repo)
+    if not slug or type(number) is not int or number <= 0:
+        return False
+    identity = _pull_diff_identity(slug, number, timeout)
+    if not identity:
+        return False
+    _, count = identity
+    seen = set()
+    for files in _pull_file_pages(slug, number, timeout):
+        if files is None:
             return False
-    return None
+        for entry in files:
+            name, status = entry.get("filename"), entry.get("status")
+            if (not _design_path(name) or name in seen
+                    or status not in ("added", "modified", "removed", "renamed", "copied", "changed")):
+                return False
+            if ((status in ("renamed", "copied") or "previous_filename" in entry)
+                    and not _design_path(entry.get("previous_filename"))):
+                return False
+            seen.add(name)
+    # A push between pages could otherwise hide a code file on an earlier page.
+    return len(seen) == count and (count < 100 or _pull_diff_identity(slug, number, timeout) == identity)
 
 
 def design_rebuild_facts(repo, *, design_pr, artifact_path, refused_pr, branch,
