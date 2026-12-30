@@ -71,6 +71,11 @@ class PolicySnapshotRef:
     rollback_status: Optional[str] = None
     expired_in_scope: tuple[str, ...] = ()  # diagnostics only, never authority
 
+    @property
+    def signature_valid(self) -> bool:
+        """Expose the verifier result without making consumers depend on the enum."""
+        return self.signature is SignatureStatus.VALID
+
 
 @runtime_checkable
 class CapabilityOwnershipProvider(Protocol):

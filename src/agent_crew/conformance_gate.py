@@ -134,7 +134,7 @@ def test_pass_for_head(queue, review_task_id: str, pr_number: int,
                 and isinstance(record, dict)
                 and record.get("outcome") == "PASSED"
                 and record.get("head_sha") == head_sha):
-            reason = "" if rollback else validate_receipt(record, expected)
+            reason = "" if rollback else validate_receipt(record, expected, task=task)
             if refusal is not None:
                 refusal["reason"] = reason
             if not reason:

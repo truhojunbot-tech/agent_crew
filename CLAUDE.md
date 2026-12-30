@@ -105,6 +105,7 @@ post-merge 낭비의 토큰 비용은 attribution이 남아있지 않아 "코멘
 | result↔task PR 대조 | 다른 PR을 보고 온 결과가 cascade를 구동하는 것 | ⏳ PR #270 (#268) |
 | superseding-root RCA gate + cap 상속 (`cap_inherited_from`) | "supersedes #N" 새 root로 fix cap을 0부터 다시 시작하는 것 | ⏳ #1216 |
 | corrective_round (RCA + 독립 리뷰어 + `model_escalation`) | cap 소진 후 RCA 없는 extra round / 새 root | ⏳ #1216 |
+| `design_rebuild_round` (승인·머지된 개정 설계의 빌드 1회, 이슈·거절 PR root 당 1개; 이후 auto fix·x1·x2 만) | cap 소진 후 설계가 안 바뀐 재빌드, 두 번째 재빌드 | ⏳ #1515 |
 
 원칙:
 1. **round cap은 lineage를 제한할 뿐, 그 작업이 여전히 유효한지는 말해주지 않는다.**

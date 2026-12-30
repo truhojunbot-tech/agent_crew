@@ -272,7 +272,7 @@ def test_backfill_cli_parses_repo_file_and_historic(monkeypatch, tmp_path, capsy
     eval_set.write_text('{"task_cases": []}')
     calls = []
     monkeypatch.setattr(backfill_cli, "backfill_document_pointers",
-                        lambda storage, repos, files, historic: calls.append(
+                        lambda storage, repos, files, historic, *, own_project: calls.append(
                             (storage.path, repos, files, historic)) or 0)
     monkeypatch.setattr(sys, "argv", ["backfill_task_outcomes.py", "--memory-db", memory.path,
         "--eval-set", str(eval_set), "--repo", "owner/repo=/tmp/repo",

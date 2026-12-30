@@ -1,6 +1,9 @@
 """#1420 replacement budgets through the queue's admission and refusal writers."""
+import time
+
 import pytest
 
+from agent_crew import lineage_human_gate as gate
 from agent_crew.protocol import TaskResult
 from tests.unit.test_issue_1081cr_lineage_admission import (
     denied,
@@ -152,6 +155,258 @@ def test_distinct_pr_chains_on_the_same_issue_share_the_limit(q):
             q.enqueue(request)
         else:
             denied(q, request, EXHAUSTED)
+
+
+def fail_second_replacement(q, *, dispatcher=True, reason='wip_restore_conflict',
+                            extra_event=None, during=None):
+    exhausted(q)
+    q.enqueue(replacement('r1', OLD_PR, 'review'))
+    review_of(q, 'r1', 'rc1', NEW_PR)
+    q.enqueue(replacement('r2', NEW_PR, 'rc1'))
+    assert q.dequeue(agent='codex', role='implementer', claimed_via='dispatcher').task_id == 'r2'
+    q.record_dispatch('r2', channel='subprocess', agent='codex', target='pid:1489')
+    if extra_event:
+        q.record_exec_event('r2', extra_event)
+    if during:
+        during()
+    now = time.time()
+    assert q.park_codex_quota('r2', failed_at=now, reset_at=None, account_fingerprint=None)
+    assert q.resume_codex_quota('r2', probe=False, now=now)
+    assert q.dequeue(agent='codex', role='implementer', claimed_via='dispatcher').task_id == 'r2'
+    q.submit_result('r2', TaskResult(
+        task_id='r2', status='failed', summary=reason,
+        error_info={'kind': 'agent_failed', 'reason': reason, 'final': True}),
+        expected_status='in_progress', dispatcher_failed=dispatcher)
+
+
+@pytest.mark.parametrize('reason', ['wip_restore_conflict', 'another_dispatcher_failure'])
+def test_dispatcher_failure_without_work_leaves_one_replacement(q, reason):
+    fail_second_replacement(q, reason=reason)
+    assert q.enqueue(replacement('retry', NEW_PR, 'rc1')) == 'retry'
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+def test_worker_failure_spends_replacement_even_with_same_error(q):
+    fail_second_replacement(q, dispatcher=False)
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+@pytest.mark.parametrize('event', [
+    'unrecognized_event', 'dispatched', 'worker_orphaned', 'duplicate_end',
+    'wrong_attempt', 'missing_resume', 'contradictory_outcome', 'late_heartbeat',
+])
+def test_ambiguous_lifecycle_with_matching_dispatcher_end_counts(q, event):
+    fail_second_replacement(q, extra_event=event if event == 'unrecognized_event' else None)
+    posted = q.get_exec_state('r2')['result_posted_at']
+    if event == 'dispatched':
+        q.record_exec_event('r2', event, at=posted + 1, attempt=2)
+    elif event == 'worker_orphaned':
+        q.record_worker_orphaned('r2', pid=1489)
+    elif event == 'duplicate_end':
+        q.record_exec_event('r2', 'dispatcher_failed', at=posted, status='failed')
+    elif event == 'wrong_attempt':
+        with q._connect() as conn:
+            conn.execute("UPDATE task_exec_events SET fields=json_set(fields, '$.attempt', 2) "
+                         "WHERE task_id='r2' AND event='dispatched'")
+    elif event == 'missing_resume':
+        with q._connect() as conn:
+            conn.execute("DELETE FROM task_exec_events WHERE task_id='r2' AND event='codex_quota_resumed'")
+    elif event == 'contradictory_outcome':
+        with q._connect() as conn:
+            conn.execute("UPDATE task_exec_events SET fields=json_set(fields, '$.outcome', 'completed') "
+                         "WHERE task_id='r2' AND event='dispatcher_failed'")
+    elif event == 'late_heartbeat':
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET last_heartbeat_at=? WHERE task_id='r2'", (posted + 1,))
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+@pytest.mark.parametrize('event_lost', [True, False])
+def test_push_spends_replacement_with_or_without_its_event(q, event_lost):
+    def push():
+        with q._connect() as conn:
+            if event_lost:
+                conn.execute("CREATE TRIGGER lose_push BEFORE INSERT ON task_exec_events "
+                             "WHEN NEW.event='pushed' BEGIN SELECT RAISE(ABORT, 'push event lost'); END")
+        q.set_push_at('r2', pane_id='%1')
+        with q._connect() as conn:
+            conn.execute('DROP TRIGGER IF EXISTS lose_push')
+
+    fail_second_replacement(q, during=push)
+    state = q.get_exec_state('r2')
+    assert state['push_at'] > 0
+    assert ('pushed' in [e['event'] for e in state['events']]) is not event_lost
+    assert replacement_count(q) == 2
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+@pytest.mark.parametrize('snapshot', [
+    # After the terminal.
+    "push_at=result_posted_at+1", "claimed_at=result_posted_at+1",
+    "dispatched_at=result_posted_at+1", "last_activity_at=result_posted_at+1",
+    "status_changed_at=result_posted_at+1", "lease_owner='codex:pid:1'",
+    "lease_expires_at=result_posted_at+1",
+    # Contradicts the recorded history.
+    "push_at=dispatched_at", "dispatch_pane_id='%1'", "claimed_at=claimed_at-1",
+    "claimed_at=NULL", "claimed_by_agent='claude'", "claimed_by_role='reviewer'",
+    "claimed_via='tmux_push'", "dispatched_at=NULL", "dispatch_attempt=2",
+    "dispatch_attempt=NULL", "dispatch_channel='tmux_pane'", "dispatch_agent='claude'",
+    "dispatch_target='%1'", "dispatch_target='pid:2'", "status_changed_at=claimed_at-1",
+    "last_heartbeat_source='output_progress'",
+    "last_heartbeat_at=dispatched_at-1, last_heartbeat_source='output_progress'",
+    "last_heartbeat_at=result_posted_at, last_heartbeat_source='output_progress'",
+    "last_heartbeat_at=dispatched_at, last_heartbeat_source='worker_checkpoint'",
+    # Malformed.
+    "push_at='bad'", "push_at=-1", "dispatch_pane_id=x'FF'", "claimed_at='bad'",
+    "dispatched_at='bad'", "dispatch_attempt='bad'", "status_changed_at='bad'",
+    "last_heartbeat_at='bad', last_heartbeat_source='output_progress'",
+])
+def test_unexplained_execution_snapshot_spends_replacement(q, snapshot):
+    fail_second_replacement(q)
+    assert replacement_count(q) == 1
+    with q._connect() as conn:
+        conn.execute(f"UPDATE tasks SET {snapshot} WHERE task_id='r2'")
+    assert replacement_count(q) == 2
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+@pytest.mark.parametrize('dispatched', [True, False])
+@pytest.mark.parametrize('parked', [True, False])
+def test_explained_subprocess_snapshot_leaves_one_replacement(q, dispatched, parked):
+    """Pid binding and heartbeats of a recorded attempt are not worker output."""
+    def claim():
+        assert q.dequeue(agent='codex', role='implementer', claimed_via='dispatcher').task_id == 'r2'
+
+    exhausted(q)
+    q.enqueue(replacement('r1', OLD_PR, 'review'))
+    review_of(q, 'r1', 'rc1', NEW_PR)
+    q.enqueue(replacement('r2', NEW_PR, 'rc1'))
+    claim()
+    if parked or dispatched:
+        q.record_dispatch('r2', channel='codex_exec', agent='codex', target='codex:pending',
+                          lease_owner='codex:pending', lease_seconds=60)
+        q.bind_dispatch_target('r2', target='pid:1489', lease_owner='codex:pid:1489')
+        q.record_heartbeat('r2', source='output_progress')
+    if parked:
+        now = time.time()
+        assert q.park_codex_quota('r2', failed_at=now, reset_at=None, account_fingerprint=None)
+        assert q.resume_codex_quota('r2', probe=False, now=now)
+        claim()
+        if dispatched:
+            q.record_dispatch('r2', channel='codex_exec', agent='codex', target='codex:pending')
+            q.bind_dispatch_target('r2', target='pid:1490')
+    q.submit_result('r2', TaskResult(
+        task_id='r2', status='failed', summary='failed',
+        error_info={'kind': 'agent_failed', 'reason': 'failed', 'final': True}),
+        expected_status='in_progress', dispatcher_failed=True)
+    assert replacement_count(q) == 1
+    assert q.enqueue(replacement('retry', NEW_PR, 'rc1')) == 'retry'
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+def test_notice_delivery_after_dispatcher_end_preserves_no_work(q):
+    fail_second_replacement(q)
+    for event in ('coordinator_notice', 'notice_wake_key', 'coordinator_notice_delivered'):
+        q.record_exec_event('r2', event, kind='lineage_end')
+    assert q.enqueue(replacement('retry', NEW_PR, 'rc1')) == 'retry'
+
+
+@pytest.mark.parametrize('evidence', ['pr', 'commit', 'result', 'in_progress', 'unknown', 'no_work'])
+def test_unstamped_successor_shares_replacement_slot(q, evidence):
+    fail_second_replacement(q)
+    q.enqueue(replacement('successor', NEW_PR, 'rc1', prev_task_id='r2'))
+    assert 'cap_inherited_from' not in q.get_task('successor').context
+    assert q.dequeue(agent='codex', role='implementer', claimed_via='dispatcher').task_id == 'successor'
+    if evidence != 'in_progress':
+        q.submit_result('successor', TaskResult(
+            task_id='successor', status='failed', summary='failed',
+            pr_number=NEW_PR + 1 if evidence == 'pr' else None,
+            error_info={'kind': 'agent_failed', 'reason': 'failed', 'final': True}),
+            expected_status='in_progress', dispatcher_failed=evidence != 'result')
+    if evidence == 'commit':
+        q.record_exec_event('successor', 'commit_recorded')
+    elif evidence == 'unknown':
+        q.record_exec_event('successor', 'unknown')
+    elif evidence == 'no_work':
+        assert q.enqueue(replacement('retry', NEW_PR, 'rc1')) == 'retry'
+        denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+        return
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+def replacement_count(q):
+    with q._connect() as conn:
+        parsed = gate._project_rows(conn, 'agent_crew')
+        by_id = {row['task_id']: (row, ctx) for row, ctx, *_ in parsed}
+        return gate._replacement_root_count(conn, parsed, by_id, {'r1'}, by_id['r1'][1])
+
+
+@pytest.mark.parametrize('link', ['retry_of', 'fallback_of'])
+def test_multiple_successors_keep_just_one_slot_even_before_review(q, link):
+    fail_second_replacement(q)
+    for name in ('first', 'second'):
+        q.enqueue(replacement(name, NEW_PR, 'rc1', prev_task_id='r2'))
+        # Isolate the persisted retry/fallback edge from the admission shortcut.
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET context=json_set(json_remove(context, '$.prev_task_id'), "
+                         "?, 'r2') WHERE task_id=?", ('$.' + link, name))
+    assert replacement_count(q) == 2
+
+
+def test_new_stamp_starts_a_separate_admission_even_with_parent_link(q):
+    fail_second_replacement(q)
+    q.enqueue(replacement('separate', OLD_PR, 'review', parent_task_id='r2'))
+    assert 'cap_inherited_from' in q.get_task('separate').context
+    review_of(q, 'separate', 'rc3', NEW_PR + 1)
+    assert replacement_count(q) == 2
+    # A review can also carry the older lineage root as well as its own predecessor.
+    q.patch_context('rc3', {'lineage_root_task_id': 'r2'})
+    assert replacement_count(q) == 2
+
+
+@pytest.mark.parametrize('evidence', [
+    'review', 'test', 'indirect_review', 'pr', 'context_pr',
+    'commit', 'context_commit', 'error_commit', 'late_result',
+])
+def test_dispatcher_failure_with_work_spends_replacement(q, evidence):
+    fail_second_replacement(q)
+    if evidence in ('review', 'test'):
+        q.enqueue(task('child', evidence, prev_task_id='r2', pr_number=None))
+    elif evidence == 'indirect_review':
+        q.enqueue(task('middle', 'discuss', parent_task_id='r2', pr_number=None))
+        q.enqueue(task('child', 'review', prev_task_id='middle', pr_number=None))
+    elif evidence == 'pr':
+        with q._connect() as conn:
+            conn.execute("UPDATE tasks SET pr_number=? WHERE task_id='r2'", (NEW_PR + 1,))
+    elif evidence == 'context_pr':
+        q.patch_context('r2', {'pr_number': NEW_PR + 1})
+    elif evidence == 'context_commit':
+        q.patch_context('r2', {'commit': 'a' * 40})
+    elif evidence == 'error_commit':
+        q.annotate_error_info('r2', {'commit': 'a' * 40})
+    else:
+        q.record_exec_event('r2', evidence)
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
+
+
+@pytest.mark.parametrize('corrupt', [
+    "UPDATE tasks SET error_info=NULL WHERE task_id='r2'",
+    "UPDATE tasks SET error_info='{}' WHERE task_id='r2'",
+    "UPDATE tasks SET error_info='{' WHERE task_id='r2'",
+    "UPDATE tasks SET error_info=CAST(x'FF' AS TEXT) WHERE task_id='r2'",
+    "UPDATE tasks SET summary=x'FF' WHERE task_id='r2'",
+    "UPDATE task_exec_events SET fields='[' WHERE task_id='r2' AND event='claimed'",
+    ("UPDATE task_exec_events SET fields=json_set(fields, '$.result_origin', 'worker') "
+     "WHERE task_id='r2' AND event='dispatcher_failed'"),
+    "UPDATE task_exec_events SET event='unknown' WHERE task_id='r2' AND event='dispatcher_failed'",
+    "UPDATE task_exec_events SET at=at-1 WHERE task_id='r2' AND event='dispatcher_failed'",
+    "DELETE FROM task_exec_events WHERE task_id='r2'",
+])
+def test_unknown_execution_evidence_spends_replacement(q, corrupt):
+    fail_second_replacement(q)
+    with q._connect() as conn:
+        conn.execute(corrupt)
+    denied(q, replacement('third', NEW_PR, 'rc1'), EXHAUSTED)
 
 
 def test_rca_naming_stored_pr_alone_cannot_bypass_replacement_limit(q):

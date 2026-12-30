@@ -208,14 +208,16 @@ def _run_loop(monkeypatch, tmp_path, results, max_iter=2, branch="main", existin
                     context={"prev_task_id": review_id})
     ])
     runner = CliRunner()
+    db_dir = tmp_path / project
     args = [
-        "run", "implement persistence", "--db", str(tmp_path / "tasks.db"),
+        "run", "implement persistence", "--db", str(db_dir / "tasks.db"),
         "--branch", branch, "--no-tester", "--max-iter", str(max_iter),
     ]
     if timeout is not None:
         args += ["--timeout", str(timeout)]
     if project:
-        args += ["--project", project]
+        db_dir.mkdir(exist_ok=True)
+        args += ["--project", project, "--base", str(tmp_path)]
     invocation = runner.invoke(crew, args)
     return invocation, dispatched
 

@@ -27,12 +27,90 @@ SHADOW_PRUNE_BATCH_ROWS = 50
 SHADOW_RETRIEVAL_MAX_ROWS = 50
 SHADOW_MEMORY_DEFAULT_TIMEOUT_SECONDS = 0.25
 SHADOW_MEMORY_CAPTURE_TIMEOUT_SECONDS = 0.05
+CHECKPOINT_RETENTION_ENV = "AGENT_CREW_CHECKPOINT_RETENTION"
+DEFAULT_CHECKPOINT_RETENTION_N = 5
+DEFAULT_CHECKPOINT_BATCH_SIZE = 50
 _REVISION_KEY_SUFFIX = re.compile(r"@v[0-9]+-[0-9a-f]{32}$")
 
 
 def _logical_revision_key(key: str) -> str:
     """Expose the stable memory identity instead of its physical revision key."""
     return _REVISION_KEY_SUFFIX.sub("", key)
+
+
+def prune_checkpoint_revisions(path: str) -> None:
+    """Run one opt-in pass over an existing ADR-001 DB, across all scopes."""
+    mode = os.getenv(CHECKPOINT_RETENTION_ENV, "").strip().lower()
+    dry_run = mode == "dry-run"
+    if not dry_run and mode not in {"1", "true", "yes", "on"}:
+        return
+    try:
+        keep = int(os.getenv("AGENT_CREW_CHECKPOINT_RETENTION_N",
+                             str(DEFAULT_CHECKPOINT_RETENTION_N)))
+        batch = int(os.getenv("AGENT_CREW_CHECKPOINT_RETENTION_BATCH_SIZE",
+                              str(DEFAULT_CHECKPOINT_BATCH_SIZE)))
+        if not (0 <= keep < 2**63 and 0 < batch < 2**63):
+            raise ValueError
+    except ValueError:
+        logger.warning("Skipping checkpoint retention: invalid revision count or batch size")
+        return
+
+    uri = Path(path).expanduser().resolve().as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
+    totals = {}
+    try:
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.create_function("adr001_logical_key", 1, _logical_revision_key, deterministic=True)
+            if "superseded_by" not in {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}:
+                return
+            # Include a zero report for scopes already within the limit.
+            totals = {scope: (0, 0) for scope, in db.execute(
+                "SELECT DISTINCT scope FROM adr001_memory WHERE layer='checkpoint'")}
+            # Rank history once, outside the main DB write transactions. Heads
+            # never participate in the ranking, even when keep is zero. Stage
+            # only metadata so a large backlog need not fit in Python memory.
+            db.execute("""CREATE TEMP TABLE prune_candidates AS
+                SELECT id,key,scope,version,superseded_by FROM (
+                    SELECT rowid AS id,key,scope,version,superseded_by,
+                           row_number() OVER (
+                               PARTITION BY adr001_logical_key(key),scope
+                               ORDER BY version DESC,rowid DESC) AS revision
+                    FROM adr001_memory
+                    WHERE layer='checkpoint' AND superseded_by IS NOT NULL
+                ) WHERE revision > ? ORDER BY revision DESC""", (keep,))
+            count = db.execute("SELECT count(*) FROM prune_candidates").fetchone()[0]
+            # CREATE TABLE AS assigns consecutive rowids starting at one.
+            # Recheck the physical identity and supersession in the statement
+            # itself: other writers can run between any two batches.
+            # NOT INDEXED keeps SQLite on rowid lookups instead of walking
+            # the entire checkpoint PK prefix for every batch.
+            # Keep both statements literal for the single-status-writer guard.
+            if dry_run:
+                sql = """SELECT scope,length(CAST(value AS BLOB))
+                    FROM adr001_memory NOT INDEXED
+                    WHERE layer='checkpoint' AND rowid IN (
+                        SELECT c.id FROM prune_candidates c CROSS JOIN adr001_memory m
+                        WHERE c.rowid BETWEEN ? AND ? AND m.rowid=c.id
+                          AND m.key=c.key AND m.scope=c.scope AND m.version=c.version
+                          AND m.superseded_by=c.superseded_by)"""
+            else:
+                sql = """DELETE FROM adr001_memory NOT INDEXED
+                    WHERE layer='checkpoint' AND rowid IN (
+                        SELECT c.id FROM prune_candidates c CROSS JOIN adr001_memory m
+                        WHERE c.rowid BETWEEN ? AND ? AND m.rowid=c.id
+                          AND m.key=c.key AND m.scope=c.scope AND m.version=c.version
+                          AND m.superseded_by=c.superseded_by)
+                    RETURNING scope,length(CAST(value AS BLOB))"""
+            for start in range(1, count + 1, batch):
+                with db:
+                    rows = db.execute(sql, (start, min(count, start + batch - 1))).fetchall()
+                for scope, size in rows:
+                    n, freed = totals.get(scope, (0, 0))
+                    totals[scope] = (n + 1, freed + (size or 0))
+    finally:
+        # Include already committed batches even if a later batch failed.
+        for scope, (n, freed) in (totals or {"all": (0, 0)}).items():
+            logger.info("checkpoint retention scope=%s dry_run=%s pruned_rows=%d freed_bytes=%d",
+                        scope, dry_run, n, freed)
 
 
 def shadow_sqlite_timeout_seconds(*, capture: bool = False) -> float:
@@ -367,19 +445,19 @@ def procedural_row_servable(layer: str, value: dict,
 _PROCEDURE_MAX_EXPIRES = 1e308
 
 
-def procedural_servable_sql(alias: str = "") -> str:
-    """Coarse SQL prefilter for :func:`procedural_row_servable` (#716).
+def _procedural_terms(alias: str) -> tuple[str, str, str]:
+    """SQL shared by the two functions below: (held, admissible, expiry).
 
-    It never admits a row the Python check rejects on the fields it covers, but
-    it does not check nested scope shape or every field type: SQL readers must
-    still filter their rows with :func:`procedural_row_servable`, which is the
-    authority.
+    ``held`` is a procedural row under the lifecycle contract, ``admissible``
+    is every check on it that does not depend on the clock.
     """
     a = f"{alias}." if alias else ""
     v = f"{a}value"
-    return (f"NOT ({a}layer='procedural' AND ("
+    expiry = f"json_extract({v},'$.lifecycle.procedure.expires_at')"
+    held = (f"{a}layer='procedural' AND ("
             f"COALESCE(json_extract({v},'$.kind'),'')='{PROCEDURE_CANDIDATE_KIND}' "
-            f"OR COALESCE(json_type({v},'$.lifecycle'),'null')<>'null') AND NOT ("
+            f"OR COALESCE(json_type({v},'$.lifecycle'),'null')<>'null')")
+    admissible = (
             f"json_type({v},'$.lifecycle') IS 'object' "
             f"AND json_extract({v},'$.lifecycle.status') IS '{_PROCEDURE_ACTIVE}' "
             f"AND json_type({v},'$.lifecycle.procedure') IS 'object' "
@@ -391,10 +469,32 @@ def procedural_servable_sql(alias: str = "") -> str:
             f"AND json_type({v},'$.lifecycle.procedure.title') IS 'text' "
             f"AND json_type({v},'$.lifecycle.procedure.rule') IS 'text' "
             f"AND json_type({v},'$.lifecycle.procedure.expires_at') IN ('integer','real') "
-            f"AND json_extract({v},'$.lifecycle.procedure.expires_at') "
-            f"> (julianday('now') - 2440587.5) * 86400.0 "
-            f"AND json_extract({v},'$.lifecycle.procedure.expires_at') "
-            f"< {_PROCEDURE_MAX_EXPIRES!r}))")
+            f"AND {expiry} < {_PROCEDURE_MAX_EXPIRES!r}")
+    return held, admissible, expiry
+
+
+def procedural_servable_sql(alias: str = "") -> str:
+    """Coarse SQL prefilter for :func:`procedural_row_servable` (#716).
+
+    It never admits a row the Python check rejects on the fields it covers, but
+    it does not check nested scope shape or every field type: SQL readers must
+    still filter their rows with :func:`procedural_row_servable`, which is the
+    authority.
+    """
+    held, admissible, expiry = _procedural_terms(alias)
+    return (f"NOT ({held} AND NOT ({admissible} "
+            f"AND {expiry} > (julianday('now') - 2440587.5) * 86400.0))")
+
+
+def procedural_servable_until_sql(alias: str = "") -> str:
+    """The same prefilter as one clock-free value an index can store (#1485).
+
+    NULL: no expiry applies. Otherwise the row passes
+    :func:`procedural_servable_sql` while the value is ahead of the clock;
+    ``-1e999`` marks a row that never passes.
+    """
+    held, admissible, expiry = _procedural_terms(alias)
+    return f"CASE WHEN {held} THEN CASE WHEN {admissible} THEN {expiry} ELSE -1e999 END END"
 
 
 def _scope_from_json(scope: str) -> MemoryScope:
@@ -542,6 +642,13 @@ class MemoryWriteRefused(ValueError):
     def __init__(self, reason: str, detail: str = ""):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
+
+
+class MemoryStoreReadOnly(MemoryWriteRefused):
+    """A write, or a role that writes, was asked of a read-only instance (#1493)."""
+
+    def __init__(self, detail: str = ""):
+        super().__init__("READ_ONLY_STORE", detail)
 
 
 class EffectiveHeadMismatch(MemoryWriteRefused):
@@ -866,6 +973,17 @@ class MemoryWriter:
 
 class SQLiteMemoryStorage:
     """Local-first POC; callers depend only on :class:`MemoryStorage`."""
+    #: Only HybridMemoryStorage(read_only=True) sets this (#1493).
+    read_only = False
+
+    def _connect(self, target, **kwargs) -> sqlite3.Connection:
+        """Every instance connection opens here, so read-only mode has one seam."""
+        return sqlite3.connect(target, **kwargs)
+
+    def _require_writable(self, operation: str) -> None:
+        if self.read_only:
+            raise MemoryStoreReadOnly(operation)
+
     def __init__(self, path: str, *, busy_timeout_seconds: float = 5.0):
         self.path = path
         self._busy_timeout_seconds = busy_timeout_seconds
@@ -908,7 +1026,7 @@ class SQLiteMemoryStorage:
         """
         key = f"task:{task_id}:decision"
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-        with closing(sqlite3.connect(uri, uri=True,
+        with closing(self._connect(uri, uri=True,
                                      timeout=shadow_sqlite_timeout_seconds())) as db:
             rows = self._family_rows(db, key, layer="decision", project=project)
             return any(_scope_from_json(r[4]).task_id == task_id
@@ -1108,8 +1226,9 @@ class SQLiteMemoryStorage:
             raise ValueError("memory revision changed concurrently")
 
     def put(self, record: MemoryRecord) -> None:
+        self._require_writable("put")
         if record.layer not in LAYERS: raise ValueError("unknown memory layer")
-        with closing(sqlite3.connect(self.path)) as db:
+        with closing(self._connect(self.path)) as db:
             db.execute("BEGIN IMMEDIATE")
             self._ensure_revision_columns(db)
             scope = _canonical_scope_json(record.scope)
@@ -1149,6 +1268,7 @@ class SQLiteMemoryStorage:
         Conflicts roll back every insertion; ``inserted`` counts committed rows.
         ``exists`` counts matching heads encountered, including earlier batch rows.
         """
+        self._require_writable("put_many")
         result = {"inserted": 0, "exists": 0, "conflicts": []}
         if not records:
             return result
@@ -1157,7 +1277,7 @@ class SQLiteMemoryStorage:
             raise ValueError("memory batch requires one project")
         if any(record.layer not in LAYERS for record in records):
             raise ValueError("unknown memory layer")
-        with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
+        with closing(self._connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
             columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             if "incarnation" not in columns:
@@ -1193,21 +1313,39 @@ class SQLiteMemoryStorage:
 
     def put_many_shadow(self, records: list[MemoryRecord], *, retire_keys: tuple[str, ...] = (),
                         max_rows_per_project: int = SHADOW_RETENTION_ROWS_PER_PROJECT,
-                        allow_natural_revival: bool = False) -> None:
+                        allow_natural_revival: bool = False,
+                        supersede_keys: tuple[str, ...] = (),
+                        write_budget_seconds: float | None = None) -> None:
         """Batch derived evidence in one bounded transaction, pruning old captures."""
+        self._require_writable("put_many_shadow")
         if not records:
             return
         project = records[0].scope.project
         if not project or any(r.scope.project != project or r.layer not in {
                 "episodic", "decision", "failure_pattern"} for r in records):
             raise ValueError("shadow batch requires one project and derived layers")
-        with closing(sqlite3.connect(self.path, timeout=shadow_sqlite_timeout_seconds(capture=True))) as db:
+        if supersede_keys and len(records) != 1:
+            raise ValueError("supersession requires a single replacement")
+        with closing(self._connect(self.path, timeout=shadow_sqlite_timeout_seconds(capture=True))) as db:
             db.execute("BEGIN IMMEDIATE")
+            if write_budget_seconds is not None:
+                deadline = time.monotonic() + write_budget_seconds
+                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
             self._ensure_revision_columns(db)
             for record in records:
                 scope = _canonical_scope_json(record.scope)
                 self._append_revision(db, record, scope, project_wide=True,
                                       allow_natural_revival=allow_natural_revival)
+            if supersede_keys:
+                # Explicit working-file pointers change natural keys across
+                # commits. Retire their previous heads in the same transaction.
+                replacement = records[0]
+                head = self._family_rows(db, replacement.key, layer=replacement.layer,
+                                         project=project)[0][1]
+                db.executemany(
+                    "UPDATE adr001_memory SET superseded_by=? WHERE layer=? AND key=? "
+                    "AND key<>? AND superseded_by IS NULL AND json_extract(scope,'$.project')=?",
+                    [(head, replacement.layer, key, head, project) for key in supersede_keys])
             for key in retire_keys:
                 head = self._revision_head(db, "failure_pattern", key, project)
                 if head:
@@ -1238,6 +1376,8 @@ class SQLiteMemoryStorage:
                   AND (superseded_by IS NOT NULL OR invalidated_at IS NOT NULL)
                 ORDER BY created DESC,rowid DESC LIMIT ? OFFSET ?)""",
                 (project, SHADOW_PRUNE_BATCH_ROWS, max_rows_per_project))
+            if write_budget_seconds is not None and time.monotonic() >= deadline:
+                raise TimeoutError("shadow batch write deadline exceeded")
             db.commit()
             self._revision_columns = True
 
@@ -1275,7 +1415,7 @@ class SQLiteMemoryStorage:
 
         try:
             uri = Path(self.path).resolve().as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db:
+            with closing(self._connect(uri, uri=True, timeout=timeout)) as db:
                 db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
                 columns = {r[1] for r in db.execute("PRAGMA table_info(adr001_memory)")}
                 clauses, params = ["m.layer=?"], [layer]
@@ -1394,7 +1534,7 @@ class SQLiteMemoryStorage:
             predicate, arguments = _family_sql(exact_key)
             clauses.append(predicate)
             params.extend(arguments)
-        with closing(sqlite3.connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        with closing(self._connect(Path(self.path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
             columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             if "invalidated_at" in columns:
                 clauses.append("invalidated_at IS NULL")
@@ -1460,9 +1600,10 @@ class SQLiteMemoryStorage:
         effective stored prior values under the lock and may return None to
         give up.
         """
+        self._require_writable("compare_and_set")
         if not callable(writes) and not writes:
             return True
-        with closing(sqlite3.connect(self.path, timeout=self._busy_timeout_seconds)) as db:
+        with closing(self._connect(self.path, timeout=self._busy_timeout_seconds)) as db:
             db.execute("BEGIN IMMEDIATE")
             columns = {row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
             has_superseded = "superseded_by" in columns
@@ -1558,7 +1699,7 @@ class SQLiteMemoryStorage:
         uri = Path(self.path).resolve().as_uri() + "?mode=ro"
         connect_started = time.perf_counter()
         try:
-            db_connection = sqlite3.connect(
+            db_connection = self._connect(
                 uri, uri=True, timeout=shadow_sqlite_timeout_seconds())
         finally:
             if timing is not None:

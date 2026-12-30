@@ -141,12 +141,13 @@ def test_queue_refuses_parked_and_undispatched_wrapper_timeout(tmp_path):
 
 
 @pytest.mark.usefixtures("admit_crew_run")
-def test_cli_wait_deadline_on_waiting_pool_posts_nothing(tmp_db, tmp_path, unused_tcp_port):
+def test_cli_wait_deadline_on_waiting_pool_posts_nothing(tmp_path, unused_tcp_port):
     from click.testing import CliRunner
     from agent_crew.cli import crew
 
     proj_dir = tmp_path / "myproj"
     proj_dir.mkdir()
+    tmp_db = str(proj_dir / "tasks.db")
     (proj_dir / "state.json").write_text(json.dumps({
         "project": "myproj", "port": unused_tcp_port, "port_file": str(proj_dir / "port"),
         "session": "test", "window": "0", "pane_ids": [], "pane_map": {},
@@ -187,7 +188,8 @@ def test_undispatched_pending_completed_result_is_409_over_http(tmp_path, monkey
     monkeypatch.delenv("AGENT_CREW_DISPATCHER", raising=False)
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     task_id = _impl(queue, task_id="impl-never")
-    app = create_app(queue._db_path, watchdog_disabled=True, anomaly_disabled=True)
+    app = create_app(queue._db_path, project="agent_crew",
+                     watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app) as client:
         resp = client.post(f"/tasks/{task_id}/result",
                            json=_result(task_id, "completed", None), headers=HDR)

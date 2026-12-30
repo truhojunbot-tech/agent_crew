@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 
 from agent_crew.testing_policy import load_scope, effective_scope
 
@@ -68,52 +69,95 @@ def is_test(path: str) -> bool:
     return Path(path).name.startswith('test_') or Path(path).name.endswith('_test.py')
 
 
+def _module_references(relative: str, source: str, modules: dict[str, set[str]]) -> set[str]:
+    """Match imports (including relative imports) and literal path loaders."""
+    imports = set()
+    for node in ast.walk(ast.parse(source, filename=relative)):
+        if isinstance(node, ast.Import):
+            imports.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            prefix = node.module or ''
+            if node.level:
+                package = relative.split('/')[:-node.level]
+                prefix = '.'.join(package + ([prefix] if prefix else []))
+            imports.add(prefix)
+            imports.update(f'{prefix}.{alias.name}' for alias in node.names)
+    # Match imports of submodules when a package __init__ changes.
+    prefixes = set()
+    for name in imports:
+        parts = name.split('.')
+        prefixes.update('.'.join(parts[:i]) for i in range(1, len(parts) + 1))
+    matches = set()
+    for path, names in modules.items():
+        file = Path(path)
+        if (file.name in source or f"'{file.stem}'" in source or f'"{file.stem}"' in source
+                or not names.isdisjoint(prefixes)):
+            matches.add(path)
+    return matches
+
+
 def test_attributions(checkout: str, roots: list[str], changed: set[str]
                       ) -> tuple[list[str], dict[str, list[str]]]:
-    """Return selected tests and explicit evidence for every changed source.
+    """Map changes to direct tests and tests of modules consuming each file."""
+    python = {p for p in changed if p.endswith('.py')}
+    # Preserve the operator's empty-selection handling for non-Python-only diffs.
+    if not python:
+        return [], {}
+    sources = {p: module_names(p) for p in python if not is_test(p)}
+    # A basename also matches a full path, but not a suffix like other_data.json.
+    data = {p: re.compile(rf'(?<![\w.-]){re.escape(Path(p).name)}(?![\w.-])')
+            for p in changed - python}
+    selected = {p for p in python if is_test(p) and (Path(checkout) / p).is_file()}
+    attributions = {p: set() for p in sorted(changed - selected)}
 
-    Literal path/stem references deliberately over-select to retain path loaders.
-    An empty attribution must never authorize a narrowed run.
-    """
-    sources = sorted(p for p in changed if p.endswith('.py') and not is_test(p))
-    modules = {p: module_names(p) for p in sources}
-    source_names = {p: (Path(p).name, f"'{Path(p).stem}'", f'"{Path(p).stem}"')
-                    for p in sources}
-    attributions: dict[str, list[str]] = {p: [] for p in sources}
-    selected = {p for p in changed if p.endswith('.py')
-                and (Path(p).name.startswith('test_') or Path(p).name.endswith('_test.py'))
-                and (Path(checkout) / p).is_file()}
+    def data_references(source: str) -> set[str]:
+        return {p for p, pattern in data.items() if pattern.search(source)}
+
+    # Consumers can live outside pytest's roots and need not have changed.
+    consumers = {}
+    if data or sources:
+        for file in Path(checkout).rglob('*.py'):
+            if file.is_symlink():
+                raise OSError(f'cannot attribute symlinked module: {file}')
+            if is_test(file.name):
+                continue
+            relative = file.relative_to(checkout).as_posix()
+            source = file.read_text(encoding='utf-8-sig')
+            references = data_references(source) | _module_references(relative, source, sources)
+            if references:
+                consumers[relative] = references
+
+    modules = {**sources, **{p: module_names(p) for p in consumers}}
     for root in roots or ['.']:
         path = Path(checkout) / root
         candidates = [path] if path.is_file() else path.rglob('*.py')
         for file in candidates:
-            if not (file.name.startswith('test_') or file.name.endswith('_test.py')):
+            if not is_test(file.name):
                 continue
             relative = file.relative_to(checkout).as_posix()
             source = file.read_text(encoding='utf-8-sig')
-            tree = ast.parse(source, filename=relative)
-            imports = set()
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Import):
-                    imports.update(alias.name for alias in node.names)
-                elif isinstance(node, ast.ImportFrom):
-                    prefix = node.module or ''
-                    if node.level:
-                        package = relative.split('/')[:-node.level]
-                        prefix = '.'.join(package + ([prefix] if prefix else []))
-                    imports.add(prefix)
-                    imports.update(f'{prefix}.{alias.name}' for alias in node.names)
-            for path in sources:
-                if (any(name in source for name in source_names[path])
-                        or any(name == module or name.startswith(module + '.')
-                               for name in imports for module in modules[path])):
-                    selected.add(relative)
-                    attributions[path].append(relative)
-    return sorted(selected), {p: sorted(set(tests)) for p, tests in attributions.items()}
+            matched = _module_references(relative, source, modules)
+            direct = data_references(source) | (matched & sources.keys())
+            indirect = {p for module in matched for p in consumers.get(module, ())}
+            if direct or indirect:
+                selected.add(relative)
+            # Indirect Python imports add tests, but cannot rescue an unmapped
+            # Python change. A data file may be covered solely via its loader.
+            for p in direct | (indirect & data.keys()):
+                attributions[p].add(relative)
+    return sorted(selected), {p: sorted(tests) for p, tests in attributions.items()}
 
 
 def select_tests(checkout: str, roots: list[str], changed: set[str]) -> list[str]:
     return test_attributions(checkout, roots, changed)[0]
+
+
+def shared_configuration_changed(changed: set[str]) -> bool:
+    shared = {'conftest.py', 'pytest.ini', '.pytest.ini', 'pytest.toml', '.pytest.toml',
+              'pyproject.toml', 'setup.cfg', 'setup.py', 'tox.ini', 'uv.lock', 'poetry.lock',
+              'Pipfile', 'Pipfile.lock', 'pdm.lock'}
+    return any(Path(p).name in shared or any(part.startswith('requirements') for part in Path(p).parts)
+               for p in changed)
 
 
 def selection_plan(checkout: str, command: str,
@@ -126,23 +170,25 @@ def selection_plan(checkout: str, command: str,
                 'command': command, 'scope_fallback': 'invalid_scope'}
     plan = {'effective_test_scope': 'full_suite',
             'test_scope_source': scope['source_kind'], 'command': command}
-    if force_full or scope['source_kind'] != 'operator' or scope['full_suite']:
+    if force_full or scope['full_suite']:
+        return {**plan, 'force_full': True}
+    if scope['source_kind'] != 'operator':
         return plan
     if callable(changed):
-        changed = changed()
+        try:
+            changed = changed()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return {**plan, 'scope_fallback': 'unsupported_command_or_diff'}
     plan['non_python_changes'] = sorted(p for p in changed or [] if not p.endswith('.py'))
     parts = pytest_parts(command)
-    if changed is None or parts is None:
+    if not changed or parts is None:
         return {**plan, 'scope_fallback': 'unsupported_command_or_diff'}
-    if any(Path(p).name in {'conftest.py', 'pytest.ini', 'pyproject.toml', 'setup.cfg',
-                           'setup.py', 'tox.ini', 'uv.lock', 'poetry.lock'}
-           or any(part.startswith('requirements') for part in Path(p).parts)
-           for p in changed):
+    if shared_configuration_changed(changed):
         return {**plan, 'scope_fallback': 'shared_test_configuration'}
     options, roots = parts
     try:
         selected, attributions = test_attributions(checkout, roots, changed)
-    except (OSError, SyntaxError, UnicodeError):
+    except (OSError, SyntaxError, ValueError, RuntimeError):
         return {**plan, 'scope_fallback': 'import_scan_failed'}
     plan.update(selected_test_files=selected, source_test_attributions=attributions)
     unmapped = sorted(p for p, tests in attributions.items() if not tests)

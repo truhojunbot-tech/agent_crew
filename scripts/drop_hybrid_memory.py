@@ -20,6 +20,8 @@ _TRIGGERS = (
     "adr001_no_legacy_flags_bi", "adr001_no_legacy_flags_bu",
     "adr001_fts_ai", "adr001_fts_au", "adr001_fts_ad",
     "adr001_fts_effectiveness_au",
+    "adr001_vec_chg_ai", "adr001_vec_chg_au", "adr001_vec_chg_ad",
+    "adr001_vec_chg_vd", "adr001_vec_chg_gd",
 )
 
 
@@ -66,12 +68,20 @@ def _drop_hybrid_schema(path: Path, *, apply: bool = False) -> dict:
                        "COALESCE(invalidated_at,created)) WHERE superseded_by IS NOT NULL")
             # Incarnation is not a hybrid index: preserve identity on rollback.
             db.execute("DROP INDEX IF EXISTS idx_adr001_family_v1")
+            # Their predicates name the two columns dropped below (#1485).
+            db.execute("DROP INDEX IF EXISTS idx_adr001_standing_decision")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_scope")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_standing_scope")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_facts")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_order")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_expiry")
             db.execute("DROP TABLE IF EXISTS adr001_fts")
             db.execute("DROP TABLE IF EXISTS adr001_vec")
             db.execute("DROP TABLE IF EXISTS adr001_vec_gloss")
             db.execute("DROP TABLE IF EXISTS adr001_vec_staging")
+            db.execute("DROP TABLE IF EXISTS adr001_vec_changes")
             db.execute("DELETE FROM adr001_migrations WHERE name IN "
-                       "('hybrid_index_v1','hybrid_vec_contract_v1','hybrid_vec_staging_v1')")
+                       "('hybrid_index_v1','hybrid_vec_contract_v1','hybrid_vec_staging_v1','hybrid_vec_changes_v1')")
             db.execute("ALTER TABLE adr001_memory DROP COLUMN superseded_by")
             db.execute("ALTER TABLE adr001_memory DROP COLUMN invalidated_at")
             db.commit()

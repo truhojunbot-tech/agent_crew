@@ -24,13 +24,11 @@ class Tokenizer:
 
 class Session:
     dimension = 2
-    delay = 0
     def get_outputs(self):
         return [SimpleNamespace(shape=[None, None, 2])]
     def get_inputs(self):
         return [SimpleNamespace(name='input_ids'), SimpleNamespace(name='attention_mask')]
     def run(self, _, feeds):
-        time.sleep(self.delay)
         ids = feeds['input_ids']
         output = np.zeros((*ids.shape, self.dimension), dtype=np.float32)
         for i in range(len(ids)):
@@ -47,8 +45,8 @@ def model():
     return e
 
 
-def store(path, role=StorageRole.SERVING):
-    return HybridMemoryStorage(str(path), embedder=model(), role=role)
+def store(path, role=StorageRole.SERVING, *, budget_clock=None):
+    return HybridMemoryStorage(str(path), embedder=model(), role=role, budget_clock=budget_clock)
 
 
 def seed(s):
@@ -321,19 +319,37 @@ def test_f11_kill_restart_empty_admission_idempotent(tmp_path,placement):
 
 
 def test_f6_slow_inference_deadline_discards_late_result(tmp_path):
-    s=store(tmp_path/'m.db')
+    from tests.unit.test_issue_1032_budget_retry import FakeBudgetClock
+
+    # Only 5 ms separate the vector timeout and the outer fallback. Put both
+    # waits and the slow inference on the same clock, independent of host load.
+    clock = FakeBudgetClock()
+    s = store(tmp_path / 'm.db', budget_clock=clock.seam)
     try:
-        seed(s);publish(s)
-        s.embedder.session.delay=.5
-        started=time.perf_counter()
-        r=response(s)
-        elapsed=time.perf_counter()-started
-        assert elapsed<.300
-        assert r['mode']=='lexical_only' and r['vector_unavailable']=='VECTOR_BUDGET_EXCEEDED'
-        before=json.dumps(r,sort_keys=True)
-        time.sleep(.3)
-        assert json.dumps(r,sort_keys=True)==before
+        seed(s)
+        publish(s)
+        run = s.embedder.session.run
+        completed = len(s.embedder.timings_ms)
+
+        def slow_run(outputs, feeds):
+            clock.sleep(.5)
+            return run(outputs, feeds)
+
+        s.embedder.session.run = slow_run
+        started = clock.clock()
+        r = response(s)
+        assert 0 < clock.clock() - started < .300
+        assert r['mode'] == 'lexical_only'
+        assert r['vector_unavailable'] == 'VECTOR_BUDGET_EXCEEDED'
+        assert len(s.embedder.timings_ms) == completed
+        before = json.dumps(r, sort_keys=True)
+
+        clock.advance(.5)
+        clock.drain()
+        assert len(s.embedder.timings_ms) == completed + 1
+        assert json.dumps(r, sort_keys=True) == before
     finally:
+        clock.close()
         s.close()
 
 
@@ -963,11 +979,34 @@ def test_ingest_live_universe_projects_only_rowids(tmp_path, monkeypatch):
 
         monkeypatch.setattr(s, "_vector_db", traced)
         assert s.ingest_vectors()["admitted"] == 2
-        scans = [sql for sql in statements
-                 if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
-                 and "m.rowid IN (" not in sql and "WHERE m.layer=" not in sql]
-        assert len(scans) == 1
-        assert scans[0].split(" FROM ", 1)[0] == "SELECT m.rowid"
+        # Empty admission avoids a full-universe scan; staged effectiveness
+        # checks project only m.rowid via bounded IN queries (#1431).
+        full_scans = [sql for sql in statements
+                      if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                      and "m.rowid IN (" not in sql and "WHERE m.layer=" not in sql]
+        assert full_scans == []
+        bounded_checks = [sql for sql in statements
+                          if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                          and "m.rowid IN (" in sql]
+        assert len(bounded_checks) == 1
+        assert bounded_checks[0].split(" FROM ", 1)[0] == "SELECT m.rowid"
+
+        # Non-empty admission reconciles admitted rowids with bounded rowid-only
+        # projections, never enumerating the full un-admitted universe.
+        s.put(MemoryRecord("episodic", "extra", {"text": "extra row"},
+                           MemoryScope(project="p")))
+        assert s.backfill_vectors()["status"] == "OK"
+        statements.clear()
+        assert s.ingest_vectors()["admitted"] == 1
+        full_scans = [sql for sql in statements
+                      if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                      and "m.rowid IN (" not in sql and "WHERE m.layer=" not in sql]
+        assert full_scans == []
+        bounded_checks = [sql for sql in statements
+                          if sql.startswith("SELECT m.rowid") and "JOIN adr001_fts f" in sql
+                          and "m.rowid IN (" in sql]
+        assert len(bounded_checks) >= 1
+        assert all(sql.split(" FROM ", 1)[0] == "SELECT m.rowid" for sql in bounded_checks)
         with original() as db:
             assert {r["rowid"] for r in s._universe(db, rowids_only=True)} == {
                 r["rowid"] for r in s._universe(db)}

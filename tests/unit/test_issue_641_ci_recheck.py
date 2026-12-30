@@ -3,16 +3,17 @@
 import threading
 import time
 
+import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew import github
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
-from agent_crew.server import create_app
+from agent_crew.server import coordinator_notice_once, create_app
 from tests.dispatch_provenance import record_dispatch_provenance
 
 
-def _pending_merge(tmp_path, monkeypatch, *, timeout=False):
+def _pending_merge(tmp_path, monkeypatch, *, timeout=False, notify_fn=None):
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
     monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "0.02")
     monkeypatch.delenv("AGENT_CREW_AUTO_MERGE", raising=False)
@@ -64,6 +65,7 @@ def _pending_merge(tmp_path, monkeypatch, *, timeout=False):
                         lambda self, *a, **k: None)
     app = create_app(db, pane_map={}, project="agent_crew",
                      worktree_map={"implementer": str(worktree)},
+                     coordinator_notify_fn=notify_fn,
                      push_fn=lambda *a, **k: None,
                      watchdog_disabled=True, anomaly_disabled=True)
     return app, queue, repo_cwds, ci_calls, merged, str(worktree)
@@ -89,7 +91,9 @@ def _post_result(client, task_id):
 
 def test_tick_rechecks_pending_then_merges_with_worktree_repo(
         tmp_path, monkeypatch, unprotected_pr_destination):
-    app, queue, repo_cwds, ci_calls, merged, worktree = _pending_merge(tmp_path, monkeypatch)
+    notices = []
+    app, queue, repo_cwds, ci_calls, merged, worktree = _pending_merge(
+        tmp_path, monkeypatch, notify_fn=lambda msg: notices.append(msg) or True)
     with TestClient(app) as client:
         record_dispatch_provenance(queue, "test-641")
         _post_result(client, "test-641")
@@ -104,11 +108,65 @@ def test_tick_rechecks_pending_then_merges_with_worktree_repo(
     assert len(ci_calls) == 2
     assert repo_cwds == [worktree, worktree]
     assert queue.external_op_get("merge:pr:641")["state"] == "done"
+    assert len(notices) == 1 and "wake=none" in notices[0]
+    assert not queue.retryable_coordinator_notices()
+
+
+@pytest.mark.parametrize("ci, reason", [("red", "CI red: unit"), ("green", "gh pr merge")])
+def test_failed_ci_recheck_wakes_once(
+        tmp_path, monkeypatch, unprotected_pr_destination, ci, reason):
+    notices = []
+    app, queue, *_ = _pending_merge(
+        tmp_path, monkeypatch, notify_fn=lambda msg: notices.append(msg) or True)
+    with TestClient(app) as client:
+        record_dispatch_provenance(queue, "test-641")
+        _post_result(client, "test-641")
+        assert len(notices) == 1 and "wake=none" in notices[0]
+        monkeypatch.setattr(github, "head_checks_state", lambda *a: (ci, "unit"))
+        monkeypatch.setattr(github, "merge_pr", lambda *a, **k: False)
+        queue.external_op_mark("merge:pr:641", "reserved", last_error=(
+            f"head={'a' * 40} CI pending since={time.time()} checked=0: unit"))
+        _wait_until(lambda: len(notices) > 1)
+        op = queue.external_op_get("merge:pr:641")
+        assert op["state"] == "failed" and reason in op["last_error"]
+        assert op["attempt"] == 1
+    assert len(notices) == 2
+    assert "wake=coordinator why=merge_path" in notices[1]
+    assert "pr_number=641" in notices[1] and reason in notices[1]
+    assert not queue.retryable_coordinator_notices()
+
+
+def test_recheck_notice_survives_interruption_before_delivery(
+        tmp_path, monkeypatch, unprotected_pr_destination):
+    notices = []
+    app, queue, *_ = _pending_merge(
+        tmp_path, monkeypatch, notify_fn=lambda msg: notices.append(msg) or True)
+    with TestClient(app) as client:
+        record_dispatch_provenance(queue, "test-641")
+        _post_result(client, "test-641")
+        # Simulate the dispatcher exiting between settlement and the first claim.
+        monkeypatch.setattr("agent_crew.server.coordinator_notice_once", lambda *a, **k: None)
+        monkeypatch.setattr(github, "head_checks_state", lambda *a: ("red", "unit"))
+        queue.external_op_mark("merge:pr:641", "reserved", last_error=(
+            f"head={'a' * 40} CI pending since={time.time()} checked=0: unit"))
+        _wait_until(lambda: queue.external_op_get("merge:pr:641")["state"] == "failed")
+    reopened = TaskQueue(queue._db_path)
+    assert not reopened.pending_ci_merge_ops()
+    [key] = reopened.retryable_coordinator_notices()
+    for _ in range(2):
+        coordinator_notice_once(reopened, *key, "delivery retry",
+                                lambda msg: notices.append(msg) or True)
+    assert len(notices) == 2 and "wake=none" in notices[0]
+    assert "kind=merge_ci_recheck_failed " in notices[1]
+    assert "CI red: unit" in notices[1] and "wake=coordinator why=merge_path" in notices[1]
+    assert not reopened.retryable_coordinator_notices()
 
 
 def test_pending_timeout_preserves_since_and_stays_skipped(
         tmp_path, monkeypatch, unprotected_pr_destination):
-    app, queue, _, ci_calls, merged, _ = _pending_merge(tmp_path, monkeypatch, timeout=True)
+    notices = []
+    app, queue, _, ci_calls, merged, _ = _pending_merge(
+        tmp_path, monkeypatch, timeout=True, notify_fn=lambda msg: notices.append(msg) or True)
     with TestClient(app) as client:
         record_dispatch_provenance(queue, "test-641")
         _post_result(client, "test-641")
@@ -123,13 +181,18 @@ def test_pending_timeout_preserves_since_and_stays_skipped(
         _wait_until(lambda: len(ci_calls) >= 2
                     and "checked=0:" not in queue.external_op_get("merge:pr:641")["last_error"])
         assert len(ci_calls) == 2
+        assert len(notices) == 1 and "wake=none" in notices[0]
         assert f"since={since}" in queue.external_op_get("merge:pr:641")["last_error"]
         queue.external_op_mark("merge:pr:641", "reserved", last_error=(
             f"head={'a' * 40} CI pending since={time.time() - 121} checked=0: unit"))
         _wait_until(lambda: queue.external_op_get("merge:pr:641")["state"] == "skipped")
         op = queue.external_op_get("merge:pr:641")
         assert op["state"] == "skipped"
+        assert op["attempt"] == 0
         assert "CI pending timed out" in op["last_error"]
+        _wait_until(lambda: len(notices) > 1)
+        assert "wake=coordinator why=merge_path" in notices[1]
+        assert "CI pending timed out" in notices[1]
         queue.enqueue(TaskRequest("test-641-again", "test", "test", branch="fix/641",
                                   context={"prev_task_id": "review-641", "pr_number": 641,
                                            "reviewed_sha": "a" * 40,
@@ -138,6 +201,8 @@ def test_pending_timeout_preserves_since_and_stays_skipped(
         _post_result(client, "test-641-again")
     assert not merged.is_set()
     assert len(ci_calls) == 3
+    assert sum("wake=coordinator" in msg for msg in notices) == 1
+    assert not queue.retryable_coordinator_notices()
 
 
 def test_ci_scan_failure_does_not_skip_dispatch_tick(tmp_path, monkeypatch):
