@@ -4631,21 +4631,22 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     seeds = parents | set(inherited_roots)
     # Linked requests can use merge facts only for receipts. Their failed
     # corrections still go through the usual work-intent landing checks.
-    cutoff = (_denial_root_created_at(context, seeds=parents, parsed=parsed)
-              if merged_chains else None)
+    linked_denials = merged_chains and bool(parents)
     merged_chains = merged_chains and _is_new_root_request(
         context, seeds=parents, bound=bound, pr=pr, parsed=parsed)
     denied = {}
-    if (merged_chains or cutoff) and target[0]:
+    if (merged_chains or linked_denials) and target[0]:
         issue = context.get('issue', context.get('issue_number'))
         *_, denied = _receipt_verdicts(conn, _authority_rows(
             parsed, pr=pr, issue=issue if type(issue) is int and issue > 0 else None,
             links=linked))
-        if cutoff:
-            # No lookup for a receipt first denied after the root. Admission
-            # checks every version against the last merge, even on a retry.
+        if linked_denials and denied:
+            # Walk to the root only when a denial exists. No lookup for a
+            # receipt first denied after the root. Admission checks every
+            # version against the last merge, even on a retry.
+            cutoff = _denial_root_created_at(context, seeds=parents, parsed=parsed)
             denied = {node: times for node, times in denied.items()
-                      if any(at is not None and at < cutoff for at in times)}
+                      if cutoff and any(at is not None and at < cutoff for at in times)}
     if not denied and not _landed_prefetch_needed(
             conn, parsed, task_id=task_id, pr=pr, seeds=seeds, bound=bound, target=target,
             target_ids=target_ids, merged_chains=merged_chains, approved_prs=approved_prs):
