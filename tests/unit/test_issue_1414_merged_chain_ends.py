@@ -1,6 +1,7 @@
 """#1414 — a task chain that ended in merged PRs does not block a new root.
 
-One test per failure case of design v2, numbered as in the design.
+One test per failure case of design v2, numbered as in the design. Cases 17-24
+are rule 5: an owner denial on a finished task of such a chain ends with it.
 """
 # ruff: noqa: F811  # Imported pytest fixtures
 import json
@@ -14,6 +15,7 @@ from agent_crew import lineage_human_gate as gate
 from tests.unit.test_issue_1081cr_lineage_admission import RCA, denied, q  # noqa: F401
 from tests.unit.test_issue_1092_landed_lineage import ATHENA_REPO as REPO
 from tests.unit.test_issue_1092_landed_lineage import _athena_task
+from tests.unit.test_issue_1194_lineage_read_once import _append_receipt_state
 from tests.unit.test_issue_1194_lock_hold_r2 import trace  # noqa: F401
 from tests.unit.test_issue_1290_retire_closed_lineage import _closed_unmerged, _mock_closure
 from tests.unit.test_issue_1484_landed_lineage import _row
@@ -316,4 +318,224 @@ def test_switch_is_read_at_each_enqueue(q, gh, monkeypatch):
     denied(q, _root(), UNRESOLVED)
     assert gh.calls == []
     monkeypatch.delenv('AGENT_CREW_MERGED_CHAIN_ENDS')
+    assert q.enqueue(_root()) == NEW
+
+
+RECEIPT = 'owner_gate:receipt'
+DENIED = {'decision': 'BLOCK', 'runtime_state': 'ACTIVE', 'human_gate_state': '"DENIED"',
+          'authority_source': '{"decision_ids": [], "tier": null}'}
+
+
+def _deny(q, name, at=FAILED_AT, **fields):
+    """Store the receipt the seeded row ``name`` already points to."""
+    with q._connect() as conn:
+        columns = [r['name'] for r in conn.execute('PRAGMA table_info(authorization_receipts)')
+                   if r['name'] != 'row_id']
+        values = {**dict.fromkeys(columns, ''), **DENIED, 'receipt_id': f'r-{name}',
+                  'seq': 1, 'task_id': name, 'issued_at': _iso(at) if at else '',
+                  'receipt_json': '{}', 'recorded_at': 1.0, **fields}
+        conn.execute(
+            f"INSERT INTO authorization_receipts ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' * len(columns))})", [values[c] for c in columns])
+
+
+def _clean(q, pr=10, name='clean', **kw):
+    """A finished implement on ``pr`` without any failed correction."""
+    kw.setdefault('repo', REPO)
+    _row(q, name, 'implement', pr, FAILED_AT - 10, issue=ISSUE, **kw)
+    return name
+
+
+@pytest.mark.parametrize('state', ['"DENIED"', '{"state": "DENIED"}'])
+@pytest.mark.parametrize('failed', [False, True])
+def test_case_17_denied_then_merged_admits(q, gh, failed, state):
+    _deny(q, _chain(q) if failed else _clean(q), human_gate_state=state)
+    gh.prs = {10: _node(10)}
+    assert q.enqueue(_root()) == NEW
+    assert len(gh.calls) == 1
+
+
+def test_case_17_denied_row_reached_only_through_a_shared_pr(q, gh):
+    """The probe also reaches rows of other issues; their PRs are read too."""
+    _clean(q)
+    _row(q, 'elsewhere', 'implement', 10, FAILED_AT, issue=77, repo=REPO)
+    _row(q, 'far', 'implement', 11, FAILED_AT, issue=77, repo=REPO)
+    _deny(q, 'far')
+    gh.prs = {10: _node(10), 11: _node(11)}
+    assert q.enqueue(_root()) == NEW
+    assert len(gh.calls) == 1
+
+
+@pytest.mark.parametrize('remote,admitted', [
+    (f'git@github.com:{REPO}', True), (f'https://github.com/{REPO}.git', True),
+    ('git@github.com:other/repo', False), (f'git@example.com:{REPO}', False)])
+def test_case_17_repo_stored_as_git_remote(q, gh, remote, admitted):
+    """Rows until 2026-10-08 hold the repo as a remote; only the same repo ends."""
+    _deny(q, _clean(q, repo=remote))
+    gh.prs = {10: _node(10)}
+    if admitted:
+        assert q.enqueue(_root()) == NEW
+    else:
+        denied(q, _root(), RECEIPT)
+
+
+@pytest.mark.parametrize('ours,theirs', [
+    (REPO, f'git@github.com:{REPO}'), (f'git@github.com:{REPO}', REPO)])
+def test_active_row_on_the_pr_holds_under_either_repo_spelling(q, gh, ours, theirs):
+    _deny(q, _clean(q, repo=ours))
+    _row(q, 'busy', 'implement', 10, FAILED_AT, issue=77, repo=theirs, status='in_progress')
+    gh.prs = {10: _node(10)}
+    denied(q, _root(), RECEIPT)
+
+
+@pytest.mark.parametrize('denied_at', [MERGED_AT, MERGED_AT + 1])
+@pytest.mark.parametrize('failed', [False, True])
+def test_case_18_denied_not_before_last_merge_holds(q, gh, failed, denied_at):
+    _deny(q, _chain(q) if failed else _clean(q), denied_at)
+    gh.prs = {10: _node(10)}
+    denied(q, _root(), RECEIPT)
+
+
+def test_case_19_denied_chain_without_pr_holds(q, gh):
+    _deny(q, _clean(q, None))
+    denied(q, _root(), RECEIPT)
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize('state', ['OPEN', 'CLOSED'])
+def test_case_20_denied_chain_with_unmerged_pr_holds(q, gh, state):
+    _deny(q, _clean(q))
+    _row(q, 'next', 'implement', 11, FAILED_AT, issue=ISSUE, repo=REPO, prev_task_id='clean')
+    gh.prs = {10: _node(10), 11: _node(11, state)}
+    denied(q, _root(), RECEIPT)
+
+
+OTHER_HOLDS = [
+    {'human_gate_state': '"PENDING"'},
+    {'human_gate_state': '{"state": "PENDING"}'},
+    {'runtime_state': 'HOLD'},
+    {'runtime_state': 'STOP'},
+    {'runtime_state': 'PARK'},
+    {'human_gate_state': '{"state": "DENIED", "state": "DENIED"}'},
+    {'human_gate_state': '{"state": "DENIED", "extra": 1}'},
+    {'decision': 'HUMAN_GATE'},
+]
+
+
+@pytest.mark.parametrize('fields', [*OTHER_HOLDS, {'human_gate_state': 'not json'}])
+def test_case_21_any_other_hold_on_a_merged_chain_holds(q, gh, fields):
+    _deny(q, _clean(q), **fields)
+    gh.prs = {10: _node(10)}
+    denied(q, _root(), RECEIPT)
+
+
+@pytest.mark.parametrize('fields', OTHER_HOLDS)
+@pytest.mark.parametrize('denial_first', [True, False])
+def test_case_21_another_version_of_the_receipt_holds(q, gh, fields, denial_first):
+    _deny(q, _clean(q), **({} if denial_first else fields))
+    with q._connect() as conn:
+        _append_receipt_state(conn, 'clean', **{**DENIED, **({} if not denial_first else fields)})
+    gh.prs = {10: _node(10)}
+    denied(q, _root(), RECEIPT)
+
+
+@pytest.mark.parametrize('status', ['needs_human', 'blocked', 'pending', 'in_progress'])
+def test_case_21_denial_on_an_open_row_holds(q, gh, status):
+    _deny(q, _clean(q, status=status))
+    gh.prs = {10: _node(10)}
+    denied(q, _root(), RECEIPT)
+
+
+def test_case_22_fix_and_extra_round_keep_the_hold(q, gh):
+    _deny(q, _clean(q))
+    _chain(q, 20, 'own')
+    gh.prs = {10: _node(10), 20: _node(20)}
+    denied(q, _root('fix', prev_task_id='own-review', pr_number=20, fix_round=1), RECEIPT)
+    denied(q, _root('extra', prev_task_id='own-review', pr_number=20,
+                    technical_extra_round={'failure_rca': RCA}), RECEIPT)
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize('kind', ['review', 'test'])
+def test_case_22_review_and_test_rows_unchanged(q, gh, kind):
+    _deny(q, _clean(q))
+    gh.prs = {10: _node(10)}
+    name = f'new-{kind}'
+    assert q.enqueue(_athena_task(name, kind, issue=ISSUE, pr_number=30, reviewed_sha=SHA)) == name
+    assert gh.calls == []
+
+
+def test_case_23_switch_off_holds(q, gh, monkeypatch):
+    _deny(q, _clean(q))
+    gh.prs = {10: _node(10)}
+    monkeypatch.setenv('AGENT_CREW_MERGED_CHAIN_ENDS', '0')
+    denied(q, _root(), RECEIPT)
+    assert gh.calls == []
+    monkeypatch.delenv('AGENT_CREW_MERGED_CHAIN_ENDS')
+    assert q.enqueue(_root()) == NEW
+
+
+@pytest.mark.parametrize('reply', [
+    lambda args: _raise(subprocess.TimeoutExpired(args, 10)),
+    lambda args: subprocess.CompletedProcess(args, 1, '', 'HTTP 502'),
+])
+def test_case_23_failed_pr_read_holds(q, gh, reply):
+    _deny(q, _clean(q))
+    gh.reply = reply
+    denied(q, _root(), RECEIPT)
+    assert len(gh.calls) == 1
+
+
+@pytest.mark.parametrize('source', [
+    '{"decision_ids": ["D-7"], "tier": null}',
+    '', 'not json', 'null', '[]', '{}', '{"decision_ids": null}',
+    '{"decision_ids": ["D-7"], "decision_ids": []}',
+])
+@pytest.mark.parametrize('state', ['MERGED', 'OPEN'])
+def test_case_24_named_decision_or_unreadable_source_holds(q, gh, source, state):
+    _deny(q, _clean(q), authority_source=source)
+    gh.prs = {10: _node(10, state)}
+    denied(q, _root(), RECEIPT)
+
+
+@pytest.mark.parametrize('issued_at', ['', 'yesterday', '2026-10-05T09:56:57', '1790000000'])
+def test_unreadable_issue_time_holds(q, gh, issued_at):
+    _deny(q, _clean(q), issued_at=issued_at)
+    gh.prs = {10: _node(10)}
+    denied(q, _root(), RECEIPT)
+
+
+@pytest.mark.parametrize('second_at,admitted', [(MERGED_AT - 1, True), (MERGED_AT + 1, False)])
+@pytest.mark.parametrize('same_row', [True, False])
+def test_two_denials_both_have_to_pass(q, gh, second_at, admitted, same_row):
+    _deny(q, _clean(q))
+    if same_row:
+        with q._connect() as conn:
+            _append_receipt_state(conn, 'clean', issued_at=_iso(second_at))
+    else:
+        _row(q, 'second', 'test', 10, FAILED_AT, issue=ISSUE, repo=REPO, prev_task_id='clean')
+        _deny(q, 'second', second_at)
+    gh.prs = {10: _node(10)}
+    if admitted:
+        assert q.enqueue(_root()) == NEW
+    else:
+        denied(q, _root(), RECEIPT)
+
+
+def test_denial_committed_after_the_read_is_judged_on_the_read_facts(q, gh, monkeypatch):
+    """The locked recheck sees the new denial, but never asks GitHub again."""
+    _deny(q, _clean(q))
+    _clean(q, 11, 'late')
+    gh.prs = {10: _node(10), 11: _node(11)}
+    real = github.merged_pr_times
+
+    def read_then_deny(*args, **kwargs):
+        found = real(*args, **kwargs)
+        _deny(q, 'late')
+        return found
+
+    monkeypatch.setattr(github, 'merged_pr_times', read_then_deny)
+    denied(q, _root(), RECEIPT)
+    assert len(gh.calls) == 1
+    monkeypatch.setattr(github, 'merged_pr_times', real)
     assert q.enqueue(_root()) == NEW
