@@ -131,7 +131,10 @@ from agent_crew.role_mapping import (
     provider_task_types, role_policy, role_policy_refusal,
 )
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
+from agent_crew.script_test_selection import unreadable_test_command as _unreadable_test_command
 from agent_crew.testing_policy import (
+    STATE_SCOPE_FILE as _STATE_SCOPE_FILE,
+    _base as _state_base,
     effective_scope as _effective_scope,
     load_scope as _load_test_scope,
     scope_fingerprint as _scope_fingerprint,
@@ -318,11 +321,18 @@ COORDINATOR_NOTICE_CLASS: dict[str, str] = {
     "dispatcher_idle_timeout": "actionable",
     "dispatcher_timeout": "actionable",
     "cascade_enqueue_locked_review": "actionable",
+    "test_command_unreadable": "actionable",
     "lineage_end": "lineage_end",
     "pool_hold_parked": "state",
     "chatgpt_review_reposted": "state",
     "superseded_by_union": "state",
 }
+
+
+#: #1329: this notice is about state.json, so it has no task row. Its lease key
+#: is this fixed id plus the hash of the command.
+TEST_COMMAND_NOTICE_ID = "config:test_command"
+TEST_COMMAND_NOTICE = "test_command_unreadable"
 
 
 def _notice_actionable_only() -> bool:
@@ -408,6 +418,8 @@ def _coordinator_notice_fix_hint(
         return "enqueue missing successor once queue lock clears"
     if notice_kind == "no_pr_for_review_exhausted":
         return "push branch, open PR, and enqueue review with pr_number"
+    if notice_kind == TEST_COMMAND_NOTICE:
+        return "remove or replace that word in test_command in state.json"
     if notice_kind == "malformed_stored_row":
         return "inspect quarantined task row and repair or cancel"
 
@@ -488,8 +500,11 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         intent = (queue.get_work_intent(task_id[len("work-intent:"):])
                   if not quarantine_field and kind.startswith("work_intent")
                   and task_id.startswith("work-intent:") else None)
-        task = None if quarantine_field or intent is not None else queue.get_task(task_id)
-        if task is None and intent is None and not quarantine_field:
+        config_notice = (task_id == TEST_COMMAND_NOTICE_ID
+                         and kind.startswith(TEST_COMMAND_NOTICE + ":"))
+        task = (None if quarantine_field or intent is not None or config_notice
+                else queue.get_task(task_id))
+        if task is None and intent is None and not quarantine_field and not config_notice:
             return
         ctx = task.context if task is not None and isinstance(task.context, dict) else {}
         # Internal lease keys distinguish outcomes. The external kind is a
@@ -500,6 +515,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
         elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
             notice_kind = _notice_policy.MERGE_RECHECK_FAILED
+        elif config_notice:
+            notice_kind = TEST_COMMAND_NOTICE
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
@@ -5195,6 +5212,46 @@ def create_app(
         role = _TYPE_TO_ROLE.get(task_type)
         return pane_map.get(role) if role else None
 
+    _test_command_seen: list = [None]
+
+    def _check_test_command() -> None:
+        """#1329: a test_command that selection cannot read runs the full suite
+        on every row. Say so once per command. Files are parsed only when changed."""
+        if not state_path:
+            return
+        project_name = _server_identity()["project"]
+
+        def _stamp(path: str):
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        stamp = (_stamp(state_path),
+                 _stamp(os.path.join(_state_base(), project_name, _STATE_SCOPE_FILE)))
+        if stamp == _test_command_seen[0]:
+            return
+        try:
+            with open(state_path) as file:
+                refused = _unreadable_test_command(json.load(file), project_name)
+        except (OSError, ValueError) as exc:
+            # Bad content stays bad until the file changes; a failed read may not.
+            if not isinstance(exc, OSError) and not isinstance(exc.__cause__, OSError):
+                _test_command_seen[0] = stamp
+            return
+        if refused:
+            command, word = refused
+            kind = f"{TEST_COMMAND_NOTICE}:{hashlib.sha256(command.encode()).hexdigest()}"
+            _coordinator_notice(
+                TEST_COMMAND_NOTICE_ID, kind,
+                f"project={project_name} test selection cannot read {word!r} in "
+                "test_command; every test row runs the full suite")
+            # No stored claim (tasks DB locked): try again on the next tick.
+            if q().coordinator_notice_detail(TEST_COMMAND_NOTICE_ID, kind) is None:
+                return
+        _test_command_seen[0] = stamp
+
     def _watchdog_tick(now: float) -> dict:
         """One pass of the heartbeat watchdog. Returns a summary of actions for
         observability and tests:
@@ -5222,6 +5279,10 @@ def create_app(
                 _coordinator_notice(notice_task_id, notice_kind, "delivery retry")
         except Exception:
             logger.exception("watchdog: coordinator notice retry failed")
+        try:
+            _check_test_command()
+        except Exception:
+            logger.exception("watchdog: test_command check failed")
         # #499 r0 HIGH: claude_cloud dispatches have no pane and are
         # otherwise invisible to this pane-oriented watchdog (every check
         # below resolves a pane per row and skips rows with none) — without
