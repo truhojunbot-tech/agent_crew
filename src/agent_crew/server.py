@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from agent_crew import instructions
 from agent_crew.cea.input_providers.budget import QuotaBudgetProvider
 from agent_crew.port_validation import require_project_port
+from agent_crew.refusal_log import RefusalLog
 from agent_crew import claude_transcript as _claude_transcript
 from agent_crew.anomaly import check_wrong_repo
 from agent_crew import context_pack as _cpack
@@ -118,6 +119,7 @@ from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
 from agent_crew import pool_signal as _pool_signal
 from agent_crew import notice_policy as _notice_policy
+from agent_crew import post_review as _post_review
 from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
@@ -131,7 +133,10 @@ from agent_crew.role_mapping import (
     provider_task_types, role_policy, role_policy_refusal,
 )
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
+from agent_crew.script_test_selection import unreadable_test_command as _unreadable_test_command
 from agent_crew.testing_policy import (
+    STATE_SCOPE_FILE as _STATE_SCOPE_FILE,
+    _base as _state_base,
     effective_scope as _effective_scope,
     load_scope as _load_test_scope,
     scope_fingerprint as _scope_fingerprint,
@@ -318,11 +323,21 @@ COORDINATOR_NOTICE_CLASS: dict[str, str] = {
     "dispatcher_idle_timeout": "actionable",
     "dispatcher_timeout": "actionable",
     "cascade_enqueue_locked_review": "actionable",
+    "test_command_unreadable": "actionable",
     "lineage_end": "lineage_end",
     "pool_hold_parked": "state",
     "chatgpt_review_reposted": "state",
     "superseded_by_union": "state",
+    "awaiting_batch_overdue": "actionable",
+    "batch_switch_pending": "actionable",
+    "union_coverage_lost": "actionable",
 }
+
+
+#: #1329: this notice is about state.json, so it has no task row. Its lease key
+#: is this fixed id plus the hash of the command.
+TEST_COMMAND_NOTICE_ID = "config:test_command"
+TEST_COMMAND_NOTICE = "test_command_unreadable"
 
 
 def _notice_actionable_only() -> bool:
@@ -408,6 +423,14 @@ def _coordinator_notice_fix_hint(
         return "enqueue missing successor once queue lock clears"
     if notice_kind == "no_pr_for_review_exhausted":
         return "push branch, open PR, and enqueue review with pr_number"
+    if notice_kind == TEST_COMMAND_NOTICE:
+        return "remove or replace that word in test_command in state.json"
+    if notice_kind == "awaiting_batch_overdue":
+        return "land these PRs in a batch or enqueue a test row by hand"
+    if notice_kind == "batch_switch_pending":
+        return "cancel the rows the batch will cover or let them run"
+    if notice_kind == "union_coverage_lost":
+        return "enqueue a test row for each PR or a new union test"
     if notice_kind == "malformed_stored_row":
         return "inspect quarantined task row and repair or cancel"
 
@@ -488,8 +511,11 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         intent = (queue.get_work_intent(task_id[len("work-intent:"):])
                   if not quarantine_field and kind.startswith("work_intent")
                   and task_id.startswith("work-intent:") else None)
-        task = None if quarantine_field or intent is not None else queue.get_task(task_id)
-        if task is None and intent is None and not quarantine_field:
+        config_notice = (task_id == TEST_COMMAND_NOTICE_ID
+                         and kind.startswith(TEST_COMMAND_NOTICE + ":"))
+        task = (None if quarantine_field or intent is not None or config_notice
+                else queue.get_task(task_id))
+        if task is None and intent is None and not quarantine_field and not config_notice:
             return
         ctx = task.context if task is not None and isinstance(task.context, dict) else {}
         # Internal lease keys distinguish outcomes. The external kind is a
@@ -500,6 +526,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
             notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
         elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
             notice_kind = _notice_policy.MERGE_RECHECK_FAILED
+        elif config_notice:
+            notice_kind = TEST_COMMAND_NOTICE
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
@@ -515,7 +543,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                     detail = (_lineage_end_task_detail(queue, task)
                               + " refusal_reason=fix_rounds_exhausted")
         lineage_end = notice_kind == "lineage_end" or notice_kind.startswith("lineage_end:")
-        detail_limit = 800 if lineage_end else 300
+        detail_limit = (800 if lineage_end else
+                        _post_review.LIST_LIMIT if notice_kind in _post_review.LIST_KINDS else 300)
         safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:detail_limit]
         notice_class, state_reason = _classify_coordinator_notice(
             queue, task, notice_kind, lineage_end=lineage_end)
@@ -3665,6 +3694,46 @@ async def _memory_ingest_loop(
         await sleep_fn(idle_interval)
 
 
+class _CrewApp(FastAPI):
+    """Observe the wire response outside Starlette's error and validation handlers."""
+
+    def __init__(self, db_path: str, **kwargs):
+        super().__init__(**kwargs)
+        self._refusals = RefusalLog(db_path)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"] not in ("/tasks", "/work-intents/admit")
+                or os.getenv("AGENT_CREW_REFUSAL_LOG") == "0"):
+            return await super().__call__(scope, receive, send)
+
+        # Keep references to the wire chunks. Only a refusal needs a second decode.
+        request, response = [], []
+        status = None
+
+        async def observe_request():
+            message = await receive()
+            if message["type"] == "http.request":
+                request.append(message.get("body", b""))
+            return message
+
+        async def observe_response(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and status != 201:
+                response.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    try:
+                        await asyncio.to_thread(self._refusals.record, scope["path"], status,
+                                                request, response)
+                    except Exception as exc:
+                        logger.warning("could not write admission refusal log (%s)", type(exc).__name__)
+            await send(message)
+
+        await super().__call__(scope, observe_request, observe_response)
+
+
 def create_app(
     db_path: str,
     pane_map: Optional[dict] = None,
@@ -4256,7 +4325,7 @@ def create_app(
             if _ranked_memory is not None:
                 await asyncio.to_thread(_ranked_memory.close)
 
-    app = FastAPI(lifespan=lifespan)
+    app = _CrewApp(db_path, lifespan=lifespan)
 
     try:
         slow_request_ms = max(0.0, float(os.getenv("AGENT_CREW_SLOW_REQUEST_MS", "2000")))
@@ -5195,6 +5264,48 @@ def create_app(
         role = _TYPE_TO_ROLE.get(task_type)
         return pane_map.get(role) if role else None
 
+    _test_command_seen: list = [None]
+
+    def _check_test_command() -> None:
+        """#1329: a test_command that selection cannot read runs the full suite
+        on every row. Say so once per command. Files are parsed only when changed."""
+        if not state_path:
+            return
+        project_name = _server_identity()["project"]
+
+        def _stamp(path: str):
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        stamp = (_stamp(state_path),
+                 _stamp(os.path.join(_state_base(), project_name, _STATE_SCOPE_FILE)))
+        if stamp == _test_command_seen[0]:
+            return
+        try:
+            with open(state_path) as file:
+                refused = _unreadable_test_command(json.load(file), project_name)
+        except (OSError, ValueError) as exc:
+            # Bad content stays bad until the file changes; a failed read may not.
+            if not isinstance(exc, OSError) and not isinstance(exc.__cause__, OSError):
+                _test_command_seen[0] = stamp
+            return
+        if refused:
+            command, word = refused
+            kind = f"{TEST_COMMAND_NOTICE}:{hashlib.sha256(command.encode()).hexdigest()}"
+            _coordinator_notice(
+                TEST_COMMAND_NOTICE_ID, kind,
+                f"project={project_name} test selection cannot read {word!r} in "
+                "test_command; every test row runs the full suite")
+            # No stored claim (tasks DB locked): try again on the next tick.
+            if q().coordinator_notice_detail(TEST_COMMAND_NOTICE_ID, kind) is None:
+                return
+        _test_command_seen[0] = stamp
+
+    post_review_state: dict = {}
+
     def _watchdog_tick(now: float) -> dict:
         """One pass of the heartbeat watchdog. Returns a summary of actions for
         observability and tests:
@@ -5222,6 +5333,15 @@ def create_app(
                 _coordinator_notice(notice_task_id, notice_kind, "delivery retry")
         except Exception:
             logger.exception("watchdog: coordinator notice retry failed")
+        try:
+            _check_test_command()
+        except Exception:
+            logger.exception("watchdog: test_command check failed")
+        try:
+            _post_review.tick(q(), project or q().queue_project, _coordinator_notice,
+                              now=now, state=post_review_state)
+        except Exception:
+            logger.exception("watchdog: post-review test notices failed")
         # #499 r0 HIGH: claude_cloud dispatches have no pane and are
         # otherwise invisible to this pane-oriented watchdog (every check
         # below resolves a pane per row and skips rows with none) — without

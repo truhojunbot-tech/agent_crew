@@ -12,10 +12,11 @@ import pytest
 
 from agent_crew import github
 from agent_crew import lineage_human_gate as gate
+from agent_crew.pipeline import auto_enqueue_fix
 from tests.unit.test_issue_1081cr_lineage_admission import RCA, denied, q  # noqa: F401
 from tests.unit.test_issue_1092_landed_lineage import ATHENA_REPO as REPO
-from tests.unit.test_issue_1092_landed_lineage import _athena_task
-from tests.unit.test_issue_1194_lineage_read_once import _append_receipt_state
+from tests.unit.test_issue_1092_landed_lineage import _athena_task, _complete
+from tests.unit.test_issue_1194_lineage_read_once import _append_receipt_state, canary
 from tests.unit.test_issue_1194_lock_hold_r2 import trace  # noqa: F401
 from tests.unit.test_issue_1290_retire_closed_lineage import _closed_unmerged, _mock_closure
 from tests.unit.test_issue_1484_landed_lineage import _row
@@ -539,3 +540,158 @@ def test_denial_committed_after_the_read_is_judged_on_the_read_facts(q, gh, monk
     assert len(gh.calls) == 1
     monkeypatch.setattr(github, 'merged_pr_times', real)
     assert q.enqueue(_root()) == NEW
+
+
+# c8225697671: follow the admitted root into its own review and fix rounds.
+@pytest.fixture
+def reviewed(q, gh):
+    """Shared exhaustion triggers the owner probe. PR 10 reaches two other issues."""
+    _chain(q)
+    for issue, pr, kind in [(77, 11, 'implement'), (78, 12, 'review')]:
+        _row(q, f'bridge-{issue}', 'implement', 10, FAILED_AT, issue=issue)
+        name = f'denied-{pr}'
+        _row(q, name, kind, pr, FAILED_AT, issue=issue)
+        _deny(q, name)
+    gh.prs = {n: _node(n) for n in (10, 11, 12)}
+    assert q.enqueue(_root(fix_round_grant=2)) == NEW
+    _complete(q, NEW, pr_number=30)
+    q.enqueue(_athena_task('review', 'review', issue=ISSUE, pr_number=30,
+                           prev_task_id=NEW, reviewed_sha=SHA, fix_round_grant=2))
+    _complete(q, 'review', pr_number=30, verdict='request_changes')
+    gh.calls.clear()
+    with q._connect() as conn:
+        return conn.execute('SELECT created_at FROM tasks WHERE task_id=?', (NEW,)).fetchone()[0]
+
+
+def _fix(parent='review', pr=30, **context):
+    return _root('fix', prev_task_id=parent, pr_number=pr, fix_round=1,
+                 fix_round_grant=2, **context)
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_followup_01_first_fix_admitted_as_round_one(q, gh, reviewed, automatic):
+    if automatic:
+        name = auto_enqueue_fix(q, 'review', repo=REPO, pr_state_fn=lambda _: 'open',
+                                head_sha_fn=lambda _: SHA, suppress_side_effects=True,
+                                coordinator_notify_fn=lambda _: True)
+        assert name
+    else:
+        name = q.enqueue(_fix())
+    ctx = q.get_task(name).context
+    assert ctx['prev_task_id'] == 'review' and ctx['fix_round'] == 1
+    assert len(gh.calls) == 1
+    query, _ = gh.calls[0]
+    assert 'p11:' in query and 'p12:' in query and 'p10:' not in query
+
+
+def test_followup_02_denial_after_admission_holds(q, reviewed):
+    with q._connect() as conn:
+        _append_receipt_state(conn, 'denied-11', issued_at=_iso(reviewed + 1))
+    denied(q, _fix(), RECEIPT)
+
+
+def test_followup_03_named_decision_holds(q, reviewed):
+    with q._connect() as conn:
+        _append_receipt_state(conn, 'denied-12', authority_source='{"decision_ids":["D-7"]}')
+    denied(q, _fix(), RECEIPT)
+
+
+@pytest.mark.parametrize('offset', [0, 1])
+def test_followup_04_merge_not_before_admission_holds(q, gh, reviewed, offset):
+    with q._connect() as conn:
+        conn.execute('UPDATE tasks SET created_at=? WHERE task_id=?', (MERGED_AT + 5, NEW))
+    gh.prs[12] = _node(12, at=MERGED_AT + 5 + offset)
+    denied(q, _fix(), RECEIPT)
+
+
+def test_followup_05_own_limit_still_refuses(q, reviewed):
+    _refuse(q, 'review', reviewed + 1)
+    denied(q, _fix(), 'fix_budget_exhausted')
+
+
+def test_followup_06_other_lineage_on_existing_pr_holds(q, reviewed):
+    # All merges predate this second root, but its PR was already recorded.
+    _row(q, 'prior', 'implement', 40, FAILED_AT, issue=ISSUE)
+    _row(q, 'other', 'implement', 40, reviewed + 2, issue=ISSUE)
+    _row(q, 'other-review', 'review', 40, reviewed + 3, issue=ISSUE,
+         prev_task_id='other', verdict='request_changes')
+    denied(q, _fix('other-review', 40), RECEIPT)
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_followup_07_unreadable_or_incomplete_merge_facts_hold(q, gh, reviewed, missing):
+    if missing:
+        del gh.prs[12]
+    else:
+        gh.reply = lambda args: subprocess.CompletedProcess(args, 1, '', 'HTTP 502')
+    denied(q, _fix(), RECEIPT)
+    assert len(gh.calls) == 1
+
+
+def test_followup_08_second_fix_review_and_test_admitted(q, reviewed, monkeypatch):
+    monkeypatch.setenv('AGENT_CREW_REVIEW_FIX_MAX_ROUNDS', '2')
+    assert q.enqueue(_fix()) == 'fix'
+    _complete(q, 'fix', pr_number=30)
+    assert q.enqueue(_athena_task('review2', 'review', issue=ISSUE, pr_number=30,
+                                 prev_task_id='fix', fix_round_grant=2, reviewed_sha='b' * 40)) == 'review2'
+    _complete(q, 'review2', pr_number=30, verdict='request_changes')
+    assert q.enqueue(_root('fix2', prev_task_id='review2', lineage_root_task_id=NEW,
+                           pr_number=30, fix_round_grant=2, fix_round=2)) == 'fix2'
+    _complete(q, 'fix2', pr_number=30)
+    assert q.enqueue(_athena_task('test', 'test', issue=ISSUE, pr_number=30,
+                                 prev_task_id='fix2', reviewed_sha='c' * 40)) == 'test'
+
+
+@pytest.mark.parametrize('hold', ['HOLD', 'STOP', 'PARK', 'PENDING', 'unreadable', 'canary'])
+def test_followup_09_other_hold_still_blocks_fix(q, reviewed, hold):
+    reason = RECEIPT
+    if hold == 'canary':
+        with q._connect() as conn:
+            canary(conn, 'bridge-77')
+        reason = 'owner_gate:canary_HELD'
+    elif hold == 'unreadable':
+        _deny(q, 'bridge-77', human_gate_state='not json')
+        reason = 'owner_gate:receipt_corrupt'
+    elif hold == 'PENDING':
+        _deny(q, 'bridge-77', human_gate_state='"PENDING"')
+    else:
+        _deny(q, 'bridge-77', runtime_state=hold, human_gate_state='"APPROVED"')
+    denied(q, _fix(), reason)
+
+
+def test_followup_10_parents_with_different_roots_hold(q, reviewed):
+    _row(q, 'other', 'implement', 40, reviewed + 2, issue=ISSUE)
+    denied(q, _fix(parent_task_id='other'), RECEIPT)
+
+
+def test_followup_switch_off_keeps_denials(q, gh, reviewed, monkeypatch):
+    monkeypatch.setenv('AGENT_CREW_MERGED_CHAIN_ENDS', '0')
+    denied(q, _fix(), RECEIPT)
+    assert gh.calls == []
+
+
+@pytest.mark.parametrize('change', [
+    {'technical_extra_round': {'grant_kind': 'technical_extra_round'}},
+    {'repo': 'someone/else'},
+    {'parent_task_id': 'missing'},
+    {'prev_task_id': 'review'},
+])
+def test_followup_invalid_root_or_ancestry_holds(q, reviewed, change):
+    with q._connect() as conn:
+        conn.execute('UPDATE tasks SET context=json_patch(context, ?) WHERE task_id=?',
+                     (json.dumps(change), NEW))
+    denied(q, _fix())
+
+
+def test_followup_rechecks_root_time_without_second_lookup(q, gh, reviewed, monkeypatch):
+    real = github.merged_pr_times
+
+    def read_then_change(*args, **kwargs):
+        found = real(*args, **kwargs)
+        with q._connect() as conn:
+            conn.execute('UPDATE tasks SET created_at=0 WHERE task_id=?', (NEW,))
+        return found
+
+    monkeypatch.setattr(github, 'merged_pr_times', read_then_change)
+    denied(q, _fix(), RECEIPT)
+    assert len(gh.calls) == 1

@@ -42,8 +42,8 @@ from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
 from agent_crew import notice_policy, pool_signal
 from agent_crew.lineage_human_gate import (
-    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route, design_route_binding,
-    model_escalation_refusal, task_failure_rca,
+    DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route,
+    check_tier3_round, design_route_binding, model_escalation_refusal, task_failure_rca,
     _LINK_KEYS as _LINEAGE_LINK_KEYS,
 )
 from agent_crew.context_identity import CONTEXT_SCHEMA_VERSION
@@ -3468,6 +3468,7 @@ class TaskQueue:
                 or not (tier3 or "design_reconciliation" in extra or "replaces_task_id" in extra)):
             return False
         if tier3:
+            check_tier3_round(task.task_id, context)
             # Inheritance and the enqueue cascade replace these fields. An
             # explicit refusal on the submitted row must survive both steps.
             submitted = task.context or {}
@@ -3548,6 +3549,13 @@ class TaskQueue:
             return None
         intent = intent_for_task(task, context=context, queue_identity=scope)
         try:
+            if "tier3_decision_id" in context and intent.identity.capability_id == "lineage_design_round":
+                # Only the companion decision uses the tier capability. Keep
+                # the receipt and the design decision scoped to the row.
+                identity = replace(intent.identity, capability_id="lineage_tier3_round")
+                return reader.current(intent, decision_intents={
+                    context["tier3_decision_id"]: replace(intent, identity=identity),
+                })
             return reader.current(intent)
         except Exception:
             return None
@@ -3625,6 +3633,7 @@ class TaskQueue:
                      or _normalize_pr_number(context.get("pr_number")))
         original_root = context.get("lineage_root_task_id")
         inherited_roots = declared_supersession_roots(parsed or [], task.description, context)
+        receipt_reads = {}
         # #1092: a fallback reuses only previously fetched PR evidence.
         if allow_pr_state_lookup and parsed:
             if design_prs is None:
@@ -3633,7 +3642,8 @@ class TaskQueue:
             pr_states = read_landed_pr_states(
                 conn, parsed, project=scope, context=context,
                 task_id=task.task_id, pr=pr_number, work_intent=work_intent,
-                inherited_roots=inherited_roots, pr_states=pr_states)
+                inherited_roots=inherited_roots, pr_states=pr_states,
+                receipt_reads=receipt_reads)
         # A declared supersession reaches the lineage it names; the RCA behind
         # it is judged by admit_superseding_root after the lineage gate, so a
         # dangling explicit edge is refused as such first (#1216).
@@ -3657,7 +3667,8 @@ class TaskQueue:
                 comment_records=comment_records,
                 verify_execute_start=_cea_store.consumed_by_execute_start,
                 current_pr_head=current_pr_head, admitted_receipt=receipt,
-                branch=task.branch, rebuild_facts=rebuild_facts, verified_snapshot=preview)
+                branch=task.branch, rebuild_facts=rebuild_facts, verified_snapshot=preview,
+                receipt_reads=receipt_reads)
 
         def dry_run(candidate):
             # The gate itself judges the hint; nothing is recorded (record=False).
@@ -3690,7 +3701,8 @@ class TaskQueue:
                 admit(candidate, receipt)
                 admit_superseding_root(
                     conn, project=scope, description=task.description,
-                    task_context=candidate, task_id=task.task_id, parsed=parsed, design_prs=design_prs)
+                    task_context=candidate, task_id=task.task_id, parsed=parsed, design_prs=design_prs,
+                    pr_states=pr_states)
             except LineageHumanGateError as refusal:
                 return refusal.reason
             if active_implement_sibling(
@@ -3711,7 +3723,8 @@ class TaskQueue:
         try:
             inherit = admit_superseding_root(
                 conn, project=scope, description=task.description,
-                task_context=context, task_id=task.task_id, parsed=parsed, design_prs=design_prs)
+                task_context=context, task_id=task.task_id, parsed=parsed, design_prs=design_prs,
+                pr_states=pr_states)
         except LineageHumanGateError as exc:
             from agent_crew.next_admissible import attach
             raise attach(exc, conn, project=scope, task_id=task.task_id, context=context,
@@ -5781,7 +5794,8 @@ class TaskQueue:
         the product.
         """
         task.__post_init__()  # Catch context mutations after construction.
-        from agent_crew.union_tests import validate as validate_constituents
+        from agent_crew.union_tests import fill, validate as validate_constituents
+        task, constituents_unread = fill(self, task)
         validate_constituents(self, task, task.context)
         if ingress is not None:
             if provenance is not None:
@@ -5901,6 +5915,9 @@ class TaskQueue:
                 _capacity_predecessor=capacity_predecessor,
                 _successor_provenance=_successor_provenance,
                 _work_intent=_work_intent, _intent_from=_intent_from)
+            if constituents_unread:
+                self.record_exec_event(admitted_id, "constituents_unread",
+                                       pr=task.pr_number or task.context.get("pr_number"))
             # The promotion denominator is natural, admitted project ingress.
             # Cascades/retries, lineage children, and even shadow-admitted
             # project refusals must not count toward that floor.
@@ -11717,8 +11734,67 @@ class TaskQueue:
         finally:
             conn.close()
 
+    def record_post_review_outcome(self, review_task_id: str, event: str, **fields) -> bool:
+        """Record why an approved review gets no test row; False if it already is (#1329).
+
+        ``fields['union_task_id']`` is part of the identity: a second union may
+        cover the review after the first one failed. The check, the STOP gate
+        (as for the row this replaces) and the write share one transaction.
+        Raises on failure, so the caller reports a lost cascade as today.
+        """
+        def _write_once() -> bool:
+            with contextlib.closing(self._connect()) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if self._stop_active_in_txn(
+                            conn, point=_cea_validator.ValidationPoint.ENQUEUE):
+                        raise PausedError(
+                            f"{event} blocked by runtime STOP (task_id={review_task_id})")
+                    known = conn.execute(
+                        "SELECT 1 FROM task_exec_events WHERE task_id=? AND event=? "
+                        "AND json_extract(fields, '$.union_task_id') IS ?",
+                        (review_task_id, event, fields.get("union_task_id"))).fetchone()
+                    if known is None:
+                        self._append_exec_event_on(
+                            conn, review_task_id, event, time.time(), **fields)
+                    conn.commit()
+                    return known is None
+                except Exception:
+                    conn.rollback()
+                    raise
+
+        return retry_on_sqlite_lock(_write_once)
+
+    def list_exec_events(self, event: str, *, without: str = "") -> List[dict]:
+        """Every event of one name, oldest first, through the index on the name.
+
+        ``without`` leaves out tasks that also have an event of that name.
+        """
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT e.task_id, e.at, e.fields FROM task_exec_events e WHERE e.event=? "
+                "AND NOT EXISTS (SELECT 1 FROM task_exec_events c "
+                "WHERE c.task_id=e.task_id AND c.event=?) ORDER BY e.event_id",
+                (event, without)).fetchall()
+        return [{**json.loads(row["fields"] or "{}"), "task_id": row["task_id"], "at": row["at"]}
+                for row in rows]
+
+    def union_test_ids(self) -> List[str]:
+        """Pending, running and passed test rows that declare constituents, newest first."""
+        with contextlib.closing(self._connect()) as conn:
+            return [row[0] for row in conn.execute(
+                "SELECT task_id FROM tasks WHERE task_type='test' "
+                "AND status IN ('pending', 'in_progress', 'completed') AND quarantine_field='' "
+                "AND CASE WHEN json_valid(context) THEN "
+                "json_array_length(context, '$.constituent_prs') END > 0 ORDER BY rowid DESC")]
+
     def has_successor(self, task_id: str) -> bool:
-        """Check direct lineage edges without loading the task table."""
+        """Check direct lineage edges without loading the task table.
+
+        A review whose test is owed to a batch, or covered by a union test that
+        has not failed, is finished too (#1329): a recovery pass must not
+        create the row after all.
+        """
         conn = self._connect()
         try:
             row = conn.execute(
@@ -11727,9 +11803,16 @@ class TaskQueue:
                 "json_extract(context, '$.original_task_id') = ?) LIMIT 1",
                 (task_id, task_id),
             ).fetchone()
-            return row is not None
+            if row is not None:
+                return True
+            outcomes = conn.execute(
+                "SELECT json_extract(fields, '$.union_task_id') FROM task_exec_events "
+                "WHERE task_id=? AND event IN ('awaiting_batch', 'covered_by_union')",
+                (task_id,)).fetchall()
         finally:
             conn.close()
+        from agent_crew.union_tests import is_lost
+        return any(union_id is None or not is_lost(self, union_id) for (union_id,) in outcomes)
 
     @staticmethod
     def _has_live_successor_on(conn, task_id: str) -> bool:
