@@ -5,7 +5,7 @@ from itertools import permutations
 import pytest
 
 from agent_crew import lineage_human_gate as gate
-from tests.unit.test_issue_1081cr_lineage_admission import RCA, denied, q  # noqa: F401
+from tests.unit.test_issue_1081cr_lineage_admission import RCA, bind_intent, denied, q  # noqa: F401
 from tests.unit.test_issue_1092_landed_lineage import _new_root
 from tests.unit.test_issue_1194_lock_hold_r2 import trace  # noqa: F401
 from tests.unit.test_issue_1484_landed_lineage import (
@@ -71,7 +71,8 @@ def _index(q):
     with q._connect() as conn:
         parsed = gate._project_rows(conn, 'agent_crew')
         ids = {r['task_id']: (r, ctx) for r, ctx, *_ in parsed}
-        _, candidates, graph, tainted, _ = gate._build_landed_index(ids, parsed, landing_conn=conn)
+        _, candidates, graph, tainted, _ = gate._build_landed_index(
+            ids, parsed, intents=gate._read_work_intents(conn, 'agent_crew'), landing_conn=conn)
         return candidates, graph, tainted
 
 
@@ -123,15 +124,33 @@ def test_bad_declaration_taints_its_own_root(q, monkeypatch, trace):
 
 
 @pytest.mark.parametrize('order', ['AB', 'BA'])
-def test_mixed_claims_add_no_edges(q, monkeypatch, order):
+@pytest.mark.parametrize('prs', [[], [1354], [1353, 1354]], ids=['roots', 'partial', 'both'])
+@pytest.mark.parametrize('taint', ['stamp', 'intent'])
+def test_mixed_claims_add_no_edges(q, monkeypatch, trace, order, prs, taint):
     _stamp_order(monkeypatch, order)
-    _invalid_prior(q)
-    _row(q, 'clean', 'implement', 1354, 25)
-    declaration = _named('A', 1353)
-    declaration['supersedes'].extend(['clean', 1354])
-    declaration['cap_inherited_from']['root_task_ids'].append('clean')
-    declaration['cap_inherited_from']['pr_numbers'].append(1354)
-    _row(q, 'B', 'implement', 1378, 30, **declaration)
-    _, graph, tainted = _index(q)
-    assert tainted == {'old', 'A'}
+    if taint == 'stamp':
+        _invalid_prior(q)
+    else:
+        _row(q, 'A', 'implement', 1353, 20, issue=1310)
+        _row(q, 'unrelated', 'implement', 999, 21, issue=999)
+        bind_intent(q, 'ambiguous', ['A', 'unrelated'], issue=1310)
+    _row(q, 'clean', 'implement', 1354, 25, issue=1366)
+    _row(q, 'failed-clean', 'review', 1354, 26, issue=1366, prev_task_id='clean',
+         reviewed_sha=R0, verdict='request_changes')
+    declaration = {
+        'supersedes': ['A', 'clean', *prs],
+        'failure_rca': dict(RCA, lineage_root_task_id='clean', evidence_ref='failed-clean'),
+    }
+    with q._connect() as conn:
+        stamp = gate.admit_superseding_root(conn, project='agent_crew', description='d',
+                                            task_context=declaration, task_id='B')
+    assert stamp['cap_inherited_from']['pr_numbers'] == prs
+    _row(q, 'B', 'implement', 1388, 30, issue=1366, **declaration, **stamp)
+    _row(q, 'approve-B', 'review', 1388, 31, issue=1366, prev_task_id='B',
+         reviewed_sha=FINAL, verdict='approve')
+    _landing(monkeypatch, trace)
+    candidates, graph, tainted = _index(q)
+    assert tainted == {'A', 'old' if taint == 'stamp' else 'unrelated'}
+    assert set(candidates) == {'B'}
     assert graph == {}
+    assert denied(q, _new_root(issue=1366), REFUSAL).blocking_task_id == 'failed-clean'

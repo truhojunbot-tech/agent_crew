@@ -3497,7 +3497,8 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
                          and (not raw_prs or set(raw_prs) == declared))
         if valid:
             declared_owners = set()
-            claimed_roots = set()
+            # A stamp may name roots without declaring any or all of their PRs.
+            claimed_roots = set(named)
             for p_num in raw_prs or declared:
                 owners, unresolved = _roots_owning_pr(p_num, my_repo)
                 declared_owners.update(owners)
@@ -3526,13 +3527,6 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
         for prior in priors:
             superseded_by.setdefault(prior, set()).add(my_root)
 
-    # A later stamp can taint an earlier claim. Withhold the whole named
-    # stamp's edges without tainting an otherwise valid replacement (#1537).
-    for successor, named, claimed_roots in pending_named:
-        if claimed_roots.isdisjoint(tainted_roots):
-            for prior in named:
-                superseded_by.setdefault(prior, set()).add(successor)
-
     # Ambiguous work_intent membership (e.g. a resolved root grouped with an
     # unresolved task or an unrelated root) taints those roots.
     for intent in intents:
@@ -3544,6 +3538,13 @@ def _build_landed_index(by_id, parsed, intents=(), *, landing_conn=None):
             tainted_roots.update(r for r in intent_roots if r is not None)
         elif len(intent_roots) > 1:
             tainted_roots.update(intent_roots)
+
+    # A later stamp or ambiguous intent can taint an earlier claim. Withhold
+    # all edges from that stamp without tainting the valid replacement (#1537).
+    for successor, named, claimed_roots in pending_named:
+        if claimed_roots.isdisjoint(tainted_roots):
+            for prior in named:
+                superseded_by.setdefault(prior, set()).add(successor)
 
     # Compute per-root landed candidates.
     candidates = {}
