@@ -4083,6 +4083,33 @@ def _failure_times(conn, rows):
     return times
 
 
+def _denial_root_created_at(context, *, seeds, parsed):
+    """Cutoff for a linked request whose sole ancestor root was new (#1414)."""
+    repo = context.get("repo")
+    if not seeds or not repo or _lineage_links(context)[1]:
+        return None
+    # _parsed_root validates every parent edge, including cycles and self-links.
+    by_id = {row["task_id"]: (row, ctx) for row, ctx, *_ in parsed
+             if ctx.get("repo") == repo}
+    roots = {_parsed_root(by_id, node) for node in seeds}
+    if None in roots or len(roots) != 1:
+        return None
+    root = roots.pop()
+    row, ctx = by_id[root]
+    created = _valid_epoch(row["created_at"])
+    pr, conflict = _checked_row_pr(row, ctx)
+    if (not created or conflict or row["task_type"] != "implement"
+            or "technical_extra_round" in ctx):
+        return None
+    # The result can add a PR to the root. Only prior use precludes a new
+    # root. Treat an unknown or tied creation time as possible prior use.
+    prior = (entry for entry in parsed if entry[0]["task_id"] != root
+             and (_valid_epoch(entry[0]["created_at"]) or 0) <= created)
+    if _is_new_root_request(ctx, seeds=(), bound=(), pr=pr, parsed=prior):
+        return created
+    return None
+
+
 def _merged_chain(root, *, conn, by_id, root_prs, retire_index, merge_scope, target_repo,
                   denied_at=()):
     """``(prs, last_failed_at)`` of ``root``'s chain if merges could end it (#1414).
@@ -4600,15 +4627,25 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                            intent.get('target_issue') or intent.get('issue'))
         if recorded_target == target:
             target_ids.update(intent['task_ids'])
-    seeds = (linked - {task_id}) | set(inherited_roots)
+    parents = linked - {task_id}
+    seeds = parents | set(inherited_roots)
+    # Linked requests can use merge facts only for receipts. Their failed
+    # corrections still go through the usual work-intent landing checks.
+    cutoff = (_denial_root_created_at(context, seeds=parents, parsed=parsed)
+              if merged_chains else None)
     merged_chains = merged_chains and _is_new_root_request(
-        context, seeds=linked - {task_id}, bound=bound, pr=pr, parsed=parsed)
+        context, seeds=parents, bound=bound, pr=pr, parsed=parsed)
     denied = {}
-    if merged_chains and target[0]:
+    if (merged_chains or cutoff) and target[0]:
         issue = context.get('issue', context.get('issue_number'))
         *_, denied = _receipt_verdicts(conn, _authority_rows(
             parsed, pr=pr, issue=issue if type(issue) is int and issue > 0 else None,
             links=linked))
+        if cutoff:
+            # No lookup for a receipt first denied after the root. Admission
+            # checks every version against the last merge, even on a retry.
+            denied = {node: times for node, times in denied.items()
+                      if any(at is not None and at < cutoff for at in times)}
     if not denied and not _landed_prefetch_needed(
             conn, parsed, task_id=task_id, pr=pr, seeds=seeds, bound=bound, target=target,
             target_ids=target_ids, merged_chains=merged_chains, approved_prs=approved_prs):
@@ -4617,7 +4654,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
     merge_scope = {}
     roots_by_id, candidates, superseded_by, tainted_roots, root_prs = _build_landed_index(
         by_id, parsed, intents=intents, landing_conn=conn, merge_scope=merge_scope)
-    if not candidates and not merged_chains and not approved_prs:
+    if not candidates and not merged_chains and not approved_prs and not denied:
         return pr_states
     bound_roots = {roots_by_id.get(node) for node in bound}
     if bound and (None in bound_roots or len(bound_roots) != 1):
@@ -4672,7 +4709,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         blocking.append((row_root, row))
 
     from agent_crew.github import commit_contains, merged_pr_times
-    if merged_chains:
+    if merged_chains or denied:
         denial_index = denied and _root_retirement_index(parsed, roots_by_id, slugs=True)
 
         def chain_of(root, denied_at=()):
@@ -4681,7 +4718,7 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
                 retire_index=denial_index if denied_at else retire_index,
                 merge_scope=merge_scope, target_repo=target[0], denied_at=denied_at)
 
-        chains = {root: chain_of(root) for root, _ in blocking}
+        chains = {root: chain_of(root) for root, _ in blocking} if merged_chains else {}
         ended = [*chains.values(), *(chain_of(roots_by_id.get(node), times)
                                      for node, times in denied.items())]
         numbers = {number for chain in ended if chain for number in chain[0]}
@@ -4690,9 +4727,10 @@ def read_landed_pr_states(conn, parsed, *, project, context, task_id, pr,
         facts = (_MERGED_CHAIN_FACTS, target[0])
         if numbers and facts not in pr_states:
             pr_states[facts] = merged_pr_times(target[0], numbers)
-        merged_at = pr_states.get(facts)
-        blocking = [(root, row) for root, row in blocking
-                    if not _ended_by_merge(chains[root], merged_at)]
+        if merged_chains:
+            merged_at = pr_states.get(facts)
+            blocking = [(root, row) for root, row in blocking
+                        if not _ended_by_merge(chains[root], merged_at)]
     routes = [_landing_checks(
         root, row, conn=conn, by_id=by_id, roots_by_id=roots_by_id, candidates=candidates,
         superseded_by=superseded_by, tainted_roots=tainted_roots,
@@ -5284,8 +5322,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         conn, authority_rows)
     merged_at = (pr_states or {}).get((_MERGED_CHAIN_FACTS, context.get("repo")))
     ended_denials = set()
-    if denied and merged_at and _is_new_root_request(
+    if denied and merged_at and not _is_new_root_request(
             context, seeds=seeds, bound=(), pr=pr, parsed=parsed):
+        # Recompute from this snapshot. A later or absent merge leaves a
+        # missing PR, so _ended_by_merge keeps the entire denial in force.
+        cutoff = _denial_root_created_at(context, seeds=seeds, parsed=parsed)
+        merged_at = {number: at for number, at in merged_at.items()
+                     if cutoff and _valid_epoch(at) and at < cutoff}
+    if denied and merged_at:
         ended_denials = _denials_ended_by_merge(
             conn, parsed, denied, project=project, target_repo=context["repo"],
             merged_at=merged_at)
