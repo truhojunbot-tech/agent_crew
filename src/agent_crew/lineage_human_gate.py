@@ -43,8 +43,8 @@ def _reject_nonstandard_json_constant(constant: str):
     raise ValueError(f"non-standard JSON constant: {constant!r}")
 
 
-def _parse_human_gate_state(raw_json: str):
-    """Parse ``human_gate_state`` JSON strictly, rejecting duplicate object keys."""
+def _strict_json(raw_json: str):
+    """Reject ambiguous keys and nonstandard constants in gate evidence."""
     return json.loads(
         raw_json,
         object_pairs_hook=_reject_duplicate_json_keys,
@@ -1021,14 +1021,36 @@ def _stopped_child_refusal(conn, task_id, ctx, head):
             not isinstance(summary, str)
             or any(not head.startswith(sha.lower()) for sha in _SUMMARY_COMMIT_RE.findall(summary)))
 
-    row = conn.execute("SELECT summary FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+    # submit_result writes these together. The later context patch can be
+    # missing, and the task's error details can change after submission.
+    row = conn.execute(
+        "SELECT t.summary, t.error_info, o.result_json FROM tasks t "
+        "LEFT JOIN cascade_outbox o ON o.parent_task_id=t.task_id WHERE t.task_id=?",
+        (task_id,)).fetchone()
     if row is None:
         return "unproved_failure"
     if other_commit(ctx, row["summary"]):
         return "commit_recorded"
+    for column in ("error_info", "result_json"):
+        if row[column] is None:
+            continue
+        try:
+            fields = _strict_json(row[column])
+        except (TypeError, ValueError, RecursionError):
+            return f"invalid_{column}"
+        if not isinstance(fields, dict):
+            return f"invalid_{column}"
+        if other_commit(fields, fields.get("summary")):
+            return "commit_recorded"
+        if column == "result_json" and fields.get("error_info") is not None:
+            error = fields["error_info"]
+            if not isinstance(error, dict):
+                return "invalid_error_info"
+            if other_commit(error, error.get("summary")):
+                return "commit_recorded"
     for event in conn.execute("SELECT event, fields FROM task_exec_events WHERE task_id=?", (task_id,)):
         try:
-            fields = json.loads(event["fields"])
+            fields = _strict_json(event["fields"])
         except (TypeError, ValueError, RecursionError):
             return "invalid_event_fields"
         if not isinstance(fields, dict):
@@ -2331,6 +2353,17 @@ def check_tier3_round(task_id, context):
         raise LineageHumanGateError(task_id, "tier3_authority:invalid_decision")
 
 
+def _tier3_suffix(fields):
+    """Named replacement is the fallback when no stronger grant is requested."""
+    if "design_reconciliation" in fields:
+        return ["design_round"]
+    if fields["grant_kind"] == "corrective_round":
+        return ["corrective_round"]
+    if fields.get("replacement_kind") == "named_post_spawn":
+        return ["named_replacement"]
+    return []
+
+
 def _check_tier3_route(conn, task_id, context):
     """Match the effective route to the spent decision without refreshing authority."""
     check_tier3_round(task_id, context)
@@ -2352,8 +2385,23 @@ def _check_tier3_route(conn, task_id, context):
     design = context["capability_id"] == "lineage_design_round"
     if design != bool(fields.get("design_decision_id")):
         raise invalid
-    if design and (fields.get("design_policy_hash") != fields["tier3_policy_hash"]
-                   or fields.get("replaces_task_id") != grant.get("replaces_task_id")):
+    if design and fields.get("design_policy_hash") != fields["tier3_policy_hash"]:
+        raise invalid
+    if parts[8:] != _tier3_suffix(fields):
+        raise invalid
+    # Admission stamps both replacement modes on the event. Only a named
+    # replacement also carries the target inside the signed grant.
+    kind = fields.get("replacement_kind")
+    target = fields.get("replaces_task_id")
+    if kind in ("named_post_spawn", "void_predispatch"):
+        if not isinstance(target, str) or not target or context.get("replaces_task_id") != target:
+            raise invalid
+    elif kind is not None or "replaces_task_id" in fields or "replaces_task_id" in context:
+        raise invalid
+    if kind == "named_post_spawn":
+        if grant.get("replaces_task_id") != target:
+            raise invalid
+    elif "replaces_task_id" in grant:
         raise invalid
     reason = _technical_refusal(context, tier3=True)
     if reason:
@@ -4838,7 +4886,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         parsed_gate = None
         if gate_valid:
             try:
-                parsed_gate = _parse_human_gate_state(r["gate_json"])
+                parsed_gate = _strict_json(r["gate_json"])
             except (ValueError, TypeError, RecursionError):
                 gate_valid = False
         live_hold = (
@@ -5498,14 +5546,7 @@ def _signed_round_decision(fields, snapshot, kind):
         if (len(parts) not in (8, 9) or parts[0] != "D-17983-T3"
                 or fields.get("grant_kind") not in ("technical_extra_round", "corrective_round")):
             refuse("invalid_decision")
-        suffix = []
-        if "design_reconciliation" in fields:
-            suffix = ["design_round"]
-        elif fields.get("replacement_kind") == "named_post_spawn":
-            suffix = ["named_replacement"]
-        elif fields["grant_kind"] == "corrective_round":
-            suffix = ["corrective_round"]
-        if parts[8:] != suffix:
+        if parts[8:] != _tier3_suffix(fields):
             refuse("binding_mismatch:grant_kind")
         for key, part in zip(("repo", "issue", "pr_number", "root_task_id", "review_task_id",
                               "reviewed_sha", "admitted_task_id"), parts[1:]):

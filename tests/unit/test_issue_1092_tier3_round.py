@@ -535,27 +535,154 @@ def test_design_preview_recheck_and_dispatch(after_two, tmp_path, monkeypatch):
     assert len(admissions(queue)) == 3
 
 
-def test_design_replaces_stopped_second_round(q, tmp_path, monkeypatch):
-    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: SHA)
+def start_second_round(q, monkeypatch, head=SHA):
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: head)
     exhausted(q)
     q.enqueue(extra("first"))
     review(q, "first", "review2")
     refuse(q, "review2")
-    q.patch_context("review2", {"reviewed_sha": SHA})
+    q.patch_context("review2", {"reviewed_sha": head})
     q.enqueue(extra("second", "review2", "c222"))
-    q.submit_result("second", TaskResult(task_id="second", status="needs_human",
-                                        summary="Stopped for design reconciliation"))
-    request = design("third", "review2", finding="c222")
+
+
+def replace_second_round(tmp_path, monkeypatch, fault=None):
+    if fault == "plain_limit":
+        request = extra("third", "review2", "c222", capability_id=DESIGN_CAP)
+        kind = "named_replacement"
+    elif fault in ("weak_suffix", "corrective"):
+        request = corrective("third", "review2", "c222", capability_id=DESIGN_CAP,
+                             model_escalation={"claude": "claude-fable-5-1"})
+        kind = "named_replacement" if fault == "weak_suffix" else "corrective_round"
+    else:
+        request = design("third", "review2", finding="c222")
+        kind = "design_round"
     request.context["replaces_task_id"] = "second"
     grant = request.context["technical_extra_round"]
-    grant.update(replaces_task_id="second")
+    grant.update(authorizer="alfred", replaces_task_id="second")
     grant["failure_rca"]["evidence_ref"] = "second"
+    reconciliation = ("7671297929",) if kind == "design_round" else ()
     dr = design_id("replace", REPO, "1081", "root", "review2", "222",
-                   "second", "third", "7671297929")
-    signed_request(tmp_path, monkeypatch, request=request, kind="design_round", dr=dr)
+                   "second", "third", *reconciliation)
+    return signed_request(tmp_path, monkeypatch, fault, request=request, kind=kind, dr=dr), dr
+
+
+def test_design_replaces_stopped_second_round(q, tmp_path, monkeypatch):
+    start_second_round(q, monkeypatch)
+    q.submit_result("second", TaskResult(task_id="second", status="needs_human",
+                                        summary="Stopped for design reconciliation"))
+    request, dr = replace_second_round(tmp_path, monkeypatch)
     queue = wired_queue(q)
     assert queue.enqueue(request) == "third"
     (event,) = admissions(queue)[2:]
     assert event["design_decision_id"] == dr
     assert event["tier3_decision_id"].endswith("|design_round")
     assert event["replacement_kind"] == "named_post_spawn"
+
+
+def design_after_second(q, tmp_path, monkeypatch, *, void):
+    start_second_round(q, monkeypatch, head="b" * 40)
+    monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: SHA)
+    review(q, "second", "review3")
+    refuse(q, "review3")
+    q.patch_context("review3", {"reviewed_sha": SHA})
+    if void:
+        # The old decision and reconciliation stay spent even when the slot is restored.
+        old = design("old", "review3", comment=111)
+        path = tmp_path / "old"
+        path.mkdir()
+        signed_request(path, monkeypatch, request=old, kind="design_round",
+                       dr=design_id(REPO, "1081", "root", "review3", "333", "old", "111"))
+        queue = wired_queue(q)
+        assert queue.enqueue(old) == "old"
+        assert queue.force_fail_pending("old", "no_artifact", {"kind": "no_artifact"}) == "implement"
+    request = signed_design(tmp_path, monkeypatch)
+    if void:
+        request.context["replaces_task_id"] = "old"
+    return request, DR
+
+
+def stop_second_round(q, monkeypatch, case):
+    start_second_round(q, monkeypatch)
+    other = "b" * 40
+    q.submit_result("second", TaskResult(
+        task_id="second", status="needs_human", summary="Stopped",
+        commit=other if case in ("submitted", "outbox") else SHA,
+        error_info={"commit": other if case in ("submitted", "outbox_error") else SHA},
+    ))
+    # Isolate each durable copy so one cannot mask a missing check on the other.
+    with q._connect() as conn:
+        if case in ("task_error", "outbox_error", "bad_error"):
+            raw = {"task_error": json.dumps({"commit": other}), "outbox_error": "{}", "bad_error": "{"}
+            conn.execute("UPDATE tasks SET error_info=? WHERE task_id='second'", (raw[case],))
+        elif case in ("bad_outbox", "duplicate_key", "bad_shape"):
+            raw = {"bad_outbox": "{", "duplicate_key": '{"commit":"other","commit":""}',
+                   "bad_shape": '{"error_info":[]}'}
+            conn.execute("UPDATE cascade_outbox SET result_json=? WHERE parent_task_id='second'", (raw[case],))
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("submitted", "invalid_replacement_target:commit_recorded"),
+    ("outbox", "invalid_replacement_target:commit_recorded"),
+    ("task_error", "invalid_replacement_target:commit_recorded"),
+    ("outbox_error", "invalid_replacement_target:commit_recorded"),
+    ("bad_outbox", "invalid_replacement_target:invalid_result_json"),
+    ("duplicate_key", "invalid_replacement_target:invalid_result_json"),
+    ("bad_shape", "invalid_replacement_target:invalid_error_info"),
+    ("bad_error", "invalid_replacement_target:invalid_error_info"),
+    ("plain_limit", "extra_rounds_exhausted"),
+    ("weak_suffix", "tier3_authority:binding_mismatch:grant_kind"),
+    ("wrong_capability", "tier3_authority:invalid_decision"),
+    ("wrong_receipt", "invalid_technical_extra_round:design_capability_mismatch"),
+    ("expired", "tier3_authority:expired"),
+    ("missing_dr", "design_authority:missing_or_ambiguous"),
+    ("corrective", None),
+    ("void", None),
+    ("named", None),
+    ("ordinary", None),
+])
+def test_round_evidence(q, tmp_path, monkeypatch, case, reason):
+    if case in ("void", "ordinary"):
+        request, dr = design_after_second(q, tmp_path, monkeypatch, void=case == "void")
+    else:
+        stop_second_round(q, monkeypatch, case)
+        request, dr = replace_second_round(tmp_path, monkeypatch, case)
+        if case == "wrong_capability":
+            request.context["capability_id"] = CAP
+    queue = wired_queue(q)
+    before = len(admissions(queue))
+    if reason:
+        with pytest.raises(LineageHumanGateError) as caught:
+            if case == "wrong_receipt":
+                snapshot = queue._round_snapshot(request, request.context, "agent_crew")
+                receipt = {"provenance": {"intent_identity": {"capability_id": CAP}}}
+                with queue._connect() as conn:
+                    admit_lineage_extra_round(
+                        conn, project="agent_crew", pr_number=1090, issue_number=1081,
+                        task_id="third", task_context=request.context, record=False,
+                        current_pr_head=SHA, verified_snapshot=snapshot, admitted_receipt=receipt,
+                    )
+            else:
+                queue.enqueue(request)
+        assert caught.value.reason == reason
+        assert len(admissions(queue)) == before
+        return
+
+    assert queue.enqueue(request) == "third"
+    event = admissions(queue)[-1]
+    assert event["design_decision_id"] == dr
+    assert event["tier3_decision_id"] == request.context["tier3_decision_id"]
+    assert event["design_policy_hash"] == event["tier3_policy_hash"]
+    expected = {"void": "void_predispatch", "ordinary": None}.get(case, "named_post_spawn")
+    assert event.get("replacement_kind") == expected
+    agent = "claude" if case == "corrective" else "codex"
+    claimed = queue.dequeue(agent=agent, role="implementer")
+    assert claimed is not None and claimed.task_id == "third"
+    assert queue.record_dispatch("third", agent=agent, channel="api", raise_on_error=True)
+    assert len(admissions(queue)) == before + 1
+    context = queue.get_task("third").context
+    with queue._connect() as conn:
+        with pytest.raises(LineageHumanGateError, match="tier3_authority:invalid_decision"):
+            check_design_route(conn, "third", dict(context, replaces_task_id="other"), agent)
+        grant = dict(context["technical_extra_round"], replaces_task_id="other")
+        with pytest.raises(LineageHumanGateError, match="tier3_authority:invalid_decision"):
+            check_design_route(conn, "third", dict(context, technical_extra_round=grant), agent)
