@@ -256,6 +256,7 @@ The rule gives these answers on purpose.
 | A request that means to combine two builds | `lineage_conflict`; name one, or start a new build that lists the other |
 | Two unrelated pieces of work on one PR | one build, one count |
 | A third takeover without a landed design. Recorded: 20 rows, 5 of which landed later | refused until a revised design is merged |
+| Unknown digests | Try every combination through 6 undecided rows. Above 6, try all changed, all except takeovers, none, each alone and all but each. If answers differ, return `held` naming the row and `digest`. Otherwise use the common answer. |
 
 ---
 
