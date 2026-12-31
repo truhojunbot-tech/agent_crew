@@ -7,14 +7,16 @@ prompts, pane captures, and diagnostic log lines never classify a failure.
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import json
 import math
+import os
 import re
 import sqlite3
 import time
 from enum import Enum
-from typing import Optional
+from typing import BinaryIO, Optional
 
 from agent_crew.role_mapping import is_agy_runner
 
@@ -238,14 +240,21 @@ def classify_provider_record(agent: str, record: dict, *,
             "retry_after": retry_after}
 
 
-def provider_failure_from_log(log_path: str, *, agent: str,
+def provider_failure_from_log(log_path: str | os.PathLike[str] | BinaryIO, *,
+                              agent: str,
                               since_offset: int = 0,
                               failed_at: Optional[float] = None) -> Optional[dict]:
     """Read this attempt's provider JSON events; ignore all other log text."""
     try:
-        with open(log_path, "rb") as stream:
-            stream.seek(max(0, since_offset))
-            data = stream.read().decode("utf-8", errors="replace")
+        with (open(log_path, "rb") if isinstance(log_path, (str, os.PathLike))
+              else contextlib.nullcontext(log_path)) as stream:
+            start = max(0, since_offset)
+            if start and os.fstat(stream.fileno()).st_size < start:
+                start = 0
+            stream.seek(start)
+            raw = stream.read()
+            data = (raw.decode("utf-8", errors="replace")
+                    if isinstance(raw, (bytes, bytearray)) else raw)
     except OSError:
         return None
     failure = None
