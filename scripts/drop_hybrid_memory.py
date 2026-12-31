@@ -75,6 +75,7 @@ def _drop_hybrid_schema(path: Path, *, apply: bool = False) -> dict:
             db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_facts")
             db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_order")
             db.execute("DROP INDEX IF EXISTS idx_adr001_candidate_expiry")
+            db.execute("DROP INDEX IF EXISTS idx_adr001_project_layer_created")
             db.execute("DROP TABLE IF EXISTS adr001_fts")
             db.execute("DROP TABLE IF EXISTS adr001_vec")
             db.execute("DROP TABLE IF EXISTS adr001_vec_gloss")

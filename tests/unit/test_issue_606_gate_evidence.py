@@ -21,8 +21,7 @@ CHECKER = Path("/home/truhojun/alfred/tools/contract_registry.py")
 REGISTRY = Path("/home/truhojun/alfred/governance/capability_registry.json")
 
 
-@pytest.fixture
-def real_gate(tmp_path, monkeypatch):
+def _setup_real_gate(tmp_path, monkeypatch):
     if not CHECKER.exists() or not REGISTRY.exists():
         pytest.skip("Alfred checker or registry unavailable")
     registry = tmp_path / "registry.json"
@@ -34,9 +33,15 @@ def real_gate(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_CREW_CAPABILITY_REGISTRY", raising=False)
     monkeypatch.delenv("AGENT_CREW_CEA_REGISTRY_PATH", raising=False)
     monkeypatch.delenv("AGENT_CREW_CEA_CAPABILITY_REGISTRY", raising=False)
+    monkeypatch.setattr(wiring, "DEFAULT_REGISTRY_PATH", str(registry))
     monkeypatch.setattr(github, "post_pr_comment", lambda *a, **k: True)
     monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: "a" * 40)
     return wrapper
+
+
+@pytest.fixture
+def real_gate(tmp_path, monkeypatch):
+    return _setup_real_gate(tmp_path, monkeypatch)
 
 
 def _gate(tmp_path, monkeypatch, *, context=None, text="add widget", diff="",
@@ -96,8 +101,22 @@ def test_diff_unavailable_blocks_merge(tmp_path, monkeypatch, real_gate):
     assert "portable_core" not in change and "dependencies" not in change
 
 
+def _register_explicit(tmp_path, monkeypatch):
+    """#1535: a context capability_id keeps its precedence only when it is registered."""
+    registry = tmp_path / "registry.json"
+    data = json.loads(registry.read_text())
+    record = next(r for r in data["records"]
+                  if r["capability_id"] == "agent-crew.durable-attribution-lifecycle-stream")
+    data["records"].append({**record, "capability_id": "agent-crew.explicit",
+                            "implementation_location": "src/agent_crew/explicit.py",
+                            "identifiers": [], "evidence": []})
+    registry.write_text(json.dumps(data))
+    monkeypatch.setenv("AGENT_CREW_CEA_REGISTRY_PATH", str(registry))
+
+
 def test_diff_finds_private_fleet_dependency_once_per_portable_file(tmp_path, monkeypatch,
                                                                    real_gate):
+    _register_explicit(tmp_path, monkeypatch)
     _, allowed, change, receipt = _gate(
         tmp_path, monkeypatch, context={"capability_id": "agent-crew.explicit",
                                         "role": "implementer"},
@@ -221,6 +240,7 @@ def test_registry_env_unset_keeps_synthetic_capability(tmp_path, monkeypatch, re
 
 def test_context_capability_precedes_issue_and_registry(tmp_path, monkeypatch, real_gate):
     _single_path_registry(tmp_path, monkeypatch)
+    _register_explicit(tmp_path, monkeypatch)
     _, _, change, _ = _gate(
         tmp_path, monkeypatch, context={"capability_id": "agent-crew.explicit"},
         issue_body="capability: agent-crew.issue-declared", diff=_CONTEXT_DIFF)

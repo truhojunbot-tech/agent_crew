@@ -31,24 +31,25 @@ def defaults(monkeypatch):
     monkeypatch.setattr('agent_crew.github.pr_has_comment_containing', lambda *a, **kw: False)
 
 
-def test_project_overrides(monkeypatch):
+def test_project_overrides_ignored(q, monkeypatch):
     monkeypatch.setenv(ENV, '{"athena": "new-ops", "other": "other-ops"}')
-    assert gate.lineage_authorizers('athena') == {'alfred', 'new-ops'}
-    assert gate.lineage_authorizers('other') == {'alfred', 'other-ops'}
-    assert gate.lineage_authorizers('agent_crew') == {'alfred', 'agent-crew'}
-    assert gate.lineage_authorizers('unknown') == {'alfred'}
+    assert gate.lineage_authorizers('athena') == {'athena-ops'}
+    assert gate.lineage_authorizers('agent_crew') == {'agent_crew'}
+    for project in ('other', 'unknown'):
+        with pytest.raises(gate.LineageAuthorityError, match='NO_COORDINATOR'):
+            gate.lineage_authorizers(project)
 
 
 @pytest.mark.parametrize('raw', ['{', '[]', '{"athena": ["ops"]}', '{"athena": " "}'])
-def test_bad_override_warns_and_uses_defaults(monkeypatch, caplog, raw):
+def test_bad_override_is_ignored(q, monkeypatch, caplog, raw):
     monkeypatch.setenv(ENV, raw)
-    assert gate.lineage_authorizers('athena') == {'alfred', 'athena-ops'}
-    assert ENV in caplog.text
+    assert gate.lineage_authorizers('athena') == {'athena-ops'}
+    assert ENV not in caplog.text
 
 
 @pytest.mark.parametrize('bad_override', [False, True])
 @pytest.mark.parametrize('kind', ['plain', 'corrective'])
-def test_unmapped_project_requires_alfred_before_design(q, monkeypatch, bad_override, kind):
+def test_unmapped_project_refuses_all_before_design(q, monkeypatch, bad_override, kind):
     exhausted(q)
     repo = 'truhojunbot-tech/unmapped'
     with q._connect() as conn:
@@ -69,17 +70,16 @@ def test_unmapped_project_requires_alfred_before_design(q, monkeypatch, bad_over
         return [e['authorizer'] for e in q.get_exec_state('root')['events']
                 if e['event'] == 'lineage_extra_round_admitted']
 
-    denied(q, request, INVALID)
-    assert admitted_authorizers() == []
-    grant['authorizer'] = 'alfred'
-    assert q.enqueue(request) == request.task_id
-    assert admitted_authorizers() == ['alfred']
+    for authorizer in ('coordinator', 'alfred'):
+        grant['authorizer'] = authorizer
+        denied(q, request, 'NO_COORDINATOR')
+        assert admitted_authorizers() == []
 
 
 @pytest.mark.parametrize('project,allowed,foreign', [
-    ('athena', 'athena-ops', 'agent-crew'),
-    ('agent_crew', 'agent-crew', 'athena-ops'),
-    ('unknown', 'alfred', 'athena-ops'),
+    ('athena', 'athena-ops', 'agent_crew'),
+    ('agent_crew', 'agent_crew', 'athena-ops'),
+    ('alfred', 'alfred', 'athena-ops'),
 ])
 def test_design_authority_ignores_grant_project(q, tmp_path, project, allowed, foreign):
     two_plain(q)
@@ -101,30 +101,29 @@ def test_coordinator_cannot_skip_or_extend_plain_rounds(q):
 
     def plain(name, parent, finding):
         request = extra(name, parent, finding)
-        request.context['technical_extra_round']['authorizer'] = 'agent-crew'
+        request.context['technical_extra_round']['authorizer'] = 'agent_crew'
         return request
 
     q.enqueue(plain('x1', 'review', 'c111'))
     review(q, 'x1', 'review2')
     refuse(q, 'review2')
-    denied(q, design('early', 'review2', authorizer='agent-crew'), 'extra_rounds_exhausted')
+    denied(q, design('early', 'review2', authorizer='agent_crew'), 'extra_rounds_exhausted')
     q.enqueue(plain('x2', 'review2', 'c222'))
     review(q, 'x2', 'review3')
     refuse(q, 'review3')
     denied(q, plain('x3', 'review3', 'c333'), 'extra_rounds_exhausted')
 
 
-@pytest.mark.parametrize('authorizer', ['agent-crew', 'alfred'])
-def test_stored_design_and_correction(q, tmp_path, authorizer):
+def test_stored_design_and_correction(q, tmp_path):
     two_plain(q)
-    signed_queue(q, tmp_path, principals=[authorizer]).enqueue(
-        design('third', 'review3', authorizer=authorizer))
+    denied(q, design('third', 'review3', authorizer='alfred'), INVALID)
+    signed_queue(q, tmp_path).enqueue(design('third', 'review3'))
     complete_design(q, dispatch_design(q, 'claude'))
     request = correction()
     grant = request.context['technical_extra_round']
     grant['authorizer'] = 'athena-ops'
     denied(q, request, INVALID)
-    grant['authorizer'] = 'agent-crew'
+    grant['authorizer'] = 'agent_crew'
     assert q.enqueue(request) == 'corr'
 
 
@@ -139,7 +138,7 @@ def test_stored_event_cannot_grant_foreign_authority(q, tmp_path):
     denied(q, correction(), 'UNKNOWN_LINEAGE:cap_history')
 
 
-@pytest.mark.parametrize('principal', ['athena-ops', 'agent-crew'])
+@pytest.mark.parametrize('principal', ['athena-ops', 'agent_crew'])
 def test_named_replacement_requires_local_snapshot_principal(q, tmp_path, monkeypatch, principal):
     failed_child(q, monkeypatch)
     with q._connect() as conn:

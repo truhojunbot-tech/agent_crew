@@ -614,7 +614,7 @@ def test_dispatched_argv_guard_refusal_releases_only_unspent_admission(
         # A signed exception still spends a second round and remains single use.
         from tests.unit.test_issue_1296_successor_identity import BINDING, named
 
-        signed = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+        signed = signed_queue(q, tmp_path, binding=BINDING)
         assert signed.enqueue(named()) == "rep"
         assert _lineage_cap_state(signed)[1]["extra_rounds"] == 2
         denied(q, extra("another", replaces_task_id="xr1"), "replaces_task_id_already_used")
