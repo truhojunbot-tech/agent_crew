@@ -92,7 +92,9 @@ from agent_crew.pipeline import (
     resolve_rebase_floor_sha,
 )
 from agent_crew import provenance as _prov
-from agent_crew.process_cleanup import kill_session
+from agent_crew.process_cleanup import (
+    kill_session, script_suite_db_hash, script_suite_marker, stop_script_suites,
+)
 from agent_crew.protocol import (
     DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
     RESULT_COMMIT_CONTEXT_KEY, normalize_pr_number,
@@ -4144,6 +4146,127 @@ def create_app(
     watchdog_expiry_counts: dict[str, int] = {}
     #: G_DT: tmux pushes refused because the pane runs no agent, by verdict.
     delivery_guard_refusals: dict[str, int] = {}
+    _script_test_lock = threading.Lock()
+    _script_waiters: dict[str, threading.Event] = {}
+    _script_suite_db_hash = script_suite_db_hash(db_path)
+    _orphan_script_lock = threading.Lock()
+    _unstopped_script_orphans: set[str] = set()
+    _startup_stop_blocked_logged: set[str] = set()
+
+    def _recover_orphaned_script_suites(*, only_tasks: Optional[set[str]] = None) -> dict:
+        """Stop suites carrying this DB's marker; clear and requeue only once gone."""
+        tq = state.get("queue")
+        if tq is None:
+            return {"stopped": [], "alive": [], "requeued": []}
+        if not _script_tester.cancel_kill_enabled():
+            if only_tasks is not None:
+                return {"stopped": [], "alive": [], "requeued": []}
+            requeued = []
+            for o in tq.list_script_suite_orphans():
+                tid = o["task_id"]
+                if o["script_pgid"] is not None:
+                    tq.clear_script_group(tid)
+                if o["status"] == "in_progress" and (
+                    o["script_pgid"] is not None or (o["lease_owner"] and (
+                        o["claim_source"] == "script_tester" or o["suite_enqueued_at"] is not None))
+                ):
+                    tq.requeue(tid, reason="server_restart_script_orphan")
+                    requeued.append(tid)
+            return {"stopped": [], "alive": [], "requeued": requeued}
+
+        previously_blocked = set(_unstopped_script_orphans)
+        if only_tasks is not None:
+            target_tasks: Optional[set[str]] = {t for t in only_tasks if t not in _script_waiters}
+            if not target_tasks:
+                return {"stopped": [], "alive": [], "requeued": []}
+        else:
+            target_tasks = None
+
+        report = stop_script_suites(
+            _script_suite_db_hash,
+            _script_tester._script_kill_grace(),
+            only_tasks=target_tasks,
+        )
+        alive_tasks: dict[str, list[int]] = {}
+        stopped_tasks: dict[str, list[int]] = {}
+        for tid, info in report.items():
+            if tid in _script_waiters:
+                continue
+            if info["alive"]:
+                alive_tasks[tid] = info["alive"]
+            else:
+                stopped_tasks[tid] = info["pids"]
+
+        checked_scope = (
+            target_tasks if target_tasks is not None
+            else set(_unstopped_script_orphans) | set(report)
+        )
+        for tid in checked_scope:
+            if tid in alive_tasks:
+                _unstopped_script_orphans.add(tid)
+            else:
+                _unstopped_script_orphans.discard(tid)
+                _startup_stop_blocked_logged.discard(tid)
+
+        for tid, alive_pids in alive_tasks.items():
+            if tid not in _startup_stop_blocked_logged:
+                if tq.get_task(tid) is not None:
+                    tq.record_exec_event(
+                        tid, "script_suite_startup_stop",
+                        outcome="still_alive", pids=alive_pids,
+                    )
+                _startup_stop_blocked_logged.add(tid)
+        for tid, pids in stopped_tasks.items():
+            if tq.get_task(tid) is not None:
+                tq.record_exec_event(
+                    tid, "script_suite_startup_stop",
+                    outcome="stopped", pids=pids,
+                )
+
+        requeued = []
+        handled_tids: set[str] = set()
+        for o in tq.list_script_suite_orphans():
+            tid = o["task_id"]
+            if tid in _script_waiters:
+                continue
+            if only_tasks is not None and tid not in only_tasks:
+                continue
+            if tid in alive_tasks or tid in _unstopped_script_orphans:
+                continue
+            handled_tids.add(tid)
+            if o["script_pgid"] is not None:
+                tq.clear_script_group(tid)
+            if o["status"] == "in_progress" and (
+                o["script_pgid"] is not None
+                or tid in stopped_tasks
+                or tid in previously_blocked
+                or (o["lease_owner"] and (
+                    o["claim_source"] == "script_tester" or o["suite_enqueued_at"] is not None))
+            ):
+                tq.requeue(tid, reason="server_restart_script_orphan")
+                requeued.append(tid)
+
+        for tid in stopped_tasks:
+            if tid not in handled_tids and tq.get_task(tid) is not None:
+                tq.clear_script_group(tid)
+
+        return {
+            "stopped": sorted(stopped_tasks),
+            "alive": sorted(alive_tasks),
+            "requeued": requeued,
+        }
+
+    def _retry_unstopped_script_suites() -> None:
+        if not _unstopped_script_orphans:
+            return
+        if not _orphan_script_lock.acquire(blocking=False):
+            return
+        try:
+            targets = set(_unstopped_script_orphans)
+            if targets:
+                _recover_orphaned_script_suites(only_tasks=targets)
+        finally:
+            _orphan_script_lock.release()
 
     def _requeue_orphans() -> None:
         """On startup, reset this dispatcher's in-progress claims to pending.
@@ -4155,6 +4278,7 @@ def create_app(
         orphans = [
             task for task in tq.list_tasks(status="in_progress")
             if tq.get_task_claim_source(task.task_id) == "dispatcher"
+            and task.task_id not in _unstopped_script_orphans
         ]
         if not orphans:
             return
@@ -4254,20 +4378,6 @@ def create_app(
             await asyncio.to_thread(replay_suppressed)
         except Exception:
             logger.exception("outbox replay at startup failed — rows remain recoverable")
-
-        def _recover_orphaned_script_suites() -> None:
-            for o in state["queue"].list_script_suite_orphans():
-                tid = o["task_id"]
-                if (_script_tester.cancel_kill_enabled() and o["script_pgid"]
-                        and o["script_start_ticks"] is not None):
-                    out = _script_tester.terminate_script_group(
-                        o["script_pgid"], o["script_start_ticks"], _script_tester._script_kill_grace())
-                    state["queue"].record_exec_event(tid, "script_suite_startup_stop", pgid=o["script_pgid"], outcome=out)
-                if o["script_pgid"] is not None:
-                    state["queue"].clear_script_group(tid)
-                if o["script_pgid"] is not None or (o["lease_owner"] and (
-                        o["claim_source"] == "script_tester" or o["suite_enqueued_at"] is not None)):
-                    state["queue"].requeue(tid, reason="server_restart_script_orphan")
 
         try:
             await asyncio.to_thread(_recover_orphaned_script_suites)
@@ -5340,6 +5450,10 @@ def create_app(
         - ``recovered`` — unstarted dispatcher claims returned to pending
         """
         actions: dict = {"bumped": [], "reminded": [], "timed_out": []}
+        try:
+            _retry_unstopped_script_suites()
+        except Exception:
+            logger.exception("watchdog: orphaned script suite retry failed")
         # #342 E3: record-only catch-up when quota-core publishes a task's
         # decision after admission. A shadow read/write cannot stop watchdog.
         try:
@@ -5449,6 +5563,8 @@ def create_app(
             if now <= max(lease_end, last_heartbeat) + orphan_grace:
                 continue
             task_id = row["task_id"]
+            if task_id in _unstopped_script_orphans:
+                continue
             active = active_dispatches.get(task_id)
             if active is not None and (not hasattr(active, "done") or not active.done()):
                 continue
@@ -5495,6 +5611,8 @@ def create_app(
                     row.get("dispatch_target") == "script_tester"):
                 task_id = row["task_id"]
                 script_claims.add(task_id)
+                if task_id in _unstopped_script_orphans:
+                    continue
                 # A failing head runs the same suite again on base. Bound both
                 # runs and checkout setup, regardless of pane/dispatcher claim.
                 stored_timeout = (row.get("context") or {}).get("script_test_timeout_s")
@@ -5807,9 +5925,6 @@ def create_app(
     # #772: the test stage is a deterministic script, not a provider call.
     # One run at a time per server: suites share the repo's object store and
     # the base-result cache.
-    _script_test_lock = threading.Lock()
-    _script_waiters: dict[str, threading.Event] = {}
-
     def _script_tester_active() -> bool:
         _refresh_role_map()
         return _DISPATCH_ROLE_TO_AGENT.get("tester") == _script_tester.SCRIPT_TESTER
@@ -5960,7 +6075,8 @@ def create_app(
                 task, repo=repo_path, state=state,
                 cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
                 receipt_lookup=q().iter_script_test_results, load_gate=load_gate,
-                project=_server_identity()["project"], set_group=set_group)
+                project=_server_identity()["project"], set_group=set_group,
+                suite_marker=script_suite_marker(db_path, task.task_id))
             check_active()
         except _script_tester.HostSuiteAbandoned as exc:
             reason = str(exc)
@@ -6015,6 +6131,8 @@ def create_app(
                       x_agent_crew_project=_server_identity()["project"])
 
     def _drain_script_tests() -> None:
+        if _unstopped_script_orphans:
+            return
         if not _script_test_lock.acquire(blocking=False):
             return
         try:
@@ -8357,6 +8475,8 @@ def create_app(
                         "rounds-cap", _pipeline_reresolve_pending_rounds_caps, q(),
                         pane_map=pane_map, on_fix_enqueued=_try_push_next)
                     _start_refresh("owner approval", q().readmit_parked_owner_conflicts)
+                    if _unstopped_script_orphans:
+                        _start_refresh("orphaned-script-suites", _retry_unstopped_script_suites)
                     if (_claude_cloud.cloud_dispatch_enabled()
                             and time.monotonic() >= cloud_refresh_after):
                         cloud_refresh_after = time.monotonic() + max(

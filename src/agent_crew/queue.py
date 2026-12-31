@@ -10166,8 +10166,9 @@ class TaskQueue:
     def list_script_suite_orphans(self) -> list[dict]:
         with contextlib.closing(self._connect()) as conn:
             return [dict(r) for r in conn.execute(
-                "SELECT task_id, claim_source, lease_owner, script_pgid, script_start_ticks, suite_enqueued_at FROM tasks "
-                "WHERE status='in_progress' AND task_type='test' AND dispatch_agent='script' AND dispatch_target='script_tester'")]
+                "SELECT task_id, status, claim_source, lease_owner, script_pgid, suite_enqueued_at FROM tasks "
+                "WHERE task_type='test' AND dispatch_agent='script' AND dispatch_target='script_tester' "
+                "AND (status='in_progress' OR script_pgid IS NOT NULL)")]
     def clear_script_group(self, task_id: str) -> None:
         self._exec_update(
             "UPDATE tasks SET script_pgid=NULL, script_start_ticks=NULL, script_suite_slot=NULL WHERE task_id=?", (task_id,))

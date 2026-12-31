@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import signal
+import site
 import socket
 import sqlite3
 import subprocess
@@ -19,7 +20,7 @@ from unittest.mock import Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew import github, host_suite, script_tester as st
+from agent_crew import github, host_suite, process_cleanup, script_tester as st
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from tests.unit.test_issue_772_script_test_stage import (  # noqa: F401
@@ -577,116 +578,852 @@ def test_pr1380_escalation_rechecks_identity(monkeypatch, leader_after_term, chi
     assert cleanup.called == escalate
 
 
-# ── Part C: Killed server — PDEATHSIG and startup recovery (cases 47-49) ──
+# ── Part C: Killed server — leader + marker startup recovery (cases 1-11 & 49) ──
 
 
-@_LINUX_ONLY
-@pytest.mark.parametrize("mode", ["47_pdeathsig_kills_suite", "47_startup_stops_survivor"])
-def test_case_47_killed_server_stops_suite_and_recovers(mode, server, tmp_path, monkeypatch):  # noqa: F811
-    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.1")
-    if mode == "47_pdeathsig_kills_suite":
-        # Real parent process spawns run_command("sleep 30"), then parent gets SIGKILL.
-        src = str(Path(st.__file__).parents[1])
-        parent_code = (
-            "from agent_crew import script_tester as st\n"
-            "def pub(pgid, ticks):\n"
-            "    if pgid: print(pgid, ticks, flush=True)\n"
-            "    return True\n"
-            "st.run_command('exec sleep 30', '.', 60, set_group=pub)\n"
-        )
+def _live_session_pids(sid: int) -> list[int]:
+    live: list[int] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        try:
+            fields = _stat(entry.name)
+        except OSError:
+            continue
+        if int(fields[3]) == sid and fields[0] not in (b"Z", b"X"):
+            live.append(int(entry.name))
+    return sorted(live)
+
+
+def _kill_pids_quietly(pids) -> None:
+    for pid in set(pids):
+        if pid and pid != os.getpid():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def _wait_until(pred, *, timeout: float = 5.0, interval: float = 0.03) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(interval)
+    return bool(pred())
+
+
+def _write_slow_pytest_files(base_dir: Path, ready_addr: str) -> None:
+    body = (
+        "import os, socket, time\n"
+        "def _hold():\n"
+        "    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:\n"
+        f"        s.sendto(str(os.getpid()).encode(), {ready_addr!r})\n"
+        "    time.sleep(20)\n"
+        "def test_one():\n"
+        "    _hold()\n"
+        "def test_two():\n"
+        "    _hold()\n"
+    )
+    (base_dir / "test_slow.py").write_text(body)
+    sub = base_dir / "sub"
+    sub.mkdir(exist_ok=True)
+    (sub / "test_slow.py").write_text(body)
+
+
+def _command_for_form(form: str) -> tuple[str, int]:
+    py = sys.executable
+    if form == "plain":
+        return f"{py} -m pytest -q -p no:cacheprovider test_slow.py", 1
+    if form == "xdist_n2":
+        return f"{py} -m pytest -q -p no:cacheprovider -n 2 test_slow.py", 2
+    if form == "compound":
+        return f"cd sub && {py} -m pytest -q -p no:cacheprovider test_slow.py", 1
+    if form == "exec":
+        return f"exec {py} -m pytest -q -p no:cacheprovider test_slow.py", 1
+    raise ValueError(form)
+
+
+def _child_py_env(src: str) -> dict[str, str]:
+    env = {**os.environ, "PYTHONPATH": src, "PYTHONDONTWRITEBYTECODE": "1"}
+    if site.USER_BASE:
+        env["PYTHONUSERBASE"] = site.USER_BASE
+    return env
+
+
+def _spawn_parent_suite(
+    cwd: Path,
+    command: str,
+    ready_addr: str,
+    *,
+    expected_ready: int,
+    suite_marker: str | None = None,
+) -> tuple[subprocess.Popen, int, int, list[int]]:
+    """Launch a real parent running ``st.run_command`` and wait until pytest is live."""
+    src = str(Path(st.__file__).parents[1])
+    marker_arg = f", suite_marker={suite_marker!r}" if suite_marker is not None else ""
+    parent_code = (
+        "from agent_crew import script_tester as st\n"
+        "def pub(pgid, ticks):\n"
+        "    if pgid:\n"
+        "        print(pgid, ticks, flush=True)\n"
+        "    return True\n"
+        f"out = st.run_command({command!r}, '.', 60, set_group=pub{marker_arg})\n"
+        "print('UNEXPECTED_EXIT', out.exit_code, out.output_tail, flush=True)\n"
+    )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.bind(ready_addr)
+        sock.settimeout(15)
         parent = subprocess.Popen(
             [sys.executable, "-c", parent_code],
-            cwd=str(tmp_path), stdout=subprocess.PIPE, text=True,
-            env={**os.environ, "PYTHONPATH": src})
-        child_pid, child_ticks = map(int, parent.stdout.readline().split())
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=_child_py_env(src),
+        )
+        line = parent.stdout.readline()
+        assert line, f"parent died before group publish: {parent.stderr.read()}"
+        leader_pid, leader_ticks = map(int, line.split())
         try:
-            os.kill(parent.pid, signal.SIGKILL)
+            worker_pids = [int(sock.recv(64)) for _ in range(expected_ready)]
+        except TimeoutError:
+            rest_out = parent.stdout.read() if parent.poll() is not None else ""
+            rest_err = parent.stderr.read() if parent.poll() is not None else ""
+            parent.kill()
             parent.wait(timeout=5)
-            deadline = time.monotonic() + 3.0
-            while Path(f"/proc/{child_pid}").exists() and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert not Path(f"/proc/{child_pid}").exists()
-            # Restarted server sees nothing running and requeues cleanly without signalling.
-            app, queue = server[0](str(tmp_path), {}, notices=[])
-            task = _task("a" * 40)
-            queue.enqueue(task)
-            queue.dequeue(agent="script", role="tester", claim_source="script_tester")
-            queue.record_dispatch(task.task_id, channel="api", agent="script",
-                                  target="script_tester", lease_owner="script:dead")
-            queue.set_script_group(task.task_id, "script:dead", child_pid, child_ticks)
-            kill = Mock()
-            monkeypatch.setattr(os, "killpg", kill)
-            with TestClient(app):
-                pass
-            kill.assert_not_called()
-            assert queue.get_task_status(task.task_id) == "pending"
-        finally:
-            if Path(f"/proc/{child_pid}").exists():
-                os.killpg(child_pid, signal.SIGKILL)
-    else:
-        # Real child ignores SIGTERM (surviving PDEATHSIG); startup stops it by pid + start_ticks.
-        child = subprocess.Popen(
-            [sys.executable, "-c",
-             "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"],
-            start_new_session=True)
-        try:
-            ticks = int(_stat(child.pid)[19])
-            app, queue = server[0](str(tmp_path), {}, notices=[])
-            task = _task("a" * 40)
-            queue.enqueue(task)
-            queue.dequeue(agent="script", role="tester", claim_source="script_tester")
-            queue.record_dispatch(task.task_id, channel="api", agent="script",
-                                  target="script_tester", lease_owner="script:dead")
-            queue.set_script_group(task.task_id, "script:dead", child.pid, ticks)
-            with TestClient(app):
-                pass
-            child.wait(timeout=5)
-            assert child.returncode == -signal.SIGKILL
-            assert queue.get_task_status(task.task_id) == "pending"
-            state = queue.get_exec_state(task.task_id)
-            assert state["script_pgid"] is None
-            assert any(e["event"] == "script_suite_startup_stop"
-                       and e["outcome"] == "script_group_terminated" for e in state["events"])
-        finally:
-            if child.poll() is None:
-                child.kill()
-                child.wait(timeout=5)
+            _kill_pids_quietly(_live_session_pids(leader_pid))
+            raise AssertionError(
+                f"pytest did not signal ready for {command!r}: "
+                f"rc={parent.returncode} out={rest_out!r} err={rest_err!r}"
+            )
+    return parent, leader_pid, leader_ticks, worker_pids
+
+
+def _seed_in_progress_script_row(
+    queue: TaskQueue,
+    task: TaskRequest,
+    *,
+    pgid: int | None = None,
+    ticks: int | None = None,
+    slot: str | None = None,
+    lease_owner: str = "script:dead",
+) -> None:
+    queue.enqueue(task)
+    queue.dequeue(agent="script", role="tester", claim_source="script_tester")
+    queue.record_dispatch(
+        task.task_id, channel="api", agent="script",
+        target="script_tester", lease_owner=lease_owner,
+    )
+    if pgid is not None:
+        assert queue.set_script_group(task.task_id, lease_owner, pgid, ticks, slot=slot)
 
 
 @_LINUX_ONLY
-@pytest.mark.parametrize("case", ["48_recycled_pid_not_signalled", "49_other_bot_slot_untouched"])
-def test_cases_48_49_startup_never_signals_unowned_process(case, server, tmp_path, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("form", ["plain", "xdist_n2", "compound", "exec"])
+def test_case_1_killed_parent_stops_all_command_forms_before_restart(form, tmp_path):
+    """Case 1: SIGKILL parent leaves 0 suite processes within grace before any new server starts."""
+    ready_addr = f"\0suite-1101-c1-{os.getpid()}-{form}"
+    _write_slow_pytest_files(tmp_path, ready_addr)
+    command, expected_ready = _command_for_form(form)
+    parent, leader_pid, _ticks, worker_pids = _spawn_parent_suite(
+        tmp_path, command, ready_addr, expected_ready=expected_ready,
+    )
+    try:
+        assert _live_session_pids(leader_pid)
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5)
+        gone = _wait_until(lambda: not _live_session_pids(leader_pid), timeout=4.0)
+        left = _live_session_pids(leader_pid)
+        assert gone and left == [], f"form={form} left live session processes: {left}"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        _kill_pids_quietly([*_live_session_pids(leader_pid), *worker_pids])
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("form", ["plain", "xdist_n2", "compound", "exec"])
+def test_case_2_killed_parent_and_leader_startup_stops_all_forms_before_requeue(
+        form, server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 2: SIGKILL parent + leader; startup marker stop clears all processes before requeue."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.2")
+    app, queue = server[0](str(tmp_path), {}, notices=[])
+    db_hash = process_cleanup.script_suite_db_hash(queue._db_path)
+    task = _task("a" * 40)
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    ready_addr = f"\0suite-1101-c2-{os.getpid()}-{form}"
+    _write_slow_pytest_files(tmp_path, ready_addr)
+    command, expected_ready = _command_for_form(form)
+    parent, leader_pid, leader_ticks, worker_pids = _spawn_parent_suite(
+        tmp_path, command, ready_addr, expected_ready=expected_ready, suite_marker=marker,
+    )
+    try:
+        _seed_in_progress_script_row(queue, task, pgid=leader_pid, ticks=leader_ticks)
+        # Kill both parent AND leader with SIGKILL so nothing passes SIGTERM on.
+        os.kill(leader_pid, signal.SIGKILL)
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5)
+        assert _wait_until(lambda: leader_pid not in _live_session_pids(leader_pid), timeout=3.0)
+        assert _live_session_pids(leader_pid), f"expected surviving suite processes for {form}"
+        assert task.task_id in process_cleanup.find_script_suite_processes(db_hash)
+
+        requeue_observations: list[tuple[list[int], dict]] = []
+        orig_requeue = TaskQueue.requeue
+
+        def observe_requeue(self, tid, *a, **kw):
+            if tid == task.task_id:
+                requeue_observations.append((
+                    _live_session_pids(leader_pid),
+                    process_cleanup.find_script_suite_processes(db_hash),
+                ))
+            return orig_requeue(self, tid, *a, **kw)
+
+        monkeypatch.setattr(TaskQueue, "requeue", observe_requeue)
+        with TestClient(app):
+            pass
+
+        assert _live_session_pids(leader_pid) == []
+        assert process_cleanup.find_script_suite_processes(db_hash) == {}
+        assert requeue_observations == [([], {})]
+        assert queue.get_task_status(task.task_id) == "pending"
+        state = queue.get_exec_state(task.task_id)
+        assert state["script_pgid"] is None
+        assert any(
+            e["event"] == "script_suite_startup_stop" and e["outcome"] == "stopped"
+            for e in state["events"]
+        )
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        _kill_pids_quietly([*_live_session_pids(leader_pid), *worker_pids])
+
+
+@_LINUX_ONLY
+def test_case_3_server_dies_after_spawn_before_group_stored(server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 3: server dies between spawn and set_group; startup stop still finds and stops suite."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.2")
+    app, queue = server[0](str(tmp_path), {}, notices=[])
+    db_hash = process_cleanup.script_suite_db_hash(queue._db_path)
+    task = _task("a" * 40)
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    ready_addr = f"\0suite-1101-c3-{os.getpid()}"
+    _write_slow_pytest_files(tmp_path, ready_addr)
+    command, expected_ready = _command_for_form("plain")
+    parent, leader_pid, _ticks, worker_pids = _spawn_parent_suite(
+        tmp_path, command, ready_addr, expected_ready=expected_ready, suite_marker=marker,
+    )
+    try:
+        # DB row is in_progress with NULL script_pgid/script_start_ticks (died before set_group).
+        _seed_in_progress_script_row(queue, task, pgid=None, ticks=None)
+        assert queue.get_exec_state(task.task_id)["script_pgid"] is None
+        os.kill(leader_pid, signal.SIGKILL)
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5)
+        assert _live_session_pids(leader_pid)
+
+        with TestClient(app):
+            pass
+
+        assert _live_session_pids(leader_pid) == []
+        assert process_cleanup.find_script_suite_processes(db_hash) == {}
+        assert queue.get_task_status(task.task_id) == "pending"
+        events = queue.get_exec_state(task.task_id)["events"]
+        assert any(e["event"] == "script_suite_startup_stop" and e["outcome"] == "stopped"
+                   for e in events)
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        _kill_pids_quietly([*_live_session_pids(leader_pid), *worker_pids])
+
+
+@_LINUX_ONLY
+def test_case_4_server_dies_after_stop_before_group_cleared(server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 4: crash after stop and before clear; next start clears and requeues exactly once."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.2")
+    app1, queue = server[0](str(tmp_path), {}, notices=[])
+    db_hash = process_cleanup.script_suite_db_hash(queue._db_path)
+    task = _task("a" * 40)
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    ready_addr = f"\0suite-1101-c4-{os.getpid()}"
+    _write_slow_pytest_files(tmp_path, ready_addr)
+    command, expected_ready = _command_for_form("plain")
+    parent, leader_pid, leader_ticks, worker_pids = _spawn_parent_suite(
+        tmp_path, command, ready_addr, expected_ready=expected_ready, suite_marker=marker,
+    )
+    try:
+        _seed_in_progress_script_row(queue, task, pgid=leader_pid, ticks=leader_ticks)
+        os.kill(leader_pid, signal.SIGKILL)
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5)
+        assert _live_session_pids(leader_pid)
+
+        # First startup stops the suite, then crashes before clearing the group.
+        orig_clear = TaskQueue.clear_script_group
+        monkeypatch.setattr(
+            TaskQueue, "clear_script_group",
+            lambda self, tid: (_ for _ in ()).throw(RuntimeError("simulated crash before clear")),
+        )
+        with TestClient(app1):
+            pass
+
+        assert _live_session_pids(leader_pid) == []
+        assert process_cleanup.find_script_suite_processes(db_hash) == {}
+        assert queue.get_task_status(task.task_id) == "in_progress"
+        assert queue.get_exec_state(task.task_id)["script_pgid"] == leader_pid
+
+        # Second startup clears group and requeues once.
+        monkeypatch.setattr(TaskQueue, "clear_script_group", orig_clear)
+        with TestClient(app1):
+            pass
+        assert queue.get_task_status(task.task_id) == "pending"
+        assert queue.get_exec_state(task.task_id)["script_pgid"] is None
+        requeued_events = [
+            e for e in queue.get_exec_state(task.task_id)["events"]
+            if e["event"] == "requeued" and e.get("reason") == "server_restart_script_orphan"
+        ]
+        assert len(requeued_events) == 1
+
+        # Third startup is a no-op: still requeued only once.
+        with TestClient(app1):
+            pass
+        assert queue.get_task_status(task.task_id) == "pending"
+        requeued_events_after = [
+            e for e in queue.get_exec_state(task.task_id)["events"]
+            if e["event"] == "requeued" and e.get("reason") == "server_restart_script_orphan"
+        ]
+        assert len(requeued_events_after) == 1
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        _kill_pids_quietly([*_live_session_pids(leader_pid), *worker_pids])
+
+
+@_LINUX_ONLY
+def test_case_5_cancelled_while_server_down_stops_suite_stays_cancelled(
+        server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 5: row cancelled while server is down; startup stops its suite and keeps it cancelled."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.2")
+    app, queue = server[0](str(tmp_path), {}, notices=[])
+    db_hash = process_cleanup.script_suite_db_hash(queue._db_path)
+    task = _task("a" * 40)
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    ready_addr = f"\0suite-1101-c5-{os.getpid()}"
+    _write_slow_pytest_files(tmp_path, ready_addr)
+    command, expected_ready = _command_for_form("plain")
+    parent, leader_pid, leader_ticks, worker_pids = _spawn_parent_suite(
+        tmp_path, command, ready_addr, expected_ready=expected_ready, suite_marker=marker,
+    )
+    try:
+        _seed_in_progress_script_row(queue, task, pgid=leader_pid, ticks=leader_ticks)
+        os.kill(leader_pid, signal.SIGKILL)
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5)
+        assert _live_session_pids(leader_pid)
+
+        # Row is cancelled offline while the server is down.
+        assert queue.cancel(task.task_id, reason="operator_while_down")
+        assert queue.get_task_status(task.task_id) == "cancelled"
+
+        with TestClient(app):
+            pass
+
+        assert _live_session_pids(leader_pid) == []
+        assert process_cleanup.find_script_suite_processes(db_hash) == {}
+        assert queue.get_task_status(task.task_id) == "cancelled"
+        assert queue.get_exec_state(task.task_id)["script_pgid"] is None
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        _kill_pids_quietly([*_live_session_pids(leader_pid), *worker_pids])
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("case", [
+    "6_other_start_ticks",
+    "6_same_start_ticks_after_reboot",
+    "49_other_bot_slot_untouched",
+])
+def test_case_6_and_49_unrelated_pid_and_other_bot_slot_never_signalled(
+        case, server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 6 (+ #1101 case 49): stored PID reused (different or same start ticks) is never signalled."""
     lock = tmp_path / "host_full_suite.lock"
     monkeypatch.setenv("AGENT_CREW_HOST_SUITE_LOCK", str(lock))
-    kill = Mock(wraps=os.killpg)
-    monkeypatch.setattr(os, "killpg", kill)
     app, queue = server[0](str(tmp_path), {}, notices=[])
-    proc = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    sig_log = tmp_path / "sig.log"
+    ready_file = tmp_path / "other.ready"
+    watcher_code = (
+        "import pathlib, signal, time\n"
+        f"signal.signal(signal.SIGTERM, lambda s, f: pathlib.Path({str(sig_log)!r}).write_text('TERM'))\n"
+        f"pathlib.Path({str(ready_file)!r}).write_text('ready')\n"
+        "time.sleep(20)\n"
+    )
+    other = subprocess.Popen([sys.executable, "-c", watcher_code], start_new_session=True)
     try:
-        if case == "48_recycled_pid_not_signalled":
+        assert _wait_until(ready_file.exists, timeout=5.0)
+        other_ticks = int(_stat(other.pid)[19])
+        if case != "49_other_bot_slot_untouched":
             task = _task("a" * 40)
-            queue.enqueue(task)
-            queue.dequeue(agent="script", role="tester", claim_source="script_tester")
-            queue.record_dispatch(task.task_id, channel="api", agent="script",
-                                  target="script_tester", lease_owner="script:dead")
-            # Wrong start_ticks proves PID now belongs to another program.
-            queue.set_script_group(task.task_id, "script:dead", proc.pid, int(_stat(proc.pid)[19]) + 99)
+            stored_ticks = other_ticks + 99 if case == "6_other_start_ticks" else other_ticks
+            _seed_in_progress_script_row(queue, task, pgid=other.pid, ticks=stored_ticks)
             with TestClient(app):
                 pass
-            kill.assert_not_called()
-            assert proc.poll() is None
+            assert other.poll() is None
+            assert not sig_log.exists()
+            assert queue.get_task_status(task.task_id) == "pending"
             assert queue.get_exec_state(task.task_id)["script_pgid"] is None
         else:
-            # Another bot holds the slot with no crew row in our DB.
             with host_suite.host_suite_slot(kind="other_bot_suite"):
                 with TestClient(app):
                     pass
-                kill.assert_not_called()
-                assert proc.poll() is None
+                assert other.poll() is None
+                assert not sig_log.exists()
                 assert json.loads(lock.read_text())["kind"] == "other_bot_suite"
     finally:
-        proc.kill()
-        proc.wait(timeout=5)
+        if other.poll() is None:
+            other.kill()
+            other.wait(timeout=5)
+
+
+@_LINUX_ONLY
+def test_case_7_other_crew_suite_and_server_inside_test_not_signalled(
+        server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 7: another crew's suite (other DB hash) and a test-started server are not signalled."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.2")
+    our_dir = tmp_path / "ours"
+    other_dir = tmp_path / "other"
+    inner_dir = tmp_path / "inner"
+    for d in (our_dir, other_dir, inner_dir):
+        d.mkdir()
+    app, queue = server[0](str(our_dir), {}, notices=[])
+    other_db = other_dir / "tasks.db"
+    inner_db = inner_dir / "tasks.db"
+    src = str(Path(st.__file__).parents[1])
+
+    # 1. Another crew's real suite with a different DB hash.
+    other_sig = tmp_path / "other_crew.sig"
+    other_ready = tmp_path / "other_crew.ready"
+    other_marker = process_cleanup.script_suite_marker(other_db, "other-task-7")
+    other_cmd = (
+        f"{sys.executable} -c \""
+        "import pathlib, signal, time; "
+        f"signal.signal(signal.SIGTERM, lambda s, f: pathlib.Path({str(other_sig)!r}).write_text('TERM')); "
+        f"pathlib.Path({str(other_ready)!r}).write_text('ok'); "
+        "time.sleep(20)\""
+    )
+    other_parent = subprocess.Popen(
+        [sys.executable, "-c",
+         f"from agent_crew import script_tester as st; "
+         f"st.run_command({other_cmd!r}, {str(other_dir)!r}, 30, suite_marker={other_marker!r})"],
+        env=_child_py_env(src),
+    )
+
+    # 3. Also prove the reverse: our own live suite is untouched when the inner test server starts.
+    our_sig = tmp_path / "our_suite.sig"
+    our_ready = tmp_path / "our_suite.ready"
+    our_marker = process_cleanup.script_suite_marker(queue._db_path, "our-live-task-7")
+    our_cmd = (
+        f"{sys.executable} -c \""
+        "import pathlib, signal, sys, time; "
+        f"signal.signal(signal.SIGTERM, lambda s, f: (pathlib.Path({str(our_sig)!r}).write_text('TERM'), sys.exit(0))); "
+        f"pathlib.Path({str(our_ready)!r}).write_text('ok'); "
+        "time.sleep(20)\""
+    )
+    our_parent = subprocess.Popen(
+        [sys.executable, "-c",
+         f"from agent_crew import script_tester as st; "
+         f"st.run_command({our_cmd!r}, {str(our_dir)!r}, 30, suite_marker={our_marker!r})"],
+        env=_child_py_env(src),
+    )
+
+    # 2. A real server started inside a test subprocess (with its own tasks.db).
+    inner_sig = tmp_path / "inner_server.sig"
+    inner_ready = tmp_path / "inner_server.ready"
+    inner_code = (
+        "import pathlib, signal, time\n"
+        "from fastapi.testclient import TestClient\n"
+        "from agent_crew.server import create_app\n"
+        f"signal.signal(signal.SIGTERM, lambda s, f: pathlib.Path({str(inner_sig)!r}).write_text('TERM'))\n"
+        f"app = create_app(db_path={str(inner_db)!r}, watchdog_disabled=True, anomaly_disabled=True)\n"
+        "with TestClient(app):\n"
+        f"    pathlib.Path({str(inner_ready)!r}).write_text('ready')\n"
+        "    time.sleep(20)\n"
+    )
+    inner_srv = None
+    try:
+        assert _wait_until(lambda: other_ready.exists() and our_ready.exists(), timeout=10.0)
+        inner_srv = subprocess.Popen(
+            [sys.executable, "-c", inner_code],
+            start_new_session=True,
+            env=_child_py_env(src),
+        )
+        assert _wait_until(inner_ready.exists, timeout=10.0)
+        # Inner test server startup left our suite and the other crew's suite untouched.
+        assert our_parent.poll() is None and not our_sig.exists()
+        assert other_parent.poll() is None and not other_sig.exists()
+
+        # Stop our own suite cleanly before testing our server's startup against the other two.
+        our_parent.kill()
+        our_parent.wait(timeout=5)
+        assert _wait_until(
+            lambda: not process_cleanup.find_script_suite_processes(
+                process_cleanup.script_suite_db_hash(queue._db_path)),
+            timeout=4.0,
+        )
+
+        # Start our server: neither the other crew's suite nor the inner test server is signalled.
+        with TestClient(app):
+            pass
+        assert other_parent.poll() is None
+        assert not other_sig.exists()
+        assert inner_srv.poll() is None
+        assert not inner_sig.exists()
+        assert process_cleanup.find_script_suite_processes(
+            process_cleanup.script_suite_db_hash(other_db))
+    finally:
+        for p in (other_parent, our_parent, inner_srv):
+            if p is not None and p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+        for dbp in (other_db, queue._db_path):
+            for members in process_cleanup.find_script_suite_processes(
+                process_cleanup.script_suite_db_hash(dbp)
+            ).values():
+                _kill_pids_quietly(members)
+
+
+@_LINUX_ONLY
+def test_case_8a_ignores_sigterm_killed_after_grace(server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 8a: a process that ignores SIGTERM is killed by real SIGKILL after the grace."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.15")
+    app, queue = server[0](str(tmp_path), {}, notices=[])
+    task = _task("a" * 40)
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    ready = tmp_path / "ready_8a"
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import pathlib, signal, time; "
+         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+         f"pathlib.Path({str(ready)!r}).write_text('ok'); time.sleep(20)"],
+        start_new_session=True,
+        env={**os.environ, process_cleanup.SCRIPT_SUITE_MARKER_ENV: marker},
+    )
+    try:
+        assert _wait_until(ready.exists, timeout=5.0)
+        _seed_in_progress_script_row(queue, task, pgid=child.pid, ticks=int(_stat(child.pid)[19]))
+        started = time.monotonic()
+        with TestClient(app):
+            pass
+        elapsed = time.monotonic() - started
+        child.wait(timeout=5)
+        assert elapsed >= 0.14
+        assert child.returncode == -signal.SIGKILL
+        assert queue.get_task_status(task.task_id) == "pending"
+        assert queue.get_exec_state(task.task_id)["script_pgid"] is None
+        assert any(
+            e["event"] == "script_suite_startup_stop" and e["outcome"] == "stopped"
+            for e in queue.get_exec_state(task.task_id)["events"]
+        )
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+@_LINUX_ONLY
+def test_case_8b_unstoppable_keeps_row_blocked_one_event_retried_later(
+        server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 8b: an unstoppable suite keeps the row blocked with 1 event until a later pass stops it."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.15")
+    lock = tmp_path / "host_full_suite.lock"
+    monkeypatch.setenv("AGENT_CREW_HOST_SUITE_LOCK", str(lock))
+    app, queue = server[0](str(tmp_path), {"test_command": "true"}, notices=[])
+    task = TaskRequest(
+        task_id="test-case-8b", task_type="test", description="Blocked orphan",
+        branch="feature", context={"pr_number": PR, "base_branch": "main",
+                                   "reviewed_sha": "b" * 40, "repo": "owner/repo"})
+    other_pending = TaskRequest(
+        task_id="test-case-8b-other", task_type="test", description="Must not overlap",
+        branch="feature", context={"pr_number": 99, "base_branch": "main",
+                                   "reviewed_sha": "c" * 40, "repo": "owner/repo"})
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    ready = tmp_path / "ready_8b"
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import pathlib, signal, time; "
+         "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+         f"pathlib.Path({str(ready)!r}).write_text('ok'); time.sleep(20)"],
+        start_new_session=True,
+        env={**os.environ, process_cleanup.SCRIPT_SUITE_MARKER_ENV: marker},
+    )
+    try:
+        assert _wait_until(ready.exists, timeout=5.0)
+        child_ticks = int(_stat(child.pid)[19])
+        _seed_in_progress_script_row(
+            queue, task, pgid=child.pid, ticks=child_ticks,
+            slot=str(lock), lease_owner="script:stuck",
+        )
+        queue.enqueue(other_pending)
+
+        # On Linux non-root any process whose /proc/<pid>/environ is readable is owned by our UID
+        # and can always be SIGKILLed; inject EPERM only on SIGKILL for child during pass 1
+        # while /proc and SIGTERM remain real, then restore real os.kill for the later pass.
+        block_sigkill = {"active": True}
+        real_kill = os.kill
+
+        def fault_kill(pid, sig):
+            if block_sigkill["active"] and pid == child.pid and sig == signal.SIGKILL:
+                raise PermissionError("simulated unstoppable process")
+            return real_kill(pid, sig)
+
+        monkeypatch.setattr(process_cleanup.os, "kill", fault_kill)
+        with TestClient(app):
+            assert child.poll() is None
+            assert queue.get_task_status(task.task_id) == "in_progress"
+            st_b = queue.get_exec_state(task.task_id)
+            assert st_b["script_pgid"] == child.pid
+            assert st_b["script_start_ticks"] == child_ticks
+            assert st_b["script_suite_slot"] == str(lock)
+            assert st_b["lease_owner"] == "script:stuck"
+            stop_events = [e for e in st_b["events"] if e["event"] == "script_suite_startup_stop"]
+            assert len(stop_events) == 1 and stop_events[0]["outcome"] == "still_alive"
+            # Must not start a second suite while the old one is still alive.
+            app.state.drain_script_tests()
+            assert queue.get_task_status(other_pending.task_id) == "pending"
+
+            # An intermediate maintenance pass while still unstoppable keeps 1 event and stays blocked.
+            app.state.watchdog_tick(time.time())
+            assert queue.get_task_status(task.task_id) == "in_progress"
+            stop_events_mid = [
+                e for e in queue.get_exec_state(task.task_id)["events"]
+                if e["event"] == "script_suite_startup_stop"
+            ]
+            assert len(stop_events_mid) == 1
+
+            # Restore real unmocked os.kill; later maintenance pass stops child, clears & requeues.
+            block_sigkill["active"] = False
+            app.state.watchdog_tick(time.time())
+            child.wait(timeout=5)
+            assert child.returncode == -signal.SIGKILL
+            assert queue.get_task_status(task.task_id) == "pending"
+            assert queue.get_exec_state(task.task_id)["script_pgid"] is None
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+@_LINUX_ONLY
+@pytest.mark.parametrize("grandchild_ignores_term", [False, True])
+def test_case_9_empty_env_child_goes_with_session(
+        grandchild_ignores_term, server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 9: a test child started with env={} has no marker, yet goes with its session."""
+    monkeypatch.setenv("AGENT_CREW_CANCEL_KILL_GRACE", "0.2")
+    app, queue = server[0](str(tmp_path), {}, notices=[])
+    db_hash = process_cleanup.script_suite_db_hash(queue._db_path)
+    task = _task("a" * 40)
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    ready_addr = f"\0suite-1101-c9-{os.getpid()}-{grandchild_ignores_term}"
+    gc_code = (
+        ("import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(20)"
+         if grandchild_ignores_term else "import time; time.sleep(20)")
+    )
+    (tmp_path / "test_empty_env.py").write_text(
+        "import os, socket, subprocess, sys, time\n"
+        "def test_spawn_empty():\n"
+        f"    gc = subprocess.Popen([sys.executable, '-c', {gc_code!r}], env={{}})\n"
+        "    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:\n"
+        f"        s.sendto(str(gc.pid).encode(), {ready_addr!r})\n"
+        "    time.sleep(20)\n"
+    )
+    command = f"{sys.executable} -m pytest -q -p no:cacheprovider test_empty_env.py"
+    parent, leader_pid, leader_ticks, gc_pids = _spawn_parent_suite(
+        tmp_path, command, ready_addr, expected_ready=1, suite_marker=marker,
+    )
+    gc_pid = gc_pids[0]
+    try:
+        # Confirm grandchild truly has an empty environment (no marker) and shares the session.
+        gc_env = Path(f"/proc/{gc_pid}/environ").read_bytes()
+        assert process_cleanup.SCRIPT_SUITE_MARKER_ENV.encode() not in gc_env
+        assert int(_stat(gc_pid)[3]) == leader_pid
+
+        _seed_in_progress_script_row(queue, task, pgid=leader_pid, ticks=leader_ticks)
+        os.kill(leader_pid, signal.SIGKILL)
+        os.kill(parent.pid, signal.SIGKILL)
+        parent.wait(timeout=5)
+        assert gc_pid in _live_session_pids(leader_pid)
+
+        with TestClient(app):
+            pass
+
+        assert _live_session_pids(leader_pid) == []
+        assert process_cleanup.find_script_suite_processes(db_hash) == {}
+        assert queue.get_task_status(task.task_id) == "pending"
+    finally:
+        if parent.poll() is None:
+            parent.kill()
+            parent.wait(timeout=5)
+        _kill_pids_quietly([*_live_session_pids(leader_pid), gc_pid])
+
+
+@_LINUX_ONLY
+def test_case_10_parity_with_old_launch_marker_refused_and_identity_unchanged(
+        server, project, tmp_path, monkeypatch):  # noqa: F811
+    """Case 10: exit codes 0/1/3/5, output, timeout, SIGINT match old launch; marker refused & unhashed."""
+    work = tmp_path / "parity"
+    work.mkdir()
+    (work / "test_ok.py").write_text("def test_pass():\n    assert True\n")
+    (work / "test_fail.py").write_text("def test_fail():\n    assert False\n")
+    (work / "test_empty.py").write_text("def helper():\n    pass\n")
+    (work / "test_exit3.py").write_text(
+        "import pytest\ndef test_err():\n    pytest.exit('internal', returncode=3)\n"
+    )
+    py = sys.executable
+    cases = [
+        ("exit_0", f"{py} -m pytest -q -p no:cacheprovider test_ok.py", 0),
+        ("exit_1", f"{py} -m pytest -q -p no:cacheprovider test_fail.py", 1),
+        ("exit_3", f"{py} -m pytest -q -p no:cacheprovider test_exit3.py", 3),
+        ("exit_5", f"{py} -m pytest -q -p no:cacheprovider test_empty.py", 5),
+        ("output", f"{py} -c 'import sys; print(\"out-line\"); print(\"err-line\", file=sys.stderr)'", 0),
+        ("sigint", f"{py} -c 'import signal; print(signal.getsignal(signal.SIGINT) is signal.default_int_handler)'", 0),
+        ("sh_trap", "trap", 0),
+    ]
+
+    results: dict[str, dict[str, st.RunOutcome]] = {"0": {}, "1": {}}
+    for switch in ("0", "1"):
+        monkeypatch.setenv("AGENT_CREW_TEST_CANCEL_KILL", switch)
+        for name, cmd, expected_rc in cases:
+            out = st.run_command(
+                cmd, str(work), 15,
+                suite_marker="0123456789abcdef:task-10",
+            )
+            assert out.exit_code == expected_rc, (switch, name, out)
+            results[switch][name] = out
+        timeout_out = st.run_command("sleep 5", str(work), 0.25)
+        assert timeout_out.timed_out is True and timeout_out.exit_code is None
+        results[switch]["timeout"] = timeout_out
+
+    for name, _, _ in cases:
+        assert results["1"][name].exit_code == results["0"][name].exit_code
+    assert results["1"]["output"].output_tail == results["0"]["output"].output_tail
+    assert "out-line" in results["1"]["output"].output_tail
+    assert "err-line" in results["1"]["output"].output_tail
+    assert results["1"]["sigint"].output_tail.strip() == "True"
+    assert results["1"]["sigint"].output_tail == results["0"]["sigint"].output_tail
+    assert results["1"]["sh_trap"].output_tail == results["0"]["sh_trap"].output_tail
+    assert results["1"]["timeout"].timed_out == results["0"]["timeout"].timed_out
+    assert results["1"]["timeout"].exit_code == results["0"]["timeout"].exit_code
+
+    # test_env setting the marker is refused.
+    with pytest.raises(ValueError, match=process_cleanup.SCRIPT_SUITE_MARKER_ENV):
+        st.test_environment(
+            str(work),
+            {"test_env": {process_cleanup.SCRIPT_SUITE_MARKER_ENV: "0123456789abcdef:x"}},
+        )
+
+    # Environment identity hash and fingerprint do not change with the marker or switch.
+    state_cfg = {"test_env": {"PROJECT_TEST_FLAG": "one"}}
+    monkeypatch.setenv("AGENT_CREW_TEST_CANCEL_KILL", "0")
+    id_off = st._test_environment_identity(state_cfg, 1800.0)
+    env_base = st.test_environment(str(work), state_cfg)
+    fp_plain = st.environment_fingerprint(env_base, str(work))
+    monkeypatch.setenv("AGENT_CREW_TEST_CANCEL_KILL", "1")
+    id_on = st._test_environment_identity(state_cfg, 1800.0)
+    fp_with_marker = st.environment_fingerprint(
+        {**env_base, process_cleanup.SCRIPT_SUITE_MARKER_ENV: "0123456789abcdef:t1"},
+        str(work),
+    )
+    assert id_on == id_off
+    assert fp_with_marker == fp_plain
+
+    # End-to-end server wiring: real drain_script_tests injects the exact <db_hash>:<task_id> marker
+    # while leaving the receipt env_fingerprint identical to switch=0.
+    marker_file = tmp_path / "seen_marker.txt"
+    repo, head = project(
+        {"tests/test_a.py": (
+            "import os, pathlib\n"
+            "def test_marker():\n"
+            f"    pathlib.Path({str(marker_file)!r}).write_text("
+            f"os.environ.get({process_cleanup.SCRIPT_SUITE_MARKER_ENV!r}, ''))\n"
+        )},
+        {"tests/test_b.py": "def test_b():\n    assert True\n"},
+    )
+    app, queue = server[0](repo, {"test_command": PYTEST}, notices=[])
+    t_on = TaskRequest(
+        task_id="test-c10-on", task_type="test", description="End-to-end marker on",
+        branch="feature", context={"pr_number": PR, "base_branch": "main",
+                                   "reviewed_sha": head, "repo": "owner/repo"})
+    t_off = TaskRequest(
+        task_id="test-c10-off", task_type="test", description="End-to-end marker off",
+        branch="feature", context={"pr_number": PR, "base_branch": "main",
+                                   "reviewed_sha": head, "repo": "owner/repo",
+                                   "allow_duplicate_review": True})
+    monkeypatch.setenv("AGENT_CREW_TEST_CANCEL_KILL", "1")
+    monkeypatch.setenv("AGENT_CREW_SUITE_RECEIPT_REUSE", "0")
+    queue.enqueue(t_on)
+    with TestClient(app):
+        app.state.drain_script_tests()
+    assert marker_file.read_text() == process_cleanup.script_suite_marker(queue._db_path, t_on.task_id)
+    fp_on = queue.get_task(t_on.task_id).error_info["script_test"]["env_fingerprint"]
+
+    monkeypatch.setenv("AGENT_CREW_TEST_CANCEL_KILL", "0")
+    queue.enqueue(t_off)
+    with TestClient(app):
+        app.state.drain_script_tests()
+    assert marker_file.read_text() == ""
+    fp_off = queue.get_task(t_off.task_id).error_info["script_test"]["env_fingerprint"]
+    assert fp_on == fp_off
+
+
+@_LINUX_ONLY
+def test_case_11_cancel_switch_off_gives_old_launch_no_marker_no_startup_stop(
+        server, tmp_path, monkeypatch):  # noqa: F811
+    """Case 11: AGENT_CREW_TEST_CANCEL_KILL=0 uses /bin/sh -c, no marker, and no startup stop."""
+    monkeypatch.setenv("AGENT_CREW_TEST_CANCEL_KILL", "0")
+    probe = (
+        f"{sys.executable} -c \""
+        "import os, pathlib; "
+        "ppid = os.getppid(); "
+        "cmd = pathlib.Path(f'/proc/{ppid}/cmdline').read_bytes().decode('utf-8', 'replace'); "
+        "print('PARENT=' + cmd.replace('\\x00', ' ').strip()); "
+        "print('HAS_MARKER=' + str('AGENT_CREW_SCRIPT_SUITE' in os.environ))\""
+    )
+    out = st.run_command(probe, str(tmp_path), 10, suite_marker="0123456789abcdef:task-11")
+    assert out.exit_code == 0, out.output_tail
+    assert "PARENT=/bin/sh -c " in out.output_tail
+    assert "HAS_MARKER=False" in out.output_tail
+
+    app, queue = server[0](str(tmp_path), {}, notices=[])
+    task = _task("a" * 40)
+    marker = process_cleanup.script_suite_marker(queue._db_path, task.task_id)
+    sig_log = tmp_path / "c11.sig"
+    ready_file = tmp_path / "c11.ready"
+    child = subprocess.Popen(
+        [sys.executable, "-c",
+         "import pathlib, signal, time; "
+         f"signal.signal(signal.SIGTERM, lambda s, f: pathlib.Path({str(sig_log)!r}).write_text('TERM')); "
+         f"pathlib.Path({str(ready_file)!r}).write_text('ok'); time.sleep(20)"],
+        start_new_session=True,
+        env={**os.environ, process_cleanup.SCRIPT_SUITE_MARKER_ENV: marker},
+    )
+    try:
+        assert _wait_until(ready_file.exists, timeout=5.0)
+        _seed_in_progress_script_row(queue, task, pgid=child.pid, ticks=int(_stat(child.pid)[19]))
+        with TestClient(app):
+            pass
+        assert child.poll() is None
+        assert not sig_log.exists()
+        events = queue.get_exec_state(task.task_id)["events"]
+        assert not any(e["event"] == "script_suite_startup_stop" for e in events)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
 
 
 # ── Part D: One slot per row + script_test_head_failed (cases 58-64) ──

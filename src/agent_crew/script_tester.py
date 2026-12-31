@@ -38,7 +38,8 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 from agent_crew.process_cleanup import (
-    kill_session, parent_death_preexec, process_stat, session_members,
+    SCRIPT_SUITE_MARKER_ENV, kill_session, parent_death_preexec,
+    process_stat, script_suite_leader_argv, session_members,
 )
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
@@ -807,14 +808,21 @@ def _stop_child_group(proc: subprocess.Popen, start_ticks: Optional[int], grace_
 def run_command(command: str, cwd: str, timeout_s: float, *, env: Optional[Mapping[str, str]] = None,
                 set_group: Optional[GroupWriter] = None, cancel_event: Optional[threading.Event] = None,
                 pr_monitor: Optional[_PRMonitor] = None, clock: Callable[[], float] = time.monotonic,
-                kill_grace_s: Optional[float] = None) -> RunOutcome:
+                kill_grace_s: Optional[float] = None,
+                suite_marker: Optional[str] = None) -> RunOutcome:
     """Run ``command`` in ``cwd``; stop on cancel/PR close or kill on timeout."""
     started, cancel_kill = clock(), cancel_kill_enabled()
+    child_env = dict(env) if env is not None else test_environment(cwd, {})
+    if cancel_kill and suite_marker:
+        child_env[SCRIPT_SUITE_MARKER_ENV] = suite_marker
+    elif not cancel_kill:
+        child_env.pop(SCRIPT_SUITE_MARKER_ENV, None)
+    argv = script_suite_leader_argv(command) if cancel_kill else ["/bin/sh", "-c", command]
     proc = subprocess.Popen(
-        ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, start_new_session=True,
         preexec_fn=parent_death_preexec(signal.SIGTERM) if cancel_kill else None,
-        env=dict(env) if env is not None else test_environment(cwd, {}))
+        env=child_env)
     start_ticks = process_stat(proc.pid)[1]
     if cancel_kill and set_group:
         try:
@@ -1927,6 +1935,7 @@ def integration_test_task(task, repo: str, project: str, has_snapshot: bool = Fa
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
                       runner: Optional[Callable] = None,
                       set_group: Optional[GroupWriter] = None,
+                      suite_marker: Optional[str] = None,
                       receipt_lookup: Optional[ReceiptLookup] = None,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
     """Run one script test. Hand-offs and abandoned waits propagate to the server."""
@@ -1954,7 +1963,9 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
         has_snapshot = _has_snapshot(cache_dir, base_sha)
         force_full = integration_test_task(task, repo, project, has_snapshot)
         if runner is None:
-            runner = partial(run_command, set_group=set_group) if set_group else run_command
+            extra = {**({"set_group": set_group} if set_group else {}),
+                     **({"suite_marker": suite_marker} if suite_marker else {})}
+            runner = partial(run_command, **extra) if extra else run_command
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
                                  receipt_lookup=receipt_lookup,
@@ -2026,6 +2037,7 @@ def _receipt_digest(value: Mapping) -> str:
 def environment_fingerprint(env: Mapping, checkout: str) -> str:
     """Hash explicit names/values; normalize only the generated checkout path."""
     values = dict(env)
+    values.pop(SCRIPT_SUITE_MARKER_ENV, None)
     if values.get("PYTHONPATH") == os.path.join(checkout, "src"):
         values["PYTHONPATH"] = "<CHECKOUT>/src"
     return _receipt_digest(values)
