@@ -7,18 +7,11 @@ import math
 import os
 import time
 from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from agent_crew.process_cleanup import process_stat as _process_stat
-
 logger = logging.getLogger(__name__)
-
-# The current command can publish its actual lock path without inferring
-# ownership from metadata left by another process or an earlier suite.
-held_suite_slot: ContextVar[str | None] = ContextVar("held_suite_slot", default=None)
 
 _POLL_S = 120.0
 _QUEUE_RETRY_S = 1.0
@@ -102,6 +95,15 @@ def _ticket_sort_key(ticket, now_mono: float, now_wall: float):
     prio = ticket["priority"]
     eff = prio if prio <= 0 else max(0, prio - int(age_s // _AGE_STEP_S))
     return (eff, -age_s, ticket["enqueued_at"])
+
+
+def _process_stat(pid):
+    """Linux stat fields 3 and 22, after the (possibly parenthesized) comm."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_bytes().rsplit(b") ", 1)[1].split()
+        return fields[0], int(fields[19])
+    except (OSError, IndexError, ValueError):
+        return None, None
 
 
 def _live_ticket(ticket, now):
@@ -348,11 +350,7 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                 delay = max(0.0, next_check - clock())
                 slept = True
                 sleep(min(_QUEUE_RETRY_S, delay) if retrying_queue else delay)
-            token = held_suite_slot.set(handles[slot].name)
-            try:
-                yield receipt
-            finally:
-                held_suite_slot.reset(token)
+            yield receipt
         except HostSuiteAbandoned as exc:
             abandoned = exc
             raise

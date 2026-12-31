@@ -736,24 +736,25 @@ def test_watchdog_uses_two_suite_timeouts_for_running_script_test(
     queue = TaskQueue(db)
     queue.enqueue(TaskRequest(task_id=f"test-{claim_source}", task_type="test",
                               description="script test", branch="main"))
-    started_at = time.time()
-    with sqlite3.connect(db) as conn:
-        conn.execute(
-            "UPDATE tasks SET status='in_progress', claim_source=?, "
-            "last_activity_at=?, dispatched_at=?, lease_owner=?, "
-            "dispatch_agent='script', dispatch_target='script_tester' WHERE task_id=?",
-            (claim_source, started_at, started_at,
-             "script:pid:1" if claim_source == "dispatcher" else None,
-             f"test-{claim_source}"))
-    queue.patch_context(f"test-{claim_source}", {
-        "script_test_timeout_s": 1200, "script_test_rerun_budget_s": 900})
-    # The running suite uses the config captured at dispatch, even if the
-    # project state is edited while it runs.
-    state_path.write_text(json.dumps({"test_timeout_s": 1}))
     app = create_app(db, pane_map={"tester": "%3"} if claim_source == "dispatcher" else {},
                      state_path=str(state_path),
                      timeout_seconds=900, watchdog_disabled=True, anomaly_disabled=True)
     with TestClient(app):
+        # Insert after recovery to model a live claim of this server.
+        started_at = time.time()
+        with sqlite3.connect(db) as conn:
+            conn.execute(
+                "UPDATE tasks SET status='in_progress', claim_source=?, "
+                "last_activity_at=?, dispatched_at=?, lease_owner=?, "
+                "dispatch_agent='script', dispatch_target='script_tester' WHERE task_id=?",
+                (claim_source, started_at, started_at,
+                 "script:pid:1" if claim_source == "dispatcher" else None,
+                 f"test-{claim_source}"))
+        queue.patch_context(f"test-{claim_source}", {
+            "script_test_timeout_s": 1200, "script_test_rerun_budget_s": 900})
+        # The running suite uses the config captured at dispatch, even if the
+        # project state is edited while it runs.
+        state_path.write_text(json.dumps({"test_timeout_s": 1}))
         early = app.state.watchdog_tick(started_at + 901)
         assert early["timed_out"] == []
         assert queue.get_task_status(f"test-{claim_source}") == "in_progress"
@@ -798,8 +799,22 @@ def test_watchdog_keeps_provider_test_on_dispatcher_reap_under_script_default(
 
 # ── server: the real test-stage path, with provider calls counted ───────────
 
+def suite_manager_available():
+    from agent_crew.suite_scope import _ROOT
+    return (os.access(_ROOT / "cgroup.kill", os.W_OK)
+            and os.path.exists(f"/run/user/{os.getuid()}/bus"))
+
+
+@pytest.fixture
+def real_suite_manager():
+    if not suite_manager_available():
+        pytest.skip("requires systemd user manager and cgroup v2 cgroup.kill")
+
+
 @pytest.fixture
 def server(tmp_path, monkeypatch):
+    if not suite_manager_available():
+        monkeypatch.setenv(script_tester.CANCEL_KILL_ENV, "0")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     pushes, spawns, merges = [], [], []
 

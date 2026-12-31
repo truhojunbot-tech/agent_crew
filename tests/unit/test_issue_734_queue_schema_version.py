@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from agent_crew.protocol import TaskRequest
 from agent_crew.queue import QUEUE_SCHEMA_VERSION, TaskQueue
 from agent_crew.server import create_app
 
@@ -33,7 +32,6 @@ SCHEMA_SIGNATURES = {
     14: "fcc2916be2a7dde3a75bd85442da5312790f5e3ee560746a27c11202a40cc39b",
     15: "2389720fd125ff808b449683f4e2a6d41595f568c85d5726c7a5ca99ee9ef7b0",
     16: "bb8b8feb296d214b2988a9aff99ad1bb5f89a0402bb69bcd10384c2f7c0f2ced",
-    17: "d2cde93f602683d9fd258fa20a5df6e9c1cc92faeba96ed788d8051dc88fdf86",
 }
 _SOURCE_ROOT = Path(__file__).resolve().parents[2] / "src" / "agent_crew"
 _DDL_SOURCES = {
@@ -214,25 +212,3 @@ def test_version_14_merge_receipt_keeps_unknown_repository(tmp_path):
         assert receipt["state"] == "done"
         assert receipt["pr_number"] == 1
         assert receipt["merge_repo"] is None
-
-
-def test_version_16_db_gains_nullable_script_and_suite_columns_idempotently(tmp_path):
-    """#1101/#1377: existing leases start with no recorded group or suite wait."""
-    db = str(tmp_path / "tasks.db")
-    queue = TaskQueue(db)
-    queue.enqueue(TaskRequest(task_id="legacy", task_type="test", description="Run suite"))
-    queue.dequeue(agent="script", role="tester")
-    queue.record_dispatch("legacy", channel="api", agent="script",
-                          target="script_tester", lease_owner="script:legacy")
-    new_columns = (
-        "script_pgid", "script_start_ticks", "script_suite_slot",
-        "suite_enqueued_at", "suite_enqueued_wall",
-        "suite_boot_id", "suite_slot_acquired_at", "suite_wait_inherited_by",
-    )
-    with sqlite3.connect(db) as conn:
-        for column in new_columns:
-            conn.execute(f"ALTER TABLE tasks DROP COLUMN {column}")
-    for _ in range(2):
-        state = TaskQueue(db).get_exec_state("legacy")
-        assert state["lease_owner"] == "script:legacy"
-        assert all(state[column] is None for column in new_columns)

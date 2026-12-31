@@ -737,7 +737,7 @@ _TYPE_TO_ROLE = {
 
 # Bump when tasks.db DDL or CLI write semantics change. The CLI and server
 # compare this protocol version before the CLI opens a served DB for writing.
-QUEUE_SCHEMA_VERSION = 17
+QUEUE_SCHEMA_VERSION = 16
 
 _DDL_GATES = """
 CREATE TABLE IF NOT EXISTS gates (
@@ -869,14 +869,6 @@ _EXEC_STATE_COLUMN_TYPES = (
     ("last_heartbeat_at", "REAL"),
     ("last_heartbeat_source", "TEXT"),
     ("result_posted_at", "REAL"),
-    ("script_pgid", "INTEGER"),
-    ("script_start_ticks", "INTEGER"),
-    ("script_suite_slot", "TEXT"),
-    ("suite_enqueued_at", "INTEGER"),
-    ("suite_enqueued_wall", "REAL"),
-    ("suite_boot_id", "TEXT"),
-    ("suite_slot_acquired_at", "REAL"),
-    ("suite_wait_inherited_by", "TEXT"),
 )
 _DDL_MIGRATE_EXEC_STATE_COLUMNS = tuple(
     f"ALTER TABLE tasks ADD COLUMN {name} {sql_type} DEFAULT NULL"
@@ -4231,12 +4223,8 @@ class TaskQueue:
                     or _normalize_pr_number(context.get("pr_number")),
                 ),
             )
-            if task.task_type == "test":
-                self._inherit_suite_wait_on(
-                    conn, task.task_id, task.project,
-                    _normalize_pr_number(task.pr_number)
-                    or _normalize_pr_number(context.get("pr_number")),
-                    self._suite_head_sha(context))
+            if task.task_type == "test" and task.project:
+                self._inherit_suite_wait_on(conn, task, context, admit_at)
             if _work_intent is not None:
                 self._insert_work_intent_on(conn, _work_intent, task.task_id, admit_at,
                                             blocked=bool(owner_conflict))
@@ -9855,8 +9843,7 @@ class TaskQueue:
         try:
             conn.execute("SAVEPOINT exec_end")
             conn.execute(
-                "UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL,"
-                " script_pgid = NULL, script_start_ticks = NULL, script_suite_slot = NULL"
+                "UPDATE tasks SET lease_owner = NULL, lease_expires_at = NULL"
                 + (", result_posted_at = ?" if posted else "") + " WHERE task_id = ?",
                 ((at, task_id) if posted else (task_id,)))
             self._append_exec_event_on(conn, task_id, event, at, **fields)
@@ -10051,7 +10038,6 @@ class TaskQueue:
                 cur = conn.execute(
                     "UPDATE tasks SET dispatched_at = ?, dispatch_channel = ?, dispatch_agent = ?,"
                     " dispatch_target = ?, dispatch_attempt = COALESCE(dispatch_attempt, 0) + 1,"
-                    " script_pgid = NULL, script_start_ticks = NULL, script_suite_slot = NULL,"
                     " lease_owner = ?, lease_expires_at = ?"
                     " WHERE task_id = ?",
                     (at, channel, agent, target, lease_owner, expires, task_id),
@@ -10106,72 +10092,48 @@ class TaskQueue:
                 raise
         return None
 
-    @staticmethod
-    def _suite_head_sha(context: dict) -> str:
-        return next((v.strip().lower() for k in ("reviewed_sha", "expected_head_sha", "head_sha")
-                     if isinstance(v := context.get(k), str) and v.strip()), "")
-    @classmethod
-    def _inherit_suite_wait_on(cls, conn, task_id: str, project: str, pr_number: Optional[int], head_sha: str) -> bool:
-        """Transfer first-enqueue wait time once from a prior unstarted row (#1101)."""
-        if not (project and pr_number and head_sha):
-            return False
-        for row in conn.execute(
-            "SELECT task_id, pr_number, context, suite_enqueued_at, suite_enqueued_wall, suite_boot_id FROM tasks "
-            "WHERE project=? AND task_type='test' AND task_id<>? AND status IN ('cancelled','failed','needs_human','timed_out') "
-            "AND suite_enqueued_at IS NOT NULL AND suite_slot_acquired_at IS NULL AND suite_wait_inherited_by IS NULL "
-            "ORDER BY COALESCE(suite_enqueued_wall, 0) ASC, suite_enqueued_at ASC", (project, task_id)):
-            old_ctx = _stored_context(row["context"], row["task_id"])
-            old_pr = _normalize_pr_number(row["pr_number"]) or _normalize_pr_number(old_ctx.get("pr_number"))
-            if old_pr == pr_number and cls._suite_head_sha(old_ctx) == head_sha and conn.execute(
-                "UPDATE tasks SET suite_wait_inherited_by=? WHERE task_id=? AND suite_wait_inherited_by IS NULL",
-                (task_id, row["task_id"])).rowcount:
-                conn.execute(
-                    "UPDATE tasks SET suite_enqueued_at=?, suite_enqueued_wall=?, suite_boot_id=?, "
-                    "suite_wait_inherited_by=? WHERE task_id=? AND suite_enqueued_at IS NULL",
-                    (row["suite_enqueued_at"], row["suite_enqueued_wall"], row["suite_boot_id"],
-                     f"inherited:{row['task_id']}", task_id))
-                return True
-        return False
-    def _exec_update(self, sql: str, params: tuple, *, retry: bool = True) -> int:
-        def _write() -> int:
-            with contextlib.closing(self._connect()) as conn:
-                cur = conn.execute(sql, params)
-                conn.commit()
-                return cur.rowcount
-        return retry_on_sqlite_lock(_write) if retry else _write()
-    def record_suite_enqueue(self, task_id: str, *, enqueued_at: int,
-                             enqueued_wall: Optional[float] = None, boot_id: Optional[str] = None) -> None:
-        self._exec_update(
-            "UPDATE tasks SET suite_enqueued_at=?, suite_enqueued_wall=?, suite_boot_id=? "
-            "WHERE task_id=? AND suite_enqueued_at IS NULL", (enqueued_at, enqueued_wall, boot_id, task_id))
-    def record_suite_slot_acquired(self, task_id: str, *, at: Optional[float] = None) -> None:
-        self._exec_update(
-            "UPDATE tasks SET suite_slot_acquired_at=COALESCE(suite_slot_acquired_at,?) WHERE task_id=?",
-            (time.time() if at is None else at, task_id))
-    def get_suite_wait_state(self, task_id: str) -> Optional[dict]:
+    def script_claims(self):
+        with contextlib.closing(self._connect()) as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT task_id FROM tasks WHERE status='in_progress' AND task_type='test' "
+                "AND (claim_source='script_tester' OR (claim_source='dispatcher' AND claimed_by_agent='script') "
+                "OR (dispatch_agent='script' AND dispatch_target='script_tester' AND lease_owner LIKE 'script:%'))")}
+
+    def _inherit_suite_wait_on(self, conn, task, context, at):
+        """Transfer a first ticket once, in the enqueue transaction (schema 16)."""
+        def head(ctx):
+            return next((v.strip().lower() for k in ("reviewed_sha", "expected_head_sha", "head_sha")
+                         if isinstance(v := ctx.get(k), str) and v.strip()), "")
+
+        pr = _normalize_pr_number(task.pr_number) or _normalize_pr_number(context.get("pr_number"))
+        if not pr or not head(context):
+            return
+        for tid, raw, fields in conn.execute(
+            "SELECT t.task_id, t.context, e.fields FROM tasks t JOIN task_exec_events e ON t.task_id=e.task_id "
+            "WHERE t.project=? AND t.pr_number=? AND t.task_type='test' AND e.event='suite_enqueued' "
+            "AND t.status IN ('cancelled','failed','needs_human','timed_out') "
+            "AND NOT EXISTS (SELECT 1 FROM task_exec_events x WHERE x.task_id=t.task_id "
+            "AND x.event IN ('suite_slot_acquired','suite_wait_transferred')) ORDER BY e.event_id",
+            (task.project, pr)):
+            if head(_stored_context(raw, tid)) == head(context):
+                self._append_exec_event_on(conn, tid, "suite_wait_transferred", at, successor=task.task_id)
+                self._append_exec_event_on(conn, task.task_id, "suite_wait_inherited", at, **json.loads(fields))
+                return
+
+    def record_suite_enqueue(self, task_id, **fields):
+        if not self.get_suite_wait_state(task_id):
+            self.record_exec_event(task_id, "suite_enqueued", **fields)
+
+    def record_suite_slot_acquired(self, task_id, *, at=None):
+        self.record_exec_event(task_id, "suite_slot_acquired", at=at)
+
+    def get_suite_wait_state(self, task_id):
         with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
-                "SELECT suite_enqueued_at, suite_enqueued_wall, suite_boot_id, suite_slot_acquired_at "
-                "FROM tasks WHERE task_id=?", (task_id,)).fetchone()
-            return None if row is None or row["suite_enqueued_at"] is None else {
-                "ticket_id": "", "enqueued_at": row["suite_enqueued_at"], "enqueued_wall": row["suite_enqueued_wall"],
-                "boot_id": row["suite_boot_id"], "slot_acquired_at": row["suite_slot_acquired_at"]}
-    def set_script_group(self, task_id: str, lease_owner: str, pgid: Optional[int],
-                         start_ticks: Optional[int], slot: Optional[str] = None) -> bool:
-        return bool(self._exec_update(
-            "UPDATE tasks SET script_pgid=?, script_start_ticks=?, script_suite_slot=? "
-            "WHERE task_id=? AND status='in_progress' AND lease_owner=? "
-            "AND task_type='test' AND dispatch_agent='script' AND dispatch_target='script_tester'",
-            (pgid, start_ticks, slot, task_id, lease_owner), retry=False))
-    def list_script_suite_orphans(self) -> list[dict]:
-        with contextlib.closing(self._connect()) as conn:
-            return [dict(r) for r in conn.execute(
-                "SELECT task_id, status, claim_source, lease_owner, script_pgid, suite_enqueued_at FROM tasks "
-                "WHERE task_type='test' AND dispatch_agent='script' AND dispatch_target='script_tester' "
-                "AND (status='in_progress' OR script_pgid IS NOT NULL)")]
-    def clear_script_group(self, task_id: str) -> None:
-        self._exec_update(
-            "UPDATE tasks SET script_pgid=NULL, script_start_ticks=NULL, script_suite_slot=NULL WHERE task_id=?", (task_id,))
+                "SELECT fields FROM task_exec_events WHERE task_id=? "
+                "AND event IN ('suite_enqueued','suite_wait_inherited') ORDER BY event_id LIMIT 1",
+                (task_id,)).fetchone()
+            return {"ticket_id": "", **json.loads(row[0])} if row else None
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
                              lease_owner: Optional[str] = None,
@@ -11109,7 +11071,6 @@ class TaskQueue:
 
     def cancel_with_binding(self, task_id: str, *, reason: str = CANCEL_REASON_ATTEMPT,
                             expected_status: Optional[str] = None,
-                            script_group_out: Optional[list[tuple[int, int]]] = None,
                             stale_before: Optional[float] = None,
                             expected_head_sha: Optional[str] = None,
                             release_backfill: bool = False,
@@ -11155,8 +11116,7 @@ class TaskQueue:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, receipt_id, dispatch_pane_id, last_activity_at, "
-                "last_heartbeat_at, context, task_type, dispatch_agent, dispatch_target, "
-                "script_pgid, script_start_ticks FROM tasks WHERE task_id = ?",
+                "last_heartbeat_at, context FROM tasks WHERE task_id = ?",
                 (task_id,)).fetchone()
             if row is None:
                 conn.execute("ROLLBACK")
@@ -11233,10 +11193,6 @@ class TaskQueue:
                 _task_state.transition(conn, dependent[0], "orphan_dependent",
                                        ("pending", "in_progress"))
             conn.commit()
-            if (script_group_out is not None and status == "in_progress"
-                    and row["task_type"] == "test" and row["dispatch_agent"] == "script"
-                    and row["dispatch_target"] == "script_tester" and row["script_pgid"]):
-                script_group_out.append((row["script_pgid"], row["script_start_ticks"]))
             return True, status, pane
         finally:
             conn.close()

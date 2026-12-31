@@ -33,14 +33,12 @@ import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
-from functools import partial
+from queue import Queue
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from agent_crew.process_cleanup import (
-    SCRIPT_SUITE_MARKER_ENV, kill_session, parent_death_preexec,
-    process_stat, script_suite_leader_argv, session_members,
-)
+from agent_crew import suite_scope
+from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
 from agent_crew.host_suite import (
@@ -111,7 +109,7 @@ PR_CHECK_ENV = "AGENT_CREW_TEST_PR_CHECK"
 CANCEL_KILL_ENV = "AGENT_CREW_TEST_CANCEL_KILL"
 ONE_SLOT_ENV = "AGENT_CREW_TEST_ONE_SLOT"
 DEFAULT_MAX_LOAD, DEFAULT_WORKERS, LOAD_RECHECK_S, LOAD_MAX_WAIT_S = 20.0, 4, 120.0, 3600.0
-PR_CHECK_INTERVAL_S, PR_CLOSED_CONFIRM_S, _COMMAND_POLL_S = 300.0, 60.0, 0.25
+PR_CHECK_INTERVAL_S, PR_CLOSED_CONFIRM_S, _COMMAND_POLL_S = 240.0, 60.0, 0.25
 HOST_BUSY_WAIT_EVENT = "host_busy_wait"
 HEAD_FAILED_EVENT = "script_test_head_failed"
 PR_CHECK_UNREAD_EVENT = "script_test_pr_check_unread"
@@ -133,51 +131,64 @@ def _script_kill_grace() -> float:
                 return val
     return 10.0
 
+
 class _PRMonitor:
-    """Check PR state at slot acquisition and every 5 minutes during a run (#1101)."""
+    """Serial reads on a private daemon. Only the run thread acts on answers."""
 
-    def __init__(self, read_state: Callable[[], str], *, clock: Callable[[], float] = time.monotonic,
-                 on_error: Optional[Callable[[dict], None]] = None,
-                 interval_s: float = PR_CHECK_INTERVAL_S, confirm_s: float = PR_CLOSED_CONFIRM_S):
-        self._read_state, self._clock, self._on_error = read_state, clock, on_error
-        self._interval_s, self._confirm_s = interval_s, confirm_s
-        self._next_check_at = self._first_closed_at = None
-        self._unread_logged = False
+    def __init__(self, read_state, *, clock=time.monotonic, on_error=None, cancel_event=None,
+                 interval_s=PR_CHECK_INTERVAL_S, confirm_s=PR_CLOSED_CONFIRM_S):
+        self.clock, self.on_error, self.cancel = clock, on_error, cancel_event
+        self.interval, self.confirm = interval_s, confirm_s
+        self.due = self.deadline = math.inf
+        self.closed = self.unread = False
+        self.requests, self.done = Queue(), threading.Event()
+        self.done.set()
 
-    def _read(self) -> str:
-        try:
-            state = self._read_state()
-        except Exception:
-            state = "unknown"
-        if state in ("open", "closed", "merged"):
-            if state == "open":
-                self._unread_logged = False
-            return state
-        if not self._unread_logged and self._on_error:
-            self._unread_logged = True
-            self._on_error({"state": str(state or "unknown")})
-        return "unknown"
+        def worker():
+            while self.requests.get():
+                try:
+                    self.state = read_state()
+                except Exception:
+                    self.state = "unknown"
+                self.finished = time.monotonic()
+                self.done.set()
 
-    def check_now(self) -> Optional[str]:
-        state = self._read()
-        self._first_closed_at, self._next_check_at = None, self._clock() + self._interval_s
-        return f"pr_{state}" if state in ("closed", "merged") else None
+        threading.Thread(target=worker, daemon=True, name="script-pr-state").start()
 
-    def poll(self, now: float) -> Optional[str]:
-        if self._next_check_at is None:
-            self._next_check_at = now + self._interval_s
-        if now < self._next_check_at:
-            return None
-        if (state := self._read()) not in ("closed", "merged"):
-            self._first_closed_at, self._next_check_at = None, now + self._interval_s
-            return None
-        if self._first_closed_at is None:
-            self._first_closed_at, self._next_check_at = now, now + self._confirm_s
-            return None
-        if now - self._first_closed_at >= self._confirm_s:
-            return f"pr_{state}"
-        self._next_check_at = self._first_closed_at + self._confirm_s
-        return None
+    def close(self):
+        self.requests.put(False)
+
+    def poll(self, *, immediate=False):
+        now = self.clock()
+        # A first mid-run closed answer always gets its confirmation window,
+        # including across collection, head, base and rerun boundaries.
+        immediate = immediate and not self.closed
+        if now >= self.due or immediate:
+            if self.deadline == math.inf and self.done.is_set():
+                self.done.clear()
+                self.requests.put(True)
+                self.deadline, self.due = time.monotonic() + 15, math.inf
+        if self.deadline == math.inf:
+            return
+        while not self.done.is_set() and time.monotonic() < self.deadline:
+            if not immediate:
+                return
+            if self.cancel and self.cancel.is_set():
+                raise HostSuiteAbandoned("cancelled")
+            self.done.wait(min(_COMMAND_POLL_S, max(0, self.deadline - time.monotonic())))
+        state = self.state if self.done.is_set() and self.finished <= self.deadline else "unknown"
+        self.deadline = math.inf
+        now = self.clock()
+        if state in ("closed", "merged"):
+            if immediate or self.closed:
+                raise HostSuiteAbandoned(f"pr_{state}")
+            self.closed = True
+        elif state == "open":
+            self.closed = self.unread = False
+        elif not self.unread and self.on_error:
+            self.unread = True
+            self.on_error({"state": str(state or "unknown")})
+        self.due = now + (self.confirm if self.closed else self.interval)
 
 
 def read_load_5m() -> Optional[float]:
@@ -222,6 +233,7 @@ class HostLoadGate:
     on_acquired: Optional[Callable[[], None]] = None
     check_active: Optional[Callable[[], bool]] = None
     cancel_event: Optional[threading.Event] = None
+    monitor: Optional[_PRMonitor] = None
     read_pr_state: Optional[Callable[[], str]] = None
     on_pr_check_error: Optional[Callable[[dict], None]] = None
     on_head_failed: Optional[Callable[[dict], None]] = None
@@ -359,8 +371,8 @@ def _pytest_interpreters(words: list[str], env: Mapping[str, str],
 def _target_has_xdist(interpreter: str, env: Mapping[str, str], cwd: str) -> bool:
     """Whether the interpreter the command runs pytest with can import xdist."""
     try:
-        return subprocess.run([interpreter, "-c", "import xdist"], cwd=cwd, env=dict(env),
-                              capture_output=True, timeout=60).returncode == 0
+        return suite_scope.capture([interpreter, "-c", "import xdist"], cwd=cwd, env=dict(env),
+                              timeout=60).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -741,141 +753,48 @@ def _test_environment_identity(state: Optional[Mapping], timeout_s: float) -> st
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def _has_original_member(pgid: int, members: Mapping[int, Optional[int]]) -> bool:
-    return any(ticks is not None and members.get(pid) == ticks for pid, ticks in session_members(pgid))
-
-def _kill_group_and_session(pgid: int) -> list[int]:
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(pgid, signal.SIGKILL)
-    return kill_session(pgid, signal.SIGKILL)
-
-def _wait_group_exit(pgid: int, start_ticks: Optional[int], members: Mapping[int, Optional[int]],
-                     deadline: float, *, check_leader: bool = True) -> str:
-    while True:
-        current = process_stat(pgid)[1] if check_leader else None
-        if current is None and not _has_original_member(pgid, members):
-            return "gone"
-        if current is not None and current != start_ticks:
-            return "recycled"
-        if (remaining := deadline - time.monotonic()) <= 0:
-            return "alive"
-        time.sleep(min(0.05, remaining))
-
-def terminate_script_group(pgid: int, start_ticks: int, grace_s: float) -> str:
-    """Signal only the recorded session leader, rechecking identity at escalation."""
-    if not (isinstance(pgid, int) and pgid > 1 and isinstance(start_ticks, int)):
-        return "process_group_unavailable"
-    try:
-        if os.getsid(pgid) != pgid or process_stat(pgid)[1] != start_ticks:
-            return "process_group_unavailable"
-        members = dict(session_members(pgid))
-        if process_stat(pgid)[1] != start_ticks:
-            return "process_group_unavailable"
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        return "process_group_unavailable"
-    state = _wait_group_exit(pgid, start_ticks, members, time.monotonic() + max(0.0, grace_s))
-    if state != "alive":
-        return "script_group_terminated" if state == "gone" else "process_group_unavailable"
-    try:
-        with suppress(ProcessLookupError):
-            os.killpg(pgid, signal.SIGKILL)
-        kill_session(pgid, signal.SIGKILL)
-    except PermissionError:
-        return "process_group_unavailable"
-    return "script_group_terminated"
-
-GroupWriter = Callable[[Optional[int], Optional[int]], bool]
-
-def _stop_child_group(proc: subprocess.Popen, start_ticks: Optional[int], grace_s: float) -> None:
-    """SIGTERM process group, wait up to grace_s, then SIGKILL group and session."""
-    members, deadline = dict(session_members(proc.pid)), time.monotonic() + max(0.0, grace_s)
-    with suppress(ProcessLookupError, PermissionError):
-        os.killpg(proc.pid, signal.SIGTERM)
-    try:
-        proc.communicate(timeout=max(0.0, grace_s))
-    except subprocess.TimeoutExpired:
-        current = process_stat(proc.pid)[1]
-        if (proc.returncode is None or current == start_ticks
-                or (current is None and _has_original_member(proc.pid, members))):
-            _kill_group_and_session(proc.pid)
-        proc.communicate()
-        return
-    if _wait_group_exit(proc.pid, start_ticks, members, deadline, check_leader=False) == "alive":
-        _kill_group_and_session(proc.pid)
-
-
-def run_command(command: str, cwd: str, timeout_s: float, *, env: Optional[Mapping[str, str]] = None,
-                set_group: Optional[GroupWriter] = None, cancel_event: Optional[threading.Event] = None,
-                pr_monitor: Optional[_PRMonitor] = None, clock: Callable[[], float] = time.monotonic,
-                kill_grace_s: Optional[float] = None,
-                suite_marker: Optional[str] = None) -> RunOutcome:
-    """Run ``command`` in ``cwd``; stop on cancel/PR close or kill on timeout."""
-    started, cancel_kill = clock(), cancel_kill_enabled()
-    child_env = dict(env) if env is not None else test_environment(cwd, {})
-    if cancel_kill and suite_marker:
-        child_env[SCRIPT_SUITE_MARKER_ENV] = suite_marker
-    elif not cancel_kill:
-        child_env.pop(SCRIPT_SUITE_MARKER_ENV, None)
-    argv = script_suite_leader_argv(command) if cancel_kill else ["/bin/sh", "-c", command]
-    proc = subprocess.Popen(
-        argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, start_new_session=True,
-        preexec_fn=parent_death_preexec(signal.SIGTERM) if cancel_kill else None,
-        env=child_env)
-    start_ticks = process_stat(proc.pid)[1]
-    if cancel_kill and set_group:
+def run_command(command: str, cwd: str, timeout_s: float,
+                *, env: Optional[Mapping[str, str]] = None) -> RunOutcome:
+    """Run within the owning test row, or use the original standalone launcher."""
+    started = time.monotonic()
+    if run := suite_scope.current.get():
         try:
-            if start_ticks is None or not set_group(proc.pid, start_ticks):
-                raise RuntimeError("cannot identify script process group") if start_ticks is None else HostSuiteAbandoned("lease_changed")
-        except BaseException:
-            _kill_group_and_session(proc.pid)
-            proc.communicate()
-            raise
-    timed_out, abandoned_reason, output = False, None, ""
-    watch = (cancel_kill and cancel_event is not None) or pr_monitor is not None
-    grace = _script_kill_grace() if kill_grace_s is None else kill_grace_s
+            result = run.launch(["/bin/sh", "-c", command], cwd=cwd, timeout=timeout_s, merged=True,
+                                env=env if env is not None else test_environment(cwd, {}))
+            return _outcome(result.returncode, result.stdout, started)
+        except subprocess.TimeoutExpired as exc:
+            return _outcome(None, exc.output, started)
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, start_new_session=True,
+        env=dict(env) if env is not None else test_environment(cwd, {}))
+    timed_out = False
     try:
-        while True:
-            now = clock()
-            if cancel_kill and cancel_event is not None and cancel_event.is_set():
-                abandoned_reason = "cancelled"
-                break
-            if pr_monitor is not None and (pr_reason := pr_monitor.poll(now)):
-                abandoned_reason = pr_reason
-                break
-            if (remaining := timeout_s - (now - started)) <= 0:
-                timed_out = True
-                break
-            try:
-                output, _ = proc.communicate(timeout=min(_COMMAND_POLL_S, remaining) if watch else remaining)
-                break
-            except subprocess.TimeoutExpired:
-                if not watch:
-                    timed_out = True
-                    break
-        if abandoned_reason is not None:
-            _stop_child_group(proc, start_ticks, grace)
-            raise HostSuiteAbandoned(abandoned_reason)
-        if timed_out:
+        output, _ = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            session_killed = kill_session(proc.pid, signal.SIGKILL)
             logger.warning("script test timeout: pid=%s session_killed=%s",
-                           proc.pid, _kill_group_and_session(proc.pid))
-            output, _ = proc.communicate()
-    finally:
-        if cancel_kill and set_group and not set_group(None, None) and abandoned_reason is None:
-            raise HostSuiteAbandoned("lease_changed")
-    if cancel_kill and cancel_event is not None and cancel_event.is_set():
-        raise HostSuiteAbandoned("cancelled")
+                           proc.pid, session_killed)
+        except (ProcessLookupError, PermissionError):
+            pass
+        output, _ = proc.communicate()
+    return _outcome(None if timed_out else proc.returncode, output, started)
+
+
+def _outcome(code, output, started):
     counts, ids = parse_test_output(output or "")
-    return RunOutcome(exit_code=None if timed_out else proc.returncode, counts=counts, failing_ids=ids,
-                      timed_out=timed_out, duration_s=max(0.0, clock() - started),
+    return RunOutcome(exit_code=code, counts=counts,
+                      failing_ids=ids, timed_out=code is None,
+                      duration_s=time.monotonic() - started,
                       output_tail=(output or "")[-_OUTPUT_TAIL_CHARS:],
                       observed_workers=observed_xdist_workers(output or ""))
 
 
 def _git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                          timeout=300)
+    proc = suite_scope.capture(["git", "-C", repo, *args], text=True, timeout=300)
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()[:300]}")
     return proc
@@ -908,7 +827,7 @@ def pr_base_branch(pr_number: int, repo: str = "") -> str:
     cmd = ["gh", "pr", "view", str(pr_number), "--json", "baseRefName", "-q", ".baseRefName",
            "--repo", repo]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = suite_scope.capture(cmd, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
@@ -923,18 +842,31 @@ class Checkout:
 
     def __enter__(self) -> str:
         self.path = tempfile.mkdtemp(prefix="agent_crew_script_test_")
-        _git(self.repo, "worktree", "add", "--detach", "--force", self.path, self.base_sha)
-        if self.head_sha:
-            merged = _git(self.path, "merge", "--squash", "--no-commit", self.head_sha,
-                          check=False)
-            if merged.returncode != 0:
-                raise MergeConflict(merged.stdout.strip()[-300:] or merged.stderr.strip()[-300:])
-        return self.path
+        run = suite_scope.current.get()
+        if run:
+            run.folders.append(self)
+        try:
+            _git(self.repo, "worktree", "add", "--detach", "--force", self.path, self.base_sha)
+            if self.head_sha:
+                merged = _git(self.path, "merge", "--squash", "--no-commit", self.head_sha,
+                              check=False)
+                if merged.returncode != 0:
+                    raise MergeConflict(merged.stdout.strip()[-300:] or merged.stderr.strip()[-300:])
+            return self.path
+        except BaseException:
+            self.__exit__()
+            raise
 
-    def __exit__(self, *exc) -> None:
-        if self.path:
+    def __exit__(self, *exc):
+        if not suite_scope.current.get():
+            self.remove()
+
+    def remove(self):
+        try:
             _git(self.repo, "worktree", "remove", "--force", self.path, check=False)
+        finally:
             shutil.rmtree(self.path, ignore_errors=True)
+            _git(self.repo, "worktree", "unlock", self.path, check=False)
             _git(self.repo, "worktree", "prune", check=False)
 
 
@@ -1008,8 +940,8 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict],
                     record["host_suite_resume_count"] = 1
         if load_gate is not None and load_gate.on_slot_acquired:
             load_gate.on_slot_acquired()
-        if pr_monitor is not None and (pr_reason := pr_monitor.check_now()):
-            raise HostSuiteAbandoned(pr_reason)
+        if pr_monitor is not None:
+            pr_monitor.poll(immediate=True)
         if record is not None:
             record.setdefault("host_suite", []).append(receipt)
             record["queue_wait_s"] = round(
@@ -1324,8 +1256,8 @@ def _target_has_testmon(command: str, checkout: str, env: dict) -> bool:
     if not interpreters:
         return False
     try:
-        return subprocess.run([interpreters[0], "-c", "import testmon"], cwd=checkout, env=env,
-                              capture_output=True, timeout=10, check=False).returncode == 0
+        return suite_scope.capture([interpreters[0], "-c", "import testmon"], cwd=checkout, env=env,
+                              timeout=10, check=False).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1568,18 +1500,8 @@ def _plan_suite(checkout: str, base_sha: str, config: TestConfig, state: Mapping
 def _step_guard(load_gate: Optional[HostLoadGate], pr_monitor: Optional[_PRMonitor]) -> None:
     if load_gate is not None and load_gate.check_active:
         load_gate.check_active()
-    if pr_monitor is not None and (pr_reason := pr_monitor.check_now()):
-        raise HostSuiteAbandoned(pr_reason)
-
-
-def _bind_command_runner(runner: Callable, load_gate: Optional[HostLoadGate],
-                         pr_monitor: Optional[_PRMonitor]) -> Callable:
-    if not (runner is run_command or (isinstance(runner, partial) and runner.func is run_command)):
-        return runner
-    extra = {**({"clock": load_gate.clock} if load_gate else {}),
-             **({"cancel_event": load_gate.cancel_event} if load_gate and cancel_kill_enabled() and load_gate.cancel_event else {}),
-             **({"pr_monitor": pr_monitor} if pr_monitor else {})}
-    return partial(runner, **extra) if extra else runner
+    if pr_monitor is not None:
+        pr_monitor.poll(immediate=True)
 
 
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
@@ -1597,12 +1519,7 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                     "selection_mode": "full", "datafile_digest": None, "selected_node_count": 0,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
-    pr_monitor = (
-        _PRMonitor(load_gate.read_pr_state, clock=load_gate.clock,
-                   on_error=load_gate.on_pr_check_error)
-        if pr_check_enabled() and load_gate is not None and load_gate.read_pr_state is not None
-        else None)
-    runner = _bind_command_runner(runner, load_gate, pr_monitor)
+    pr_monitor = load_gate.monitor if load_gate else None
     one_slot = one_slot_enabled()
     try:
         with Checkout(repo, base_sha, head_sha) as checkout, ExitStack() as row_stack:
@@ -1753,8 +1670,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                             for _ in range(2):
                                 if load_gate:
                                     load_gate.wait_for_rerun(rerun_deadline)
-                                if pr_monitor is not None and (pr_reason := pr_monitor.check_now()):
-                                    raise HostSuiteAbandoned(pr_reason)
+                                if pr_monitor is not None:
+                                    pr_monitor.poll(immediate=True)
                                 remaining = rerun_deadline - clock()
                                 if remaining <= 0:
                                     record.update(outcome=INCOMPLETE,
@@ -1880,10 +1797,10 @@ def _record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResu
 
 def head_has_workflows(repo: str, head_sha: str) -> bool:
     """Check the tested commit, not the checkout's current branch, for CI workflows."""
-    result = subprocess.run(
+    result = suite_scope.capture(
         ["git", "-C", repo, "ls-tree", "-r", "--name-only", head_sha,
          "--", ".github/workflows"],
-        capture_output=True, text=True, timeout=15)
+        text=True, timeout=15)
     if result.returncode:
         raise RuntimeError(f"workflow lookup failed: {result.stderr.strip()[:200]}")
     return any(path.endswith((".yml", ".yaml")) for path in result.stdout.splitlines())
@@ -1905,7 +1822,7 @@ def _pr_requires_full(repo: str, pr_number: int | None) -> bool:
     try:
         args = ["gh", "pr", "view", str(pr_number), "--json", "headRefName,title,labels"]
         # Resolve against the tested checkout's remote, not an ingress repo hint.
-        proc = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=30, check=True)
+        proc = suite_scope.capture(args, cwd=repo, text=True, timeout=30, check=True)
         data = json.loads(proc.stdout)
         # The squash already contains the whole union. Only missing or
         # malformed metadata vetoes selection, never the PR's naming.
@@ -1934,11 +1851,24 @@ def integration_test_task(task, repo: str, project: str, has_snapshot: bool = Fa
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
                       runner: Optional[Callable] = None,
-                      set_group: Optional[GroupWriter] = None,
-                      suite_marker: Optional[str] = None,
+                      owner: Optional[suite_scope.Owner] = None,
                       receipt_lookup: Optional[ReceiptLookup] = None,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
-    """Run one script test. Hand-offs and abandoned waits propagate to the server."""
+    """Bind all checkout, probe, collection and test commands to the same run."""
+    run = (suite_scope.Run(owner, task.task_id, load_gate.cancel_event)
+           if owner and owner.enabled and runner is None else None)
+    with suite_scope.bind(run):
+        try:
+            return _execute(task, repo, state, cache_dir, runner or run_command, receipt_lookup, load_gate, project)
+        finally:
+            if run:
+                run.cleanup = True
+                with ExitStack() as stack:
+                    for checkout in run.folders:
+                        stack.callback(checkout.remove)
+
+
+def _execute(task, repo, state, cache_dir, runner, receipt_lookup, load_gate, project):
     ctx = task.context if isinstance(task.context, dict) else {}
     pr_number = ctx.get("pr_number")
     pr_number = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None
@@ -1962,10 +1892,6 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                            task.task_id, ctx.get("test_scope"))
         has_snapshot = _has_snapshot(cache_dir, base_sha)
         force_full = integration_test_task(task, repo, project, has_snapshot)
-        if runner is None:
-            extra = {**({"set_group": set_group} if set_group else {}),
-                     **({"suite_marker": suite_marker} if suite_marker else {})}
-            runner = partial(run_command, **extra) if extra else run_command
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
                                  receipt_lookup=receipt_lookup,
@@ -1991,7 +1917,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                 record.update(outcome=FAILED, reason="ci_red")
             else:
                 record.update(outcome=INCOMPLETE, reason=f"ci_{ci_state}")
-    except (BatchHandoff, HostSuiteAbandoned):
+    except (BatchHandoff, HostSuiteAbandoned, suite_scope.Unavailable):
         raise
     except Exception as exc:  # noqa: BLE001 — the stage reports, never crashes
         logger.exception("script test setup failed for %s", task.task_id)
@@ -2037,14 +1963,22 @@ def _receipt_digest(value: Mapping) -> str:
 def environment_fingerprint(env: Mapping, checkout: str) -> str:
     """Hash explicit names/values; normalize only the generated checkout path."""
     values = dict(env)
-    values.pop(SCRIPT_SUITE_MARKER_ENV, None)
     if values.get("PYTHONPATH") == os.path.join(checkout, "src"):
         values["PYTHONPATH"] = "<CHECKOUT>/src"
     return _receipt_digest(values)
 
 
 def run_script_test(*args, **kwargs) -> dict:
-    record = _run_script_test(*args, **kwargs)
+    gate = kwargs.get("load_gate")
+    with ExitStack() as stack:
+        if gate and gate.read_pr_state and pr_check_enabled():
+            gate.monitor = _PRMonitor(gate.read_pr_state, clock=gate.clock, cancel_event=gate.cancel_event,
+                                      on_error=gate.on_pr_check_error)
+            stack.callback(gate.monitor.close)
+            if run := suite_scope.current.get():
+                run.monitor = gate.monitor
+                stack.callback(setattr, run, "monitor", None)
+        record = _run_script_test(*args, **kwargs)
     # Seal once after classification, within the existing script_test record.
     receipt = {key: record.get(key) for key in (
         "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome",

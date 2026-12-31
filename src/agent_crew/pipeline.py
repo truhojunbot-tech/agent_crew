@@ -89,9 +89,8 @@ def git_fetch_origin(repo_cwd: str, *branches: str) -> subprocess.CompletedProce
     command = ["git", "-C", repo_cwd, "-c", "gc.auto=0", "-c",
                "maintenance.auto=false", "fetch", "origin", *refs, "--quiet"]
     try:
-        return subprocess.run(
-            command, capture_output=True, text=True, timeout=git_fetch_timeout_s(),
-        )
+        from agent_crew.suite_scope import capture
+        return capture(command, text=True, timeout=git_fetch_timeout_s())
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(command, 124, "", "fetch timed out")
 
