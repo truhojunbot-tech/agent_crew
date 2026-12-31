@@ -173,7 +173,9 @@ class CanonicalPolicySnapshotReader:
     def _unavailable(self) -> PolicySnapshotRef:
         return PolicySnapshotRef(generation=0, hash="", produced_at=None, decisions=(), available=False)
 
-    def current(self, intent: Optional[Intent] = None) -> PolicySnapshotRef:
+    def current(self, intent: Optional[Intent] = None, *,
+                decision_intents: dict[str, Intent] | None = None) -> PolicySnapshotRef:
+        """Scope companion decisions by ID within the same verified snapshot."""
         try:
             with open(self.path, "rb") as fh:
                 doc = json.loads(fh.read().decode("utf-8"))
@@ -216,14 +218,17 @@ class CanonicalPolicySnapshotReader:
                                      produced_at=None, decisions=(), signature=status,
                                      available=False, rollback_status=rollback_status)
         decisions, in_scope, expired = [], [], []
+        decision_intents = decision_intents or {}
         for d in doc.get("decisions") or ():
             if not isinstance(d, dict) or not d.get("decision_id") or not d.get("body_hash"):
                 return self._unavailable()      # a malformed record is not a partial snapshot
             scope = d.get("scope") if isinstance(d.get("scope"), dict) else {}
+            scoped_intent = decision_intents.get(str(d["decision_id"]), intent)
+            matches = _in_scope(scope, scoped_intent)
             expiry = None
             if "expires_at" in d:
                 expiry = _epoch(d["expires_at"])
-                if expiry is not None and expiry <= now and _in_scope(scope, intent):
+                if expiry is not None and expiry <= now and matches:
                     expired.append(str(d["decision_id"]))
                 if expiry is None or expiry <= now:
                     continue  # Expiry is per decision, so other valid records remain usable.
@@ -236,6 +241,7 @@ class CanonicalPolicySnapshotReader:
             #   cannot say yes is not a verifier.
             rev = DecisionRev(decision_id=str(d["decision_id"]), body_hash=str(d["body_hash"]),
                               authority_kind=d.get("authority_kind"),
+                              effective_at=_epoch(d.get("effective_at")),
                               supersedes=_strs(d.get("supersedes")),
                               principals=_strs(d.get("principals")),
                               build_commits=_strs(d.get("build_commits")),
@@ -250,7 +256,7 @@ class CanonicalPolicySnapshotReader:
                                                 if scope.get("work_class") else None),
                               scope_repo=(str(scope["repo"]) if scope.get("repo") else None))
             decisions.append(rev)
-            if _in_scope(scope, intent):
+            if matches:
                 in_scope.append(rev)
         produced = _epoch(doc.get("produced_at"))
         age = None if produced is None else max(0.0, now - produced)

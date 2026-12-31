@@ -32,11 +32,29 @@ RCA = {'category': 'IMPLEMENTATION', 'finding': '7207904048',
        'acceptance': 'The reproduced failure passes and the review approves.'}
 GRANT = {'grant_kind': 'technical_extra_round', 'authority_version': '405-v1.1',
          'issue': f'{REPO}#1081', 'finding': 'c7207904048',
-         'authorizer': 'coordinator', 'source': 'owner:17253', 'failure_rca': RCA}
+         'authorizer': 'agent_crew', 'source': 'owner:17253', 'failure_rca': RCA}
+
+
+def signer_map(tmp_path, monkeypatch):
+    monkeypatch.setenv('AGENT_CREW_CEA_SNAPSHOT_PATH', str(tmp_path / 'snapshot.json'))
+    bots = [
+        {'name': bot, 'repo': repo, 'projects': [project]}
+        for bot, repo, project in [
+            ('agent_crew', REPO, 'agent_crew'),
+            ('athena-ops', 'truhojunbot-tech/athena', 'athena'),
+            ('alpha-engine', 'truhojun/alpha_engine', 'alpha_engine'),
+            ('trader', 'truhojunbot-tech/claude_autonomous_trader', 'claude_autonomous_trader'),
+            ('alfred', 'truhojunbot-tech/alfred', 'alfred'),
+        ]
+    ]
+    overrides = {'truhojunbot-tech/alfred': {'bot': 'alfred', 'project': 'alfred'}}
+    (tmp_path / 'bot_inventory.json').write_text(json.dumps({'bots': bots}))
+    (tmp_path / 'project_coordinators.json').write_text(json.dumps({'version': 1, 'coordinators': overrides}))
 
 
 @pytest.fixture
-def q(tmp_db, monkeypatch):
+def q(tmp_db, tmp_path, monkeypatch):
+    signer_map(tmp_path, monkeypatch)
     monkeypatch.setenv('AGENT_CREW_REVIEW_FIX_MAX_ROUNDS', '1')
     monkeypatch.setenv('AGENT_CREW_CEA_MODE', 'off')
     monkeypatch.setattr(TaskQueue, '_resolve_review_head', lambda *a: '')
@@ -606,16 +624,18 @@ def test_ordinary_independent_fix_preserves_shared_authority(q, hold, caplog):
                 conn.execute("UPDATE tokenomics_shadow_receipts SET canary_applied=1, canary_cea_receipt_id='held' "
                              "WHERE task_id='root'")
             else:
-                field = 'runtime_state' if hold == 'HOLD' else 'decision'
+                updates = ({'runtime_state': 'HOLD'} if hold == 'HOLD'
+                           else {'decision': 'HUMAN_GATE', 'human_gate_state': '"PENDING"'})
                 columns = [row['name'] for row in conn.execute(
                     'PRAGMA table_info(authorization_receipts)') if row['name'] != 'row_id']
-                expressions = ['seq + 1' if col == 'seq' else '?' if col == field else col
+                expressions = ['seq + 1' if col == 'seq' else '?' if col in updates else col
                                for col in columns]
+                params = [updates[col] for col in columns if col in updates]
                 conn.execute(
                     f"INSERT INTO authorization_receipts ({', '.join(columns)}) "
                     f"SELECT {', '.join(expressions)} FROM authorization_receipts "
                     "WHERE receipt_id=(SELECT receipt_id FROM tasks WHERE task_id='root') "
-                    "ORDER BY seq DESC LIMIT 1", (hold,))
+                    "ORDER BY seq DESC LIMIT 1", params)
     fix = auto_enqueue_fix(q, 'b-review', repo=REPO, pr_state_fn=lambda _: 'open')
     if hold:
         assert fix is None
@@ -648,16 +668,18 @@ def test_legacy_cycle_fallback_preserves_exhaustion_and_shared_authority(q, hold
                 conn.execute("UPDATE tokenomics_shadow_receipts SET canary_applied=1, canary_cea_receipt_id='held' "
                              "WHERE task_id='root'")
             else:
-                field = 'runtime_state' if hold == 'HOLD' else 'decision'
+                updates = ({'runtime_state': 'HOLD'} if hold == 'HOLD'
+                           else {'decision': 'HUMAN_GATE', 'human_gate_state': '"PENDING"'})
                 columns = [row['name'] for row in conn.execute(
                     'PRAGMA table_info(authorization_receipts)') if row['name'] != 'row_id']
-                expressions = ['seq + 1' if col == 'seq' else '?' if col == field else col
+                expressions = ['seq + 1' if col == 'seq' else '?' if col in updates else col
                                for col in columns]
+                params = [updates[col] for col in columns if col in updates]
                 conn.execute(
                     f"INSERT INTO authorization_receipts ({', '.join(columns)}) "
                     f"SELECT {', '.join(expressions)} FROM authorization_receipts "
                     "WHERE receipt_id=(SELECT receipt_id FROM tasks WHERE task_id='root') "
-                    "ORDER BY seq DESC LIMIT 1", (hold,))
+                    "ORDER BY seq DESC LIMIT 1", params)
     reason = ('owner_gate:canary_HELD' if hold == 'canary_HELD' else
               'owner_gate:receipt' if hold else 'fix_budget_exhausted')
     denied(q, task('legacy', pr_number=1090), reason)
@@ -753,7 +775,7 @@ def test_legacy_notice_does_not_infer_current_cap(q, monkeypatch, cause):
            'legacy_cap_provenance_required:explicit_owner_authorized_disposition')
 
 
-def design(name, parent, comment=7671297929, authorizer='alfred', finding='c333'):
+def design(name, parent, comment=7671297929, authorizer='agent_crew', finding='c333'):
     from agent_crew.lineage_human_gate import _finding_id
     rca = {**RCA, 'finding': _finding_id(finding) or finding}
     return task(name, capability_id='lineage_design_round',
@@ -793,8 +815,8 @@ def decision_id(*parts):
 BINDING = (REPO, '1081', 'root', 'review3', '333', 'third', '7671297929')
 
 
-def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False, principals=(),
-                 project='agent_crew'):
+def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False, principals=('agent_crew',),
+                 project='agent_crew', projects=None):
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     from agent_crew.cea.engine import EngineConfig
@@ -807,7 +829,7 @@ def signed_queue(q, tmp_path, *, binding=BINDING, fault=None, competing=False, p
     cap = 'lineage_design_round'
     record = dict(decision_id=decision_id(*binding), body_hash='c' * 64,
                   authority_kind='technical_self_approval', expires_at=time.time() + 3600,
-                  scope=dict(projects=[project], capabilities=[cap],
+                  scope=dict(projects=[project] if projects is None else projects, capabilities=[cap],
                              project=project, capability_id=cap))
     record['principals'] = list(principals)
     # Unrelated ordinary authority keeps J2 satisfied even without a design decision.
@@ -910,7 +932,7 @@ def test_design_decision_replay_with_different_comment(q, tmp_path):
     assert error.admitted_task_id == 'prior'
 
 
-def test_one_alfred_design_round_after_two_plain_admissions(q, tmp_path):
+def test_one_coordinator_design_round_after_two_plain_admissions(q, tmp_path):
     two_plain(q)
     denied(q, design('parallel', 'sibling'), 'review_not_from_previous_round')
     denied(q, design('wrong', 'review3', authorizer='coordinator'), 'invalid_technical_extra_round:authorizer')
@@ -989,6 +1011,7 @@ def producer_env(q, tmp_path, monkeypatch, capsys):
     assert derived_id == decision_id(*BINDING)
     oc.main(['record-technical', '--dry-run', '--decision-id', derived_id,
              '--tier', 'T0', '--projects', 'agent_crew', '--capabilities', cap,
+             '--source-bot', 'agent_crew', '--principals', 'agent_crew',
              '--build-commits', merge, '--expires-at', expiry.strftime('%Y-%m-%dT%H:%M:%SZ'),
              '--evidence-merge', merge, '--evidence-test', 'PR #1223'])
     body = capsys.readouterr().out
@@ -1008,6 +1031,7 @@ def producer_env(q, tmp_path, monkeypatch, capsys):
     assert doc['capability_registry']['status'] == 'OK'
     record, = doc['decisions']
     assert record['authority_status'] == 'TECHNICAL_SELF_APPROVAL'
+    assert record['principals'] == ['agent_crew']
     assert record['scope'] == dict(projects=['agent_crew'], project='agent_crew',
                                    capabilities=[cap], capability_id=cap)
     return {'AGENT_CREW_CEA_SNAPSHOT_PATH': snapshot, 'AGENT_CREW_CEA_SNAPSHOT_KEY_FILE': secret,

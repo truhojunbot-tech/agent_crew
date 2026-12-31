@@ -1,5 +1,4 @@
-"""#940 follow-up: explicit T0 actor and optional CLI source update."""
-import json
+"""#940 follow-up: explicit T0 actor and untouched CLI source link."""
 
 import pytest
 
@@ -61,10 +60,8 @@ def test_go_passes_cli_actor_to_boundary_verifier(tmp_path, monkeypatch):
     assert seen == ["hojun"]
 
 
-@pytest.mark.parametrize("bad_state", [True, False])
-def test_post_succeeds_when_cli_repoint_cannot_verify_all_crews(
-    tmp_path, monkeypatch, capsys, bad_state,
-):
+def test_post_leaves_cli_source_link_alone(tmp_path, monkeypatch, capsys):
+    """#940: the CLI follows /health, so a verified post never moves cli_src."""
     swap, _, _ = _swap_fixture(tmp_path, monkeypatch)
     original_readlink = swap.os.readlink
     monkeypatch.setattr(swap.os, "readlink", lambda _path: str(tmp_path))
@@ -73,27 +70,13 @@ def test_post_succeeds_when_cli_repoint_cannot_verify_all_crews(
     evidence = tmp_path / ".sev0-evidence" / "crew-swap-demo-aaaaaaa"
     (evidence / "counts.pre.json").write_text('[ ["completed", 1] ]')
     (evidence / "pending.pre.json").write_text('[]')
-    root = tmp_path / ".agent_crew"
+    link = tmp_path / ".agent_crew" / "cli_src"
     old = tmp_path / "old-src"
     old.mkdir()
-    (root / "cli_src").symlink_to(old)
-    other = root / "other"
-    other.mkdir()
-    if bad_state:
-        (other / "state.json").write_text("{bad json")
-        expected = str(other / "state.json")
-    else:
-        (other / "state.json").write_text(json.dumps({"port": 9000}))
-        original_api = swap.api
-        def api(port, path, project):
-            if port == 9000:
-                raise OSError("unreachable")
-            return original_api(port, path, project)
-        monkeypatch.setattr(swap, "api", api)
-        expected = "9000"
+    link.symlink_to(old)
     assert swap.main(["demo", "a" * 40, "post"]) == 0
-    assert (root / "cli_src").resolve() == old
-    output = capsys.readouterr().out
-    assert "POST_OK" in output
-    assert "CLI source unchanged:" in output
-    assert expected in output
+    assert link.resolve() == old
+    assert "POST_OK" in capsys.readouterr().out
+    link.unlink()
+    assert swap.main(["demo", "a" * 40, "post"]) == 0
+    assert not link.is_symlink()

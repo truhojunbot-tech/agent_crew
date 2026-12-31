@@ -109,6 +109,38 @@ def test_the_findings_are_in_the_description(q):
     assert "SAME branch" in fix.description
 
 
+@pytest.mark.parametrize("failed_test", [False, True], ids=["review", "test_failure"])
+@pytest.mark.parametrize("step", [
+    "1. Name the shared cause behind the findings in one line.",
+    "2. List EVERY place in the changed code (the PR diff) with the same cause, "
+    "and mark each one safe (with why) or fixed.",
+    "3. Cover the list with ONE table-driven test, one row per place, "
+    "instead of one test per finding.",
+    "4. Put that list (place / safe or fixed / test row) in the PR body.",
+], ids=["shared_cause", "every_place", "one_table_test", "pr_body"])
+def test_the_fix_row_asks_for_the_cause_and_every_place(q, step, failed_test):
+    """#1518: a row that asks only for the listed findings gets only those
+    lines patched, and the next review finds the next case of the same cause."""
+    if failed_test:
+        source_id = "test-1518"
+        q.enqueue(TaskRequest(task_id=source_id, task_type="test",
+                              description="test", branch=BRANCH,
+                              context={"risk_tier": 1, "pr_number": 241}))
+        q.submit_result(source_id, TaskResult(
+            task_id=source_id, status="failed", summary="1 failed",
+            findings=[FINDING], pr_number=241,
+            error_info={"kind": "test_failure"}))
+    else:
+        source_id = _review(q, pr_number=241)
+
+    fix = _task(q, auto_enqueue_fix(q, source_id, pr_state_fn=_open))
+
+    assert step in fix.description
+    # The lines that were already there stay.
+    assert "Reproduce each finding before fixing it" in fix.description
+    assert "SAME branch" in fix.description
+
+
 def test_findings_also_ride_in_the_context(q):
     """Structured, not only prose — the next consumer should not have to
     re-parse a description to know what was raised."""

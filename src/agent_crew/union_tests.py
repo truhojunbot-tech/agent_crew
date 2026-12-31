@@ -4,6 +4,9 @@ import logging
 import os
 import re
 import subprocess
+from dataclasses import replace
+
+from agent_crew.protocol import normalize_pr_number
 
 logger = logging.getLogger(__name__)
 _SHA = re.compile(r"[0-9a-fA-F]{40}")
@@ -36,6 +39,43 @@ def validate(queue, task, context):
         raise InvalidConstituentsError("constituent_prs repository mismatch")
 
 
+def owns_repo(queue, repo):
+    """True when ``repo`` is known to be this project's; ask before reading GitHub about it."""
+    return bool(repo) and repo in queue._project_repos
+
+
+def fill(queue, task):
+    """Read ``constituent_prs`` of a test row from its PR's ``Integration-of:`` line (#1329).
+
+    Returns ``(task, unread)``. A PR without the line is not a union PR and is
+    left alone. ``unread`` is true when GitHub did not answer, or was not asked
+    because the row names a project or repository that is not known to be this
+    queue's: this step adds no field and leaves the verdict to admission. Call
+    it outside the write lock.
+    """
+    context = task.context if isinstance(task.context, dict) else {}
+    number = normalize_pr_number(task.pr_number) or normalize_pr_number(context.get("pr_number"))
+    repo = context.get("repo") or (
+        queue._project_repos[0] if len(queue._project_repos) == 1 else "")
+    if task.task_type != "test" or "constituent_prs" in context or not number or not repo:
+        return task, False
+    if (task.project and task.project != queue.queue_project) or not owns_repo(queue, repo):
+        return task, True
+    from agent_crew import github
+    body = github.pull_body(repo, number, timeout=5.0)
+    if body is None:
+        return task, True
+    try:
+        entries = github.integration_entries(body)
+    except ValueError as exc:
+        raise InvalidConstituentsError(
+            f"constituent_prs cannot be read from PR #{number}: {exc}") from exc
+    if entries is None:
+        return task, False
+    return replace(task, context={**context, "constituent_prs": [
+        {"pr": pr, "head_sha": sha} for pr, sha in entries]}), False
+
+
 def _repo_path(queue, repo):
     # Never accept a repository path from the enqueued task.
     path = os.path.join(os.path.dirname(os.path.abspath(queue._db_path)), "state.json")
@@ -63,6 +103,49 @@ def _head(context):
     return value if isinstance(value, str) else ""
 
 
+def _declared(context):
+    return {entry["pr"]: entry["head_sha"].lower() for entry in context["constituent_prs"]}
+
+
+def _is_ancestor(repo_path, sha, head):
+    try:
+        return subprocess.run(
+            ["git", "-C", repo_path, "merge-base", "--is-ancestor", sha, head],
+            capture_output=True, text=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def is_lost(queue, union_task_id):
+    """True when this union test can no longer pass: it failed, was cancelled or is gone."""
+    task = queue.get_task(union_task_id, compact=True)
+    return task is None or task.status not in (
+        "pending", "in_progress", "waiting_pool", "blocked", "completed")
+
+
+def covering(queue, *, project, repo, pr, sha):
+    """The pending, running or passed union test that proves exactly this PR head, or ``""``.
+
+    An auto_batch union proves only the test rows it was built from, so it
+    never stands in for a review that has none.
+    """
+    sha = sha.lower()
+    if not pr or not _SHA.fullmatch(sha):
+        return ""
+    for task_id in queue.union_test_ids():
+        task = queue.get_task(task_id)
+        context = task.context if task is not None else {}
+        if (not context.get("constituent_prs") or context.get("auto_batch_sources")
+                or task.project != project
+                or (repo and context.get("repo") and context["repo"] != repo)
+                or _declared(context).get(pr) != sha):
+            continue
+        head, repo_path = _head(context), _repo_path(queue, context.get("repo"))
+        if _SHA.fullmatch(head) and repo_path and _is_ancestor(repo_path, sha, head):
+            return task_id
+    return ""
+
+
 def supersede(queue, task):
     """Cancel pending constituents this union proves; returns their task ids."""
     cancelled = []
@@ -84,7 +167,7 @@ def supersede(queue, task):
     if not _SHA.fullmatch(head) or not repo_path:
         logger.warning("union %s: missing pinned head or project repository; no supersession", task.task_id)
         return cancelled
-    declared = {entry["pr"]: entry["head_sha"].lower() for entry in context["constituent_prs"]}
+    declared = _declared(context)
     ancestry = {}
     for candidate in queue.list_tasks(status="pending"):
         ctx = candidate.context
@@ -103,13 +186,7 @@ def supersede(queue, task):
                 or parent.project != task.project):
             continue
         if sha not in ancestry:
-            try:
-                result = subprocess.run(
-                    ["git", "-C", repo_path, "merge-base", "--is-ancestor", sha, head],
-                    capture_output=True, text=True, timeout=10)
-                ancestry[sha] = result.returncode == 0
-            except (OSError, subprocess.TimeoutExpired):
-                ancestry[sha] = False
+            ancestry[sha] = _is_ancestor(repo_path, sha, head)
         if not ancestry[sha]:
             logger.warning("union %s: constituent %s head %s not proven ancestor of %s",
                            task.task_id, candidate.task_id, sha, head)

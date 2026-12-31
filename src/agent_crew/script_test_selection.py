@@ -24,21 +24,32 @@ def pytest_parts(command: str) -> tuple[list[str], list[str]] | None:
     Refuse selectors and unknown flags: guessing which argv is an option value
     could silently shrink collection. With no explicit roots, scan the checkout.
     """
-    if re.search(r'[;&|<>()#\n\\$`]', command):
-        return None
+    return read_pytest_command(command)[0]
+
+
+def _named(word: str) -> str:
+    """Name a refused word. A value after ``=`` can be a secret: drop it."""
+    return (word.partition('=')[0] or word[:1])[:80]
+
+
+def read_pytest_command(command: str) -> tuple[tuple[list[str], list[str]] | None, str]:
+    """``(parts, '')`` for a supported command, else ``(None, <refused word>)``."""
+    shell = re.search(r'[;&|<>()#\n\\$`]', command)
+    if shell:
+        return None, _named(next((w for w in command.split() if shell[0] in w), 'newline'))
     try:
         words = shlex.split(command)
     except ValueError:
-        return None
+        return None, 'unbalanced_quote'
     if not words:
-        return None
+        return None, 'empty_command'
     if os.path.basename(words[0]) in {'pytest', 'py.test'}:
         index = 1
     elif (re.fullmatch(r'python(?:\d+(?:\.\d+)?)?', os.path.basename(words[0]))
           and words[1:3] == ['-m', 'pytest']):
         index = 3
     else:
-        return None
+        return None, _named(words[0])
     options, roots = words[:index], []
     while index < len(words):
         word = words[index]
@@ -47,15 +58,32 @@ def pytest_parts(command: str) -> tuple[list[str], list[str]] | None:
         elif word in {'-p', '--timeout', '--maxprocesses', '-n'} and index + 1 < len(words):
             options.extend(words[index:index + 2])
             index += 1
-        elif re.fullmatch(r'--(?:timeout|maxprocesses|capture|tb|color)=.+', word):
+        elif (word == '--dist' and index + 1 < len(words)
+              and re.fullmatch(r'[a-z]+', words[index + 1])):
+            options.extend(words[index:index + 2])
+            index += 1
+        elif re.fullmatch(r'--(?:(?:timeout|maxprocesses|capture|tb|color)=.+|dist=[a-z]+)', word):
             options.append(word)
         elif (word.startswith('-') or '::' in word or Path(word).is_absolute()
               or '..' in Path(word).parts):
-            return None
+            return None, _named(word)
         else:
             roots.append(word)
         index += 1
-    return options, roots
+    return (options, roots), ''
+
+
+def unreadable_test_command(state: object, project: str) -> tuple[str, str] | None:
+    """``(command, refused word)`` when selection is expected but cannot work."""
+    command = state.get('test_command') if isinstance(state, dict) else None
+    command = command.strip() if isinstance(command, str) else ''
+    if not command:
+        return None
+    scope = load_scope('', project)
+    if scope['source_kind'] != 'operator' or scope['full_suite']:
+        return None
+    parts, word = read_pytest_command(command)
+    return None if parts is not None else (command, word)
 
 
 def module_names(path: str) -> set[str]:
@@ -174,15 +202,16 @@ def selection_plan(checkout: str, command: str,
         return {**plan, 'force_full': True}
     if scope['source_kind'] != 'operator':
         return plan
+    parts, refused = read_pytest_command(command)
+    unread = f'unsupported_command:{refused}' if parts is None else 'no_diff'
     if callable(changed):
         try:
             changed = changed()
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-            return {**plan, 'scope_fallback': 'unsupported_command_or_diff'}
+            return {**plan, 'scope_fallback': unread}
     plan['non_python_changes'] = sorted(p for p in changed or [] if not p.endswith('.py'))
-    parts = pytest_parts(command)
     if not changed or parts is None:
-        return {**plan, 'scope_fallback': 'unsupported_command_or_diff'}
+        return {**plan, 'scope_fallback': unread}
     if shared_configuration_changed(changed):
         return {**plan, 'scope_fallback': 'shared_test_configuration'}
     options, roots = parts

@@ -19,7 +19,8 @@ import json
 from typing import Callable, Optional
 
 from agent_crew.lineage_human_gate import (
-    LineageHumanGateError, durable_cap_refusals, lineage_authorizers, released_admissions,
+    LineageAuthorityError, LineageHumanGateError, design_only_root, durable_cap_refusals,
+    lineage_authorizers, released_admissions,
 )
 
 LADDER_AUTHORITY_REF = "truhojunbot-tech/alfred#405 c8094649816"
@@ -52,6 +53,7 @@ class _Rows:
     """The project's rows by id, and children by ``prev_task_id``."""
 
     def __init__(self, conn, project, parsed=None):
+        self.parsed = parsed
         self.by_id, self.children = {}, {}
         if parsed is not None:
             entries = ((dict(row), ctx) for row, ctx, *_ in parsed)
@@ -89,7 +91,7 @@ class _Rows:
                 if self.by_id[c][0]["status"] != "cancelled"]
 
 
-def ladder_state(conn, rows: _Rows, root):
+def ladder_state(conn, rows: _Rows, root, *, repo=None, design_prs=None, request=None):
     """Effective admissions on ``root`` after releases, plus inherited usage."""
     released = set(released_admissions(conn))
     admissions = [
@@ -98,8 +100,10 @@ def ladder_state(conn, rows: _Rows, root):
             "WHERE task_id=? AND event='lineage_extra_round_admitted' ORDER BY event_id", (root,))
         if event["event_id"] not in released
     ]
-    inherited = rows.by_id.get(root, ({}, {}))[1].get("cap_inherited_from") or {}
-    if not isinstance(inherited, dict):
+    row, ctx = rows.by_id.get(root, ({}, {}))
+    inherited = ctx.get("cap_inherited_from")
+    if not isinstance(inherited, dict) or (rows.parsed is not None and design_only_root(
+            row, ctx, repo, design_prs, parsed=rows.parsed, request=request)):
         inherited = {}
     extra = inherited.get("extra_rounds", 0)
     total = (extra if type(extra) is int else 0) + len(admissions)
@@ -127,15 +131,15 @@ def _refused_unused(conn, rows: _Rows, root):
 
 
 def _rung_patch(project, rung, state, review_id):
-    grant = {}
+    try:
+        signer, = lineage_authorizers(project)
+    except LineageAuthorityError as exc:
+        # A blocked rung is diagnostic only. Never dry-run an unsigned repost.
+        return {"rung": rung, "reason": str(exc)}
+    grant = {"grant_kind": "technical_extra_round", "authorizer": signer}
     patch = {"context.prev_task_id": review_id}
-    if rung == "technical_extra_round":
-        grant["grant_kind"] = "technical_extra_round"
-        authorizers = sorted(lineage_authorizers(project) - {"alfred"}) or ["alfred"]
-        grant["authorizer"] = authorizers[0]
-    elif rung == "design_round":
-        grant.update(grant_kind="technical_extra_round",
-                     design_reconciliation=state["designs"] + 1, authorizer="alfred")
+    if rung == "design_round":
+        grant["design_reconciliation"] = state["designs"] + 1
         patch["context.capability_id"] = "lineage_design_round"
     for key, value in grant.items():
         patch[f"context.technical_extra_round.{key}"] = value
@@ -179,7 +183,7 @@ def _repost(patch, drop=(), *, context, dry_run, requires=(), rung=None):
 
 
 def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
-                                blocking_task_id=None, parsed=None,
+                                blocking_task_id=None, parsed=None, design_prs=None,
                                 dry_run: Optional[DryRun] = None):
     """The exact fields to repost after a mechanical refusal, else ``None``."""
     if dry_run is None or reason not in MECHANICAL_REASONS or not isinstance(context, dict):
@@ -191,7 +195,8 @@ def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
     if not isinstance(prev, str) or prev not in rows.by_id:
         return None
     root = rows.root(prev)
-    state = ladder_state(conn, rows, root)
+    state = ladder_state(conn, rows, root, repo=context.get("repo"), design_prs=design_prs,
+                         request=(None, context))
 
     if reason in ("review_already_used", "durable_refusal_required", "fix_budget_exhausted"):
         # Only a drafted grant whose predecessor moves to an already-refused,
@@ -222,8 +227,10 @@ def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
         # (replacement allowances, voided admissions). Design rounds need a
         # signed decision the read-only path does not verify; corrective
         # rounds need a judged model. Neither is proposed.
-        return _repost(_rung_patch(project, "technical_extra_round", state, prev),
-                       context=context, dry_run=dry_run, rung="technical_extra_round")
+        patch = _rung_patch(project, "technical_extra_round", state, prev)
+        if "reason" in patch:
+            return patch
+        return _repost(patch, context=context, dry_run=dry_run, rung="technical_extra_round")
     return None
 
 

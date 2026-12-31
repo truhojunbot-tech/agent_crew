@@ -358,6 +358,35 @@ def refuse_gemini_implementer_unbound(task_type: object, context: object) -> Non
         raise RoleResolutionError(GEMINI_IMPLEMENTER_UNBOUND, detail)
 
 
+#: #1421: typed refusal prefix for invalid or conflicting ``context.provider_pin``.
+INVALID_PROVIDER_PIN = "invalid_provider_pin"
+
+
+def provider_pin_refusal(task_type: object, context: object) -> str | None:
+    """Reason ``context.provider_pin`` must be refused at admission (#1421).
+
+    ``provider_pin`` opts a row out of pool-hold rerouting. When present it
+    must be one of ``claude``, ``codex``, or ``gemini``, and must match any
+    explicit ``agent_override`` (and ``implementer_agent`` on implement/fix
+    rows) set on the same row.
+    """
+    if not isinstance(context, Mapping) or "provider_pin" not in context:
+        return None
+    pin = context["provider_pin"]
+    if not isinstance(pin, str) or pin not in PANE_PROVIDERS:
+        if isinstance(pin, str) and pin and len(pin) <= 40 and all(
+                c.isalnum() or c in "._-" for c in pin):
+            return f"{INVALID_PROVIDER_PIN}:{pin}"
+        return f"{INVALID_PROVIDER_PIN}:value"
+    fields = (("agent_override", "implementer_agent")
+              if task_type in ("implement", "fix") else ("agent_override",))
+    for field in fields:
+        choice = context.get(field)
+        if choice is not None and choice != pin:
+            return f"{INVALID_PROVIDER_PIN}:mismatch:{field}"
+    return None
+
+
 def anonymous_pull_refusal(role: object, agent: object) -> str | None:
     """Reason a pull by ``agent`` must be refused before it claims (#889).
 

@@ -7,6 +7,8 @@ import math
 import os
 import re
 import subprocess
+import time
+from pathlib import PurePosixPath
 from typing import Optional
 from urllib.parse import quote
 
@@ -280,7 +282,8 @@ def _parse_github_iso_timestamp(value) -> Optional[float]:
 
 
 def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
-                        timeout: float = 20.0, cwd: Optional[str] = None) -> dict:
+                        timeout: float = 20.0, cwd: Optional[str] = None,
+                        open_pull: bool = False) -> dict:
     """Return ``{"state": ..., "head_sha": ..., "merged_at": ...}`` for a PR (#1092).
 
     Reads ``repos/{repo}/pulls/{pr_number}`` in one REST call (the same
@@ -291,6 +294,7 @@ def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
     ``{"state": "unknown", "head_sha": "", "merged_at": None}`` on any error
     or missing/contradictory payload. Closed snapshots include the REST pull
     for verification against the landing commit and target branch.
+    ``open_pull`` includes it for an open PR too (#1329).
     """
     unknown = {"state": "unknown", "head_sha": "", "merged_at": None}
     if type(pr_number) is not int or pr_number <= 0 or not check_gh_installed():
@@ -332,7 +336,8 @@ def pr_landing_metadata(pr_number: int, repo: Optional[str] = None,
     if merged_flag not in (False, None):
         return unknown
     if raw_state == "OPEN":
-        return {"state": "open", "head_sha": head_sha, "merged_at": None}
+        return {"state": "open", "head_sha": head_sha, "merged_at": None,
+                **({"pull": data} if open_pull else {})}
     if raw_state == "CLOSED":
         return {"state": "closed", "head_sha": head_sha, "merged_at": None, "pull": data}
     return unknown
@@ -345,6 +350,46 @@ def _landing_api(path, timeout):
         return json.loads(result.stdout) if result.returncode == 0 else None
     except (OSError, subprocess.SubprocessError, ValueError, TypeError):
         return None
+
+
+def merged_pr_times(repo, numbers, *, timeout=10.0):
+    """Merge time of each PR in ``numbers`` that GitHub reports as merged (#1414).
+
+    One GraphQL query per 100 PRs, all within ``timeout`` seconds. A PR that is
+    open, closed, missing from the reply or not read in time is left out; this
+    never raises. A missing PR makes ``gh`` exit nonzero next to valid data for
+    the others, so the reply is read whatever the exit code.
+    """
+    slug = _repo_slug(repo)
+    if not slug:
+        return {}
+    owner, name = slug.split("/")
+    wanted = sorted(numbers)
+    deadline = time.monotonic() + timeout
+    merged = {}
+    for start in range(0, len(wanted), 100):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        fields = " ".join(f"p{n}:pullRequest(number:{n}){{number state mergedAt}}"
+                          for n in wanted[start:start + 100])
+        try:
+            result = subprocess.run(
+                ["gh", "api", "graphql", "-f",
+                 f'query={{repository(owner:"{owner}",name:"{name}"){{{fields}}}}}'],
+                capture_output=True, text=True, timeout=remaining)
+            nodes = json.loads(result.stdout)["data"]["repository"]
+            for n in wanted[start:start + 100]:
+                node = nodes.get(f"p{n}")
+                if (isinstance(node, dict) and node.get("number") == n
+                        and node.get("state") == "MERGED"):
+                    at = _parse_github_iso_timestamp(node.get("mergedAt"))
+                    if at is not None:
+                        merged[n] = at
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError,
+                AttributeError) as exc:
+            logger.warning("merged PR lookup failed for %s: %s", slug, type(exc).__name__)
+    return merged
 
 
 def commit_contains(repo, head, ancestor, *, timeout=5.0):
@@ -362,18 +407,50 @@ def commit_contains(repo, head, ancestor, *, timeout=5.0):
                for key in ("base_commit", "merge_base_commit"))
 
 
+def integration_entries(body):
+    """The ``(pr, sha)`` pairs of a body's ``Integration-of:`` line; ``None`` without one.
+
+    Raises ``ValueError`` when the line is doubled, empty or malformed.
+    """
+    lines = [line for line in body.splitlines() if line.startswith("Integration-of:")]
+    if not lines:
+        return None
+    if len(lines) != 1:
+        raise ValueError("more than one Integration-of: line")
+    entries = lines[0].removeprefix("Integration-of:").split()
+    if not entries or not all(
+            re.fullmatch(r"#[1-9][0-9]*@[0-9a-fA-F]{40}", token) for token in entries):
+        raise ValueError("Integration-of: line must list #<pr>@<full head sha>")
+    pairs = [token[1:].lower().split("@") for token in entries]
+    return [(int(number), sha) for number, sha in pairs]
+
+
+def _integration_entries(body):
+    """The ``#number@sha`` tokens of the one auto_batch trailer; none if malformed."""
+    try:
+        entries = integration_entries(body) if isinstance(body, str) else None
+    except ValueError:
+        return []
+    return [f"#{number}@{sha}" for number, sha in entries or ()]
+
+
 def _integration_lists(body, number, sha):
     """Accept the auto_batch trailer only with a single, unambiguous leaf binding."""
-    if not isinstance(body, str):
+    try:
+        entries = integration_entries(body) if isinstance(body, str) else None
+    except ValueError:
         return False
-    lines = [line for line in body.splitlines() if line.startswith("Integration-of:")]
-    if len(lines) != 1:
-        return False
-    entries = lines[0].removeprefix("Integration-of:").split()
-    if not all(re.fullmatch(r"#[1-9][0-9]*@[0-9a-fA-F]{40}", token) for token in entries):
-        return False
-    prefix = f"#{number}@"
-    return [token.lower() for token in entries if token.startswith(prefix)] == [prefix + sha]
+    return [head for pr, head in entries or () if pr == number] == [sha]
+
+
+def pull_body(repo, number, *, timeout=5.0):
+    """The PR's body text (``""`` when empty), or ``None`` when it was not read."""
+    slug = _repo_slug(repo)
+    data = _landing_api(f"repos/{slug}/pulls/{number}", timeout) if slug else None
+    if not isinstance(data, dict) or data.get("number") != number or "body" not in data:
+        return None
+    body = data["body"]
+    return "" if body is None else body if isinstance(body, str) else None
 
 
 def landing_base_tip(repo, branch, *, timeout=5.0):
@@ -388,9 +465,9 @@ def landing_base_tip(repo, branch, *, timeout=5.0):
     return commit.get("sha") if isinstance(commit, dict) else None
 
 
-def _pull_identity(pull, repo, number):
+def _pull_identity(pull, repo, number, state="closed"):
     if (not isinstance(pull, dict) or pull.get("number") != number
-            or pull.get("state") != "closed"):
+            or pull.get("state") != state):
         return None
     base, head = pull.get("base"), pull.get("head")
     target = base.get("repo") if isinstance(base, dict) else None
@@ -413,21 +490,29 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
     A direct merge into another branch lands once its merge commit is in the
     requested branch's history (#1495); ``tip`` pins that branch. A batch must
     still target ``branch``, as must the leaf pull it carries.
+
+    A leaf that is still open also landed when a merged batch carried its head
+    (#1329): a squashed batch does not close it. Only callers that ask for the
+    open pull (``pr_landing_metadata(open_pull=True)``) see that case. An
+    earlier batch that was closed unmerged names the same leaf, so there only
+    merged pulls are candidates.
     """
     slug = _repo_slug(repo)
     leaf = meta.get("pull")
-    identity = _pull_identity(leaf, slug, number)
+    leaf_open = meta["state"] == "open"
+    identity = _pull_identity(leaf, slug, number, "open" if leaf_open else "closed")
     if not slug or not tip or not identity or identity[0] != meta["head_sha"]:
         return None
     sha = identity[0]
     if meta["state"] == "merged":
         pull = leaf
-    elif (meta["state"] == "closed" and leaf.get("merged") is False
+    elif (meta["state"] in ("closed", "open") and leaf.get("merged") is False
             and identity[3] == branch):
         associated = _landing_api(f"repos/{slug}/commits/{sha}/pulls", timeout)
         if not isinstance(associated, list):
             return None
         matches = [item for item in associated if isinstance(item, dict)
+                   and (not leaf_open or item.get("merged_at"))
                    and _integration_lists(item.get("body"), number, sha)]
         if len(matches) != 1:
             return None
@@ -458,6 +543,156 @@ def verified_landing_at(repo, number, meta, branch, tip, *, timeout=5.0):
             or _pull_identity(bindings[0], slug, number) != identity):
         return None
     return at if commit_contains(slug, tip, landed, timeout=timeout) else None
+
+
+def replaced_integration_at(repo, number, meta, branch, tip, *, deadline, timeout=5.0):
+    """When the work of a closed, unmerged integration started to land (#1543).
+
+    At least one constituent must have landed at exactly its listed sha, and
+    every other one must be an open pull at the listed sha or a later one. The
+    earliest landing is returned, so that an approval older than it is older
+    than all of them. The body line can be edited, so every listed sha must be
+    in the history of the integration's final head. ``None`` for anything else,
+    including a read that failed or a constituent whose reads were not started
+    before ``deadline`` (``time.monotonic()``).
+    """
+    slug = _repo_slug(repo)
+    pull = meta.get("pull")
+    identity = _pull_identity(pull, slug, number)
+    if (not slug or not tip or not identity or identity[0] != meta["head_sha"]
+            or identity[3] != branch or meta["state"] != "closed" or pull.get("merged") is not False):
+        return None
+    listed = [token[1:].split("@") for token in _integration_entries(pull.get("body"))]
+    parts = {int(part): sha for part, sha in listed}
+    if len(parts) != len(listed) or number in parts:
+        return None
+    landed = []
+    for part, sha in parts.items():
+        if time.monotonic() >= deadline:
+            return None
+        if not commit_contains(slug, identity[0], sha, timeout=timeout):
+            return None
+        found = pr_landing_metadata(part, slug, timeout=timeout)
+        if found["state"] == "open":
+            if not commit_contains(slug, found["head_sha"], sha, timeout=timeout):
+                return None
+            continue
+        at = (verified_landing_at(slug, part, found, branch, tip, timeout=timeout)
+              if found["head_sha"] == sha else None)
+        if at is None:
+            return None
+        landed.append(at)
+    return min(landed, default=None)
+
+
+def _pull_file_pages(slug, number, timeout):
+    """Yield pages, including a final None if the list may be incomplete."""
+    for page in range(1, 31):  # GitHub lists at most 3000 files
+        files = _landing_api(
+            f"repos/{slug}/pulls/{number}/files?per_page=100&page={page}", timeout)
+        if (not isinstance(files, list) or len(files) > 100
+                or not all(isinstance(f, dict) for f in files)):
+            break
+        yield files
+        if len(files) < 100:
+            return
+    yield None
+
+
+def _pull_changes_text(slug, number, path, timeout):
+    """Whether a pull's own diff changes text of ``path``; ``None`` when unreadable."""
+    for files in _pull_file_pages(slug, number, timeout):
+        if files is None:
+            return None
+        entry = next((f for f in files if f.get("filename") == path), None)
+        if entry is not None:
+            counts = entry.get("additions"), entry.get("deletions")
+            if any(type(n) is not int or n < 0 for n in counts):
+                return None
+            status = entry.get("status")
+            if status == "removed":
+                return False
+            if status not in ("added", "modified", "renamed", "copied", "changed"):
+                return None
+            return sum(counts) > 0
+    return False
+
+
+def _design_path(path):
+    if not isinstance(path, str) or '\0' in path:
+        return False
+    parts = PurePosixPath(path).parts
+    return len(parts) > 2 and parts[:2] == ('docs', 'design') and '..' not in parts
+
+
+def _pull_diff_identity(slug, number, timeout):
+    pull = _landing_api(f"repos/{slug}/pulls/{number}", timeout)
+    if (not isinstance(pull, dict) or type(pull.get("number")) is not int
+            or pull["number"] != number):
+        return None
+    base, count = pull.get("base"), pull.get("changed_files")
+    target = base.get("repo") if isinstance(base, dict) else None
+    head = pull.get("head")
+    sha = head.get("sha") if isinstance(head, dict) else None
+    if (not isinstance(target, dict) or target.get("full_name") != slug
+            or not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha)
+            or type(count) is not int or not 0 < count < 3000):
+        return None
+    return sha, count
+
+
+def pr_changes_only_design(repo, number, *, timeout=5.0):
+    """Prove a complete, nonempty docs/design diff on this repo's PR (#1510)."""
+    slug = _repo_slug(repo)
+    if not slug or type(number) is not int or number <= 0:
+        return False
+    identity = _pull_diff_identity(slug, number, timeout)
+    if not identity:
+        return False
+    _, count = identity
+    seen = set()
+    for files in _pull_file_pages(slug, number, timeout):
+        if files is None:
+            return False
+        for entry in files:
+            name, status = entry.get("filename"), entry.get("status")
+            if (not _design_path(name) or name in seen
+                    or status not in ("added", "modified", "removed", "renamed", "copied", "changed")):
+                return False
+            if ((status in ("renamed", "copied") or "previous_filename" in entry)
+                    and not _design_path(entry.get("previous_filename"))):
+                return False
+            seen.add(name)
+    # A push between pages could otherwise hide a code file on an earlier page.
+    return len(seen) == count and (count < 100 or _pull_diff_identity(slug, number, timeout) == identity)
+
+
+def design_rebuild_facts(repo, *, design_pr, artifact_path, refused_pr, branch,
+                         base_branch="main", timeout=20.0):
+    """The GitHub reads a design rebuild round is judged on (#1515).
+
+    Called before the queue takes its write lock. A read that failed is
+    ``None`` (``design_state`` ``"unknown"``); the gate refuses on it.
+    """
+    facts = {"design_state": "unknown", "design_head": "", "landed_at": None,
+             "text_changed": None, "refused_ref": None, "branch_has_pr": None}
+    slug = _repo_slug(repo)
+    if not slug:
+        return facts
+    meta = pr_landing_metadata(design_pr, slug, timeout=timeout)
+    facts["design_state"], facts["design_head"] = meta["state"], meta["head_sha"]
+    if meta["state"] == "merged":
+        tip = landing_base_tip(slug, base_branch, timeout=timeout)
+        facts["landed_at"] = verified_landing_at(
+            slug, design_pr, meta, base_branch, tip, timeout=timeout)
+    facts["text_changed"] = _pull_changes_text(slug, design_pr, artifact_path, timeout)
+    refused = _landing_api(f"repos/{slug}/pulls/{refused_pr}", timeout)
+    head = refused.get("head") if isinstance(refused, dict) else None
+    if isinstance(head, dict) and refused.get("number") == refused_pr:
+        ref = head.get("ref")
+        facts["refused_ref"] = ref if isinstance(ref, str) and ref else None
+    facts["branch_has_pr"] = branch_has_pr(branch, slug)
+    return facts
 
 
 def pr_closure_metadata(pr_number: int, repo: Optional[str] = None,

@@ -133,7 +133,7 @@ def test_non_final_timed_out_row_admits_named_replacement(q, tmp_path, monkeypat
     with pytest.raises(gate.LineageHumanGateError, match="review_already_used"):
         q.enqueue(extra("xr1-plain", replaces_task_id="xr1"))
 
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     assert queue.enqueue(named()) == "rep"
     admissions = [
         e for e in q.get_exec_state("root")["events"]
@@ -165,7 +165,7 @@ def test_worker_http_timeout_cannot_authorize_replacement(q, tmp_path, monkeypat
     assert result["result_origin"] == "worker"
     # Even a matching notice cannot turn explicit worker evidence into a legacy timeout.
     assert q.claim_coordinator_notice("xr1", "dispatcher_idle_timeout", detail=q.get_task("xr1").summary)
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     denied(queue, named(), "worker_result_or_commit")
 
 
@@ -186,7 +186,7 @@ def test_legacy_timeout_requires_later_matching_dispatcher_notice(q, tmp_path, m
             q.record_exec_event("xr1", "coordinator_notice", at=posted - 1, kind=reason, detail=detail)
         else:
             assert q.claim_coordinator_notice("xr1", reason, detail=detail)
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     if notice == "matching":
         assert queue.enqueue(named()) == "rep"
     else:
@@ -197,7 +197,7 @@ def test_non_final_timed_out_child_can_be_evidence_ref(q, tmp_path, monkeypatch)
     _setup_xr1(q, monkeypatch)
     _simulate_timeout(q, "xr1", kind="timeout", reason="dispatcher_idle_timeout", final=False)
 
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     req = named()
     req.context["technical_extra_round"] = {
         **req.context["technical_extra_round"],
@@ -224,7 +224,7 @@ def test_final_or_unspecified_timeout_stays_refused(
         q, "xr1", status=status, kind=kind, reason=reason,
         final=final, dispatcher_failed=dispatcher_failed,
     )
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     denied(queue, named(), "invalid_replacement_target:final_timeout")
     assert queue.get_task("rep") is None
 
@@ -235,7 +235,7 @@ def test_non_final_failed_timeout_admits_named_replacement(q, tmp_path, monkeypa
         q, "xr1", status="failed", kind="timeout", reason="dispatcher_idle_timeout",
         final=False, dispatcher_failed=True,
     )
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     assert queue.enqueue(named()) == "rep"
 
 
@@ -284,7 +284,7 @@ def test_timed_out_with_worker_result_or_commit_stays_refused(
                 (json.dumps({"status": "completed", "outcome": "completed"}),),
             )
 
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     denied(queue, named(), expected_refusal)
     assert queue.get_task("rep") is None
 
@@ -295,14 +295,14 @@ def test_same_review_and_finding_cannot_be_admitted_twice(q, tmp_path, monkeypat
 
     first_dir = tmp_path / "first"
     first_dir.mkdir()
-    queue = signed_queue(q, first_dir, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, first_dir, binding=BINDING)
     assert queue.enqueue(named()) == "rep"
 
     # Second replacement targeting the same timed-out row is refused even with its own DR.
     second_dir = tmp_path / "second"
     second_dir.mkdir()
     second_binding = ("replace", REPO, "1081", "root", "review", "7207904048", "xr1", "rep-2")
-    signed2 = signed_queue(q, second_dir, binding=second_binding, principals=["alfred"])
+    signed2 = signed_queue(q, second_dir, binding=second_binding)
     queue2 = TaskQueue(q.db_path, cea_providers=signed2._cea_providers)
     req2 = named()
     req2.task_id = "rep-2"
@@ -402,7 +402,7 @@ def test_e2e_timed_out_replacement_over_http_restores_wip_stash(q, tmp_path, mon
     assert not (wt / "wip_note.py").exists()
 
     # Configure HTTP server with signed authority for `rep` replacing `xr1`.
-    providers = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])._cea_providers
+    providers = signed_queue(q, tmp_path, binding=BINDING)._cea_providers
     monkeypatch.setattr(wiring, "install_from_env", lambda **kw: wiring.Wiring(providers=providers))
     monkeypatch.setenv("AGENT_CREW_DELIVERY", "push")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
