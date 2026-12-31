@@ -92,6 +92,7 @@ from agent_crew.pipeline import (
     resolve_rebase_floor_sha,
 )
 from agent_crew import provenance as _prov
+from agent_crew import suite_scope
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import (
     DefaultPriority, GateRequest, TaskRequest, TaskResult, RESULT_BRANCH_CONTEXT_KEY,
@@ -4169,6 +4170,9 @@ def create_app(
     watchdog_expiry_counts: dict[str, int] = {}
     #: G_DT: tmux pushes refused because the pane runs no agent, by verdict.
     delivery_guard_refusals: dict[str, int] = {}
+    _script_test_lock = threading.Lock()
+    _script_waiters: dict[str, threading.Event] = {}
+    suites = suite_scope.Owner(db_path, _script_tester.cancel_kill_enabled(), _script_tester._script_kill_grace())
 
     def _requeue_orphans() -> None:
         """On startup, reset this dispatcher's in-progress claims to pending.
@@ -4177,9 +4181,11 @@ def create_app(
         Their claims are not ours to reset when this process restarts.
         """
         tq = state["queue"]
+        scripts = tq.script_claims()
         orphans = [
             task for task in tq.list_tasks(status="in_progress")
             if tq.get_task_claim_source(task.task_id) == "dispatcher"
+            and task.task_id not in scripts
         ]
         if not orphans:
             return
@@ -4279,6 +4285,11 @@ def create_app(
             await asyncio.to_thread(replay_suppressed)
         except Exception:
             logger.exception("outbox replay at startup failed — rows remain recoverable")
+
+        try:
+            await asyncio.to_thread(suites.ready, state["queue"])
+        except Exception:
+            logger.exception("startup script suite recovery failed — continuing")
         background_tasks: list[asyncio.Task] = []
         if memory_db and os.getenv(CHECKPOINT_RETENTION_ENV):
             async def checkpoint_retention():
@@ -4352,6 +4363,8 @@ def create_app(
             for task in background_tasks:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await task
+            with _script_test_lock:
+                suites.close()
             if _ranked_memory is not None:
                 await asyncio.to_thread(_ranked_memory.close)
 
@@ -5397,7 +5410,8 @@ def create_app(
                     _try_push_next(_TYPE_TO_ROLE.get(successor.task_type, "implementer"))
         except Exception:
             logger.exception("watchdog: owner approval re-admission failed")
-        rows = q().list_in_progress_with_activity()
+        blocked = set() if suites.ready(q()) else q().script_claims()
+        rows = [r for r in q().list_in_progress_with_activity() if r["task_id"] not in blocked]
         # A claim can commit before record_dispatch writes its lease. If that
         # write fails, no worker exists and ordinary expiry would mark the task
         # timed_out instead of making it runnable again.
@@ -5813,23 +5827,26 @@ def create_app(
     # #772: the test stage is a deterministic script, not a provider call.
     # One run at a time per server: suites share the repo's object store and
     # the base-result cache.
-    _script_test_lock = threading.Lock()
-    _script_waiters: dict[str, threading.Event] = {}
-
     def _script_tester_active() -> bool:
         _refresh_role_map()
         return _DISPATCH_ROLE_TO_AGENT.get("tester") == _script_tester.SCRIPT_TESTER
 
-    def _run_script_test_task(task: TaskRequest) -> None:
+    def _run_script_test_task(task: TaskRequest) -> bool:
         """Run one claimed test task by script and submit it like any result."""
         # Both entry points hold _script_test_lock. Give each attempt its own
         # wakeup before dispatch so a later claim never inherits a cancellation.
         cancelled = threading.Event()
         _script_waiters[task.task_id] = cancelled
         try:
+            if not suites.ready(q(), locked=True):
+                raise suite_scope.Unavailable
             _dispatch_script_test(task, cancelled)
+        except suite_scope.Unavailable:
+            q().requeue(task.task_id, reason="script_suite_unavailable")
+            return False
         finally:
             _script_waiters.pop(task.task_id, None)
+        return True
 
     def _dispatch_script_test(task: TaskRequest, cancelled: threading.Event) -> None:
         state = {}
@@ -5923,8 +5940,28 @@ def create_app(
                 raise _script_tester.HostSuiteAbandoned("lease_changed")
             return True
 
+        ctx = task.context if isinstance(task.context, dict) else {}
+        pr_num = ctx.get("pr_number") if ctx.get("pr_number") is not None else task.pr_number
+        pr_num = pr_num if type(pr_num) is int and pr_num > 0 else None
+        pr_repo = str(ctx.get("repo") or "").strip()
+
+        def _read_pr_state() -> str:
+            from agent_crew.github import pr_state
+            return pr_state(pr_num, repo=pr_repo, timeout=15) if pr_repo else "unknown"
+
+        ws = q().get_suite_wait_state(task.task_id)
+        initial_resume = (_script_tester.HostSuiteResume(
+            ws["ticket_id"], ws["enqueued_at"], ws.get("enqueued_wall"), ws.get("boot_id")) if ws else None)
         load_gate = _script_tester.HostLoadGate.from_env(
             port=port, cancel_event=cancelled, check_active=check_active,
+            read_pr_state=_read_pr_state if pr_num is not None else None,
+            on_pr_check_error=lambda f: q().record_exec_event(
+                task.task_id, _script_tester.PR_CHECK_UNREAD_EVENT, pr_number=pr_num, repo=pr_repo, **f),
+            on_head_failed=lambda f: q().record_exec_event(task.task_id, _script_tester.HEAD_FAILED_EVENT, **f),
+            initial_resume=initial_resume, keep_queued=True,
+            on_ticket_registered=lambda r: q().record_suite_enqueue(
+                task.task_id, enqueued_at=r.enqueued_at, enqueued_wall=r.enqueued_wall, boot_id=r.boot_id),
+            on_slot_acquired=lambda: q().record_suite_slot_acquired(task.task_id),
             on_acquired=lambda: auto_batch.at_acquire(q(), task, repo_path),
             on_wait_start=lambda fields: q().record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
@@ -5937,12 +5974,22 @@ def create_app(
             result = _script_tester.execute_test_task(
                 task, repo=repo_path, state=state,
                 cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
-                receipt_lookup=q().iter_script_test_results,
-                load_gate=load_gate, project=_server_identity()["project"])
+                receipt_lookup=q().iter_script_test_results, load_gate=load_gate,
+                project=_server_identity()["project"], owner=suites)
+            check_active()
         except _script_tester.HostSuiteAbandoned as exc:
-            q().record_exec_event(task.task_id, "host_suite_abandoned",
-                                  reason=str(exc), lease_owner=lease_owner,
-                                  unresolved_ticket_id=exc.unresolved_ticket_id)
+            reason = str(exc)
+            if reason in ("pr_closed", "pr_merged"):
+                try:
+                    if cancel_task_with_signal(
+                        q(), task.task_id, state_path=state_path, pane_map=pane_map,
+                        events_path=_context_events_path, reason=reason, expected_status="in_progress",
+                    ).get("cancelled"):
+                        _lineage_end_notice(task.task_id)
+                except Exception:
+                    logger.exception("script test: cancel for %s failed for %s", reason, task.task_id)
+            q().record_exec_event(task.task_id, "host_suite_abandoned", reason=reason,
+                                  lease_owner=lease_owner, unresolved_ticket_id=exc.unresolved_ticket_id)
             return
         except auto_batch.BatchHandoff:
             _try_push_next("reviewer")
@@ -5977,14 +6024,24 @@ def create_app(
                     result.summary)
         if nonce:
             result.executor_binding = {"nonce": nonce, "presenter": _script_tester.SCRIPT_TESTER}
+        if cancelled.is_set():
+            return
         submit_result(task.task_id, result,
                       x_agent_crew_project=_server_identity()["project"])
+
+    def _script_claim_ready() -> bool:
+        if not _script_test_lock.acquire(blocking=False):
+            return False
+        try:
+            return suites.ready(q(), locked=True)
+        finally:
+            _script_test_lock.release()
 
     def _drain_script_tests() -> None:
         if not _script_test_lock.acquire(blocking=False):
             return
         try:
-            while True:
+            while suites.ready(q(), locked=True):
                 from agent_crew.auto_batch import recover_waits
                 recover_waits(q())
                 task = q().dequeue(agent=_script_tester.SCRIPT_TESTER, role="tester", claimed_via="script_tester",
@@ -5992,7 +6049,8 @@ def create_app(
                 if task is None:
                     return
                 try:
-                    _run_script_test_task(task)
+                    if not _run_script_test_task(task):
+                        return
                 except Exception:
                     logger.exception("script test: task %s raised", task.task_id)
                     _fail_if_active(task.task_id, "script_test_exception")
@@ -8468,6 +8526,9 @@ def create_app(
                                     _claude_cloud.cloud_max_per_day() != 0):
                                 _shadow_skip_ids = await asyncio.to_thread(
                                     _claude_cloud.cloud_review_skip_ids, q())
+                            if (worker == _script_tester.SCRIPT_TESTER
+                                    and not await asyncio.to_thread(_script_claim_ready)):
+                                continue
                             # g12: keep claimed_via on the same line as the claim call.
                             task = await asyncio.to_thread(lambda: q().dequeue(claimed_via="dispatcher",
                                 agent=worker, role=_candidate_role,
@@ -11607,8 +11668,11 @@ def create_app(
         if script_waiter is not None:
             script_waiter.set()
         outcome.pop("cancelled", None)
-        outcome["worker_termination"] = _stop_worker_for_ended_task(
-            task_id, reason=_CANCEL_REASON_ATTEMPT)
+        if suites.enabled and script_waiter is not None:
+            outcome["worker_termination"] = "script_suite_stopping"
+        else:
+            outcome["worker_termination"] = _stop_worker_for_ended_task(
+                task_id, reason=_CANCEL_REASON_ATTEMPT)
         _lineage_end_notice(task_id)
         return outcome
 

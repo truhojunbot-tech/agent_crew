@@ -141,7 +141,9 @@ def test_head_slot_contention_does_not_prevent_clean_base_cache(tmp_path, monkey
     assert cached and len(runs) == 1
 
 
-def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, monkeypatch, slot_path):
+@pytest.mark.parametrize("one_slot", ["1", "0"])
+def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, monkeypatch, slot_path, one_slot):
+    monkeypatch.setenv("AGENT_CREW_TEST_ONE_SLOT", one_slot)
     clock = Clock()
     events = []
     @contextmanager
@@ -160,7 +162,8 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
     def runner(*args, **kwargs):
         events.append("run")
         with slot_path.open() as handle:
-            if len(events) in (2, 4):
+            locked = True if one_slot == "1" else len(events) in (2, 4)
+            if locked:
                 with pytest.raises(BlockingIOError):
                     fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             else:
@@ -175,14 +178,19 @@ def test_head_base_take_slot_after_load_rerun_and_cached_base_do_not(tmp_path, m
     record = script_tester.run_script_test(str(tmp_path), base_sha="base", head_sha="head",
         state={"test_command": "python3 -m pytest -q"}, cache_dir=str(tmp_path / "cache"),
         runner=runner, load_gate=gate)
-    assert events == ["load", "run", "load", "run", "run"]
-    assert len(record["host_suite"]) == 2
+    if one_slot == "1":
+        assert events == ["load", "run", "run", "run"]
+        assert len(record["host_suite"]) == 1
+    else:
+        assert events == ["load", "run", "load", "run", "run"]
+        assert len(record["host_suite"]) == 2
     assert record["queue_wait_s"] == 0
     assert record["host_suite_contended"] is False
+    expected_len = len(events)
     _, cached = script_tester.base_outcome(str(tmp_path), "base", "python3 -m pytest -q",
         record["timeout_s"], str(tmp_path / "cache"), {"test_command": "python3 -m pytest -q"},
         runner=runner, load_gate=gate, worker_cap=4, node_ids=("tests/test_a.py::test_a",))
-    assert cached and len(events) == 5
+    assert cached and len(events) == expected_len
 
 
 def test_premerge_uses_same_slot(tmp_path, monkeypatch, slot_path, capsys):

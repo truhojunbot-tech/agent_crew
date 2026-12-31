@@ -4223,6 +4223,8 @@ class TaskQueue:
                     or _normalize_pr_number(context.get("pr_number")),
                 ),
             )
+            if task.task_type == "test" and task.project:
+                self._inherit_suite_wait_on(conn, task, context, admit_at)
             if _work_intent is not None:
                 self._insert_work_intent_on(conn, _work_intent, task.task_id, admit_at,
                                             blocked=bool(owner_conflict))
@@ -10117,6 +10119,49 @@ class TaskQueue:
             if raise_on_error:
                 raise
         return None
+
+    def script_claims(self):
+        with contextlib.closing(self._connect()) as conn:
+            return {r[0] for r in conn.execute(
+                "SELECT task_id FROM tasks WHERE status='in_progress' AND task_type='test' "
+                "AND (claim_source='script_tester' OR (claim_source='dispatcher' AND claimed_by_agent='script') "
+                "OR (dispatch_agent='script' AND dispatch_target='script_tester' AND lease_owner LIKE 'script:%'))")}
+
+    def _inherit_suite_wait_on(self, conn, task, context, at):
+        """Transfer a first ticket once, in the enqueue transaction (schema 16)."""
+        def head(ctx):
+            return next((v.strip().lower() for k in ("reviewed_sha", "expected_head_sha", "head_sha")
+                         if isinstance(v := ctx.get(k), str) and v.strip()), "")
+
+        pr = _normalize_pr_number(task.pr_number) or _normalize_pr_number(context.get("pr_number"))
+        if not pr or not head(context):
+            return
+        for tid, raw, fields in conn.execute(
+            "SELECT t.task_id, t.context, e.fields FROM tasks t JOIN task_exec_events e ON t.task_id=e.task_id "
+            "WHERE t.project=? AND t.pr_number=? AND t.task_type='test' AND e.event='suite_enqueued' "
+            "AND t.status IN ('cancelled','failed','needs_human','timed_out') "
+            "AND NOT EXISTS (SELECT 1 FROM task_exec_events x WHERE x.task_id=t.task_id "
+            "AND x.event IN ('suite_slot_acquired','suite_wait_transferred')) ORDER BY e.event_id",
+            (task.project, pr)):
+            if head(_stored_context(raw, tid)) == head(context):
+                self._append_exec_event_on(conn, tid, "suite_wait_transferred", at, successor=task.task_id)
+                self._append_exec_event_on(conn, task.task_id, "suite_wait_inherited", at, **json.loads(fields))
+                return
+
+    def record_suite_enqueue(self, task_id, **fields):
+        if not self.get_suite_wait_state(task_id):
+            self.record_exec_event(task_id, "suite_enqueued", **fields)
+
+    def record_suite_slot_acquired(self, task_id, *, at=None):
+        self.record_exec_event(task_id, "suite_slot_acquired", at=at)
+
+    def get_suite_wait_state(self, task_id):
+        with contextlib.closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT fields FROM task_exec_events WHERE task_id=? "
+                "AND event IN ('suite_enqueued','suite_wait_inherited') ORDER BY event_id LIMIT 1",
+                (task_id,)).fetchone()
+            return {"ticket_id": "", **json.loads(row[0])} if row else None
 
     def bind_dispatch_target(self, task_id: str, *, target: str,
                              lease_owner: Optional[str] = None,

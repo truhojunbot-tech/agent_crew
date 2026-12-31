@@ -6,6 +6,7 @@ import re
 import subprocess
 from dataclasses import replace
 
+from agent_crew import suite_scope
 from agent_crew.protocol import normalize_pr_number
 
 logger = logging.getLogger(__name__)
@@ -88,9 +89,9 @@ def _repo_path(queue, repo):
         for path in worktrees.values():
             if isinstance(path, str) and os.path.exists(os.path.join(path, ".git")):
                 from agent_crew.anomaly import _extract_repo_from_url
-                remote = subprocess.run(
+                remote = suite_scope.capture(
                     ["git", "-C", path, "remote", "get-url", "origin"],
-                    capture_output=True, text=True, timeout=5)
+                    text=True, timeout=5)
                 if remote.returncode == 0 and _extract_repo_from_url(remote.stdout.strip()) == expected:
                     return path
     except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
@@ -109,9 +110,9 @@ def _declared(context):
 
 def _is_ancestor(repo_path, sha, head):
     try:
-        return subprocess.run(
+        return suite_scope.capture(
             ["git", "-C", repo_path, "merge-base", "--is-ancestor", sha, head],
-            capture_output=True, text=True, timeout=10).returncode == 0
+            text=True, timeout=10).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
