@@ -2,9 +2,14 @@
 import json
 
 import pytest
+from fastapi.testclient import TestClient
 
 from agent_crew import lineage_human_gate as gate
 from agent_crew import next_admissible as hints
+from agent_crew import server
+from agent_crew.cea import wiring
+from agent_crew.protocol import TaskResult
+from agent_crew.queue import TaskQueue
 from tests.unit.test_issue_1081cr_lineage_admission import (
     REPO,
     denied,
@@ -24,10 +29,26 @@ from tests.unit.test_issue_1092_tier3_round import (
     signed_request,
     wired_queue,
 )
+from tests.unit.test_issue_1194_lock_hold_r2 import _scenario
 from tests.unit.test_issue_1216_supersede_rca_gate import corrective
+from tests.unit.test_issue_1296_successor_identity import (
+    BINDING,
+    HEAD_B,
+    failed_child,
+    named,
+)
 from tests.unit.test_issue_1339_design_corrective import (
     complete_design,
+    correction,
     dispatch_design,
+)
+from tests.unit.test_issue_1365_release_stale_receipts import (
+    named_replacement,
+    signed_for,
+)
+from tests.unit.test_issue_1459_timed_out_replacement import (
+    _setup_xr1,
+    _simulate_timeout,
 )
 
 CREW = 'agent_crew'
@@ -174,6 +195,115 @@ def _hint(q, path, patch, rung):
                 context=extra('x').context, dry_run=lambda _: pytest.fail('unsigned repost')) == hint
 
 
+def _precheck(q, path, patch, cold):
+    if cold:
+        patch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
+    assert 'extra1' in _scenario(q)
+    event, = admissions(q)
+    assert event['authorizer'] == CREW
+
+
+def _post_design(q, path, patch, bound):
+    two_plain(q)
+    signed_queue(q, path).enqueue(design('third', 'review3'))
+    complete_design(q, dispatch_design(q, 'claude'))
+    request = correction()
+    if bound:
+        assert q.enqueue(request) == 'corr'
+    else:
+        request.context['technical_extra_round'].pop('task_id')
+        denied(q, request, 'invalid_technical_extra_round:task_id')
+        assert len(admissions(q)) == 3
+
+
+def _replacement_evidence(q, patch, case):
+    _setup_xr1(q, patch)
+    failures = {
+        'argv': ('config_error', 'prompt_too_large_for_argv', {}),
+        '429': ('transient', 'transient_max_retries', {'provider_code': 'http_429'}),
+        'failed': ('timeout', 'dispatcher_idle_timeout', {}),
+    }
+    if case in ('stopped', 'changed'):
+        head = SHA if case == 'stopped' else HEAD_B
+        q.patch_context('review', {'reviewed_sha': SHA})
+        q.submit_result('xr1', TaskResult(task_id='xr1', status='needs_human', summary='Stopped', commit=head))
+    elif case in failures:
+        kind, reason, info = failures[case]
+        _simulate_timeout(q, 'xr1', status='failed', dispatcher_failed=True,
+                          kind=kind, reason=reason, extra_error_info=info)
+    else:
+        _simulate_timeout(q, 'xr1', final=case == 'final')
+    if case in ('worker', 'legacy'):
+        with q._connect() as conn:
+            conn.execute("UPDATE task_exec_events SET fields=json_patch(fields, ?) "
+                         "WHERE task_id='xr1' AND event='result'",
+                         (json.dumps({'result_origin': 'worker' if case == 'worker' else None}),))
+        assert q.claim_coordinator_notice('xr1', 'dispatcher_idle_timeout', detail=q.get_task('xr1').summary)
+    elif case == 'commit':
+        q.patch_context('xr1', {'commit': 'c' * 40})
+
+
+def _provider_replacement(q, path, patch, case, refusal=None):
+    failed_child(q, patch)
+    _check_replacement(q, path, patch, case, refusal)
+
+
+def _replacement(q, path, patch, case, refusal=None):
+    _replacement_evidence(q, patch, case)
+    _check_replacement(q, path, patch, case, refusal)
+
+
+def _check_replacement(q, path, patch, case, refusal):
+    """Check the signed scope even for evidence rejected before signature verification."""
+    request = named()
+    if case == 'evidence':
+        request.context['technical_extra_round']['failure_rca'] = {
+            **request.context['technical_extra_round']['failure_rca'], 'evidence_ref': 'xr1'}
+    elif case == 'target':
+        request.context['technical_extra_round']['replaces_task_id'] = 'other'
+    elif case == 'moved':
+        patch.setattr(TaskQueue, '_resolve_review_head', lambda *a: HEAD_B)
+    elif case == 'identity':
+        request.context['pr_number'] = 2222
+    elif case == 'released':
+        assert signed_for(q, path, 'old').enqueue(named_replacement('old')) == 'old'
+        assert q.cancel_with_binding('old')[0]
+    elif case == 'second':
+        assert signed_queue(q, path, binding=BINDING).enqueue(named()) == 'rep'
+        request.task_id = 'rep-2'
+    binding = (*BINDING[:-1], request.task_id)
+    if case == 'binding':
+        binding = (*binding[:-1], 'other')
+    signed = signed_queue(q, path, binding=binding)
+    # Match the served CEA-off path. The lineage gate verifies the signed
+    # decision itself, including when rejecting a second use.
+    queue = TaskQueue(q.db_path, cea_providers=signed._cea_providers)
+    snapshot = queue._round_snapshot(request, request.context, CREW)
+    decision, = [d for d in snapshot.in_scope if d.decision_id.startswith('D-17983-DR-')]
+    assert decision.projects == decision.principals == (CREW,)
+    assert request.context['technical_extra_round']['authorizer'] == CREW
+    if refusal:
+        denied(queue, request, refusal)
+        return
+    if case == 'receipt':
+        receipt = queue.authorize_task(request).receipt
+        assert queue.enqueue_with_receipt(request, receipt) == request.task_id
+    elif case == 'http':
+        patch.setenv('AGENT_CREW_DISPATCHER', '0')
+        patch.setattr(wiring, 'install_from_env', lambda **kw: wiring.Wiring(providers=queue._cea_providers))
+        with TestClient(server.create_app(str(q.db_path), project=CREW)) as client:
+            response = client.post('/tasks', json=request.__dict__, headers={'X-Agent-Crew-Project': CREW})
+            assert response.status_code == 201, response.text
+    else:
+        assert queue.enqueue(request) == request.task_id
+    assert admissions(q)[-1]['replacement_kind'] == 'named_post_spawn'
+    if case == 'first':
+        with pytest.raises(gate.LineageHumanGateError, match='replaces_task_id_already_used'):
+            queue.enqueue(request)
+        assert q.get_task('rep').status == 'pending'
+        assert [a['admitted_task_id'] for a in admissions(q)] == ['xr1', 'rep']
+
+
 @pytest.mark.parametrize('case,check,args', [
     (1, _grant, (CREW, CREW)), (1, _corrective, ()),
     (1, _signed, ('design',)), (1, _signed, ('tier3',)),
@@ -204,6 +334,31 @@ def _hint(q, path, patch, rung):
     (10, _grant, (CREW, CREW, None, 'athena')),
     (11, _ordinary, ()), (12, _cap, ()),
     *((13, _hint, (rung,)) for rung in ('technical_extra_round', 'design_round')),
+    # PR 1559 review. Keep each replacement path on the same signed fixture.
+    (1194, _precheck, (False,)), (1194, _precheck, (True,)),
+    (1216, _post_design, (False,)), (1339, _post_design, (True,)),
+    (1092, _replacement, ('stopped',)),
+    (1092, _replacement, ('changed', 'commit_recorded')),
+    (1282, _replacement, ('argv',)),
+    (1296, _provider_replacement, ('identity', 'invalid_replaces_task_id')),
+    (1296, _provider_replacement, ('binding', 'design_authority:missing_or_ambiguous')),
+    (1296, _provider_replacement, ('receipt',)),
+    (1296, _provider_replacement, ('first',)),
+    (1296, _provider_replacement, ('http',)),
+    (1296, _provider_replacement, ('moved', 'unknown_or_moved_pr_head')),
+    (1296, _provider_replacement, ('target', 'replaces_task_id_mismatch')),
+    (1365, _provider_replacement, ('released',)),
+    (1403, _replacement, ('429',)),
+    (1459, _replacement, ('nonfinal',)),
+    (1459, _replacement, ('worker', 'worker_result_or_commit')),
+    (1459, _replacement, ('legacy',)),
+    (1459, _replacement, ('evidence',)),
+    (1459, _replacement, ('final', 'final_timeout')),
+    (1459, _replacement, ('failed',)),
+    (1459, _replacement, ('commit', 'commit_recorded')),
+    (1459, _replacement, ('first',)),
+    (1459, _replacement, ('second', 'replaces_task_id_already_used')),
+    (1459, _replacement, ('http',)),
 ], ids=lambda value: '-'.join(map(str, value)) if isinstance(value, tuple) else None)
 def test_project_signer_map(q, tmp_path, monkeypatch, case, check, args):
     monkeypatch.setattr('agent_crew.github.pr_has_comment_containing', lambda *a, **kw: False)

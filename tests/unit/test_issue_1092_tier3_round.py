@@ -385,7 +385,7 @@ def stopped_child(q, monkeypatch):
 
 
 def test_named_needs_human_replacement_stays_spent(stopped_child, tmp_path):
-    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT, principals=["agent_crew"])
+    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT)
     assert queue.enqueue(named()) == "rep"
     child, replacement = admissions(queue)
     assert replacement["replaces_task_id"] == child["admitted_task_id"] == "xr1"
@@ -438,7 +438,7 @@ def test_tier3_corrective_rules(after_two, tmp_path, monkeypatch, kind, reviewer
 @pytest.mark.parametrize("source", ["commit", "commit_sha", "result_commit", "event", "event_sha", "event_summary", "summary",
                                     "moved", "unknown", "missing_admission"])
 def test_needs_human_requires_unchanged_head(stopped_child, tmp_path, monkeypatch, source):
-    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT, principals=["agent_crew"])
+    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT)
     other = "b" * 40
     reason = "commit_recorded"
     if source in ("moved", "unknown"):
