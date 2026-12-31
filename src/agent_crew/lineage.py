@@ -3,6 +3,7 @@
 import hashlib
 import re
 from dataclasses import dataclass, replace
+from itertools import combinations
 
 
 def digest(diff: bytes) -> str:
@@ -233,6 +234,21 @@ def remedy(code, why, automatic):
     return f"Supply {code.split(':')[1]} and repost", "coordinator"
 
 
+def _digest_trials(undecided):
+    """Start with all changed. A9 bounds the number of trials for long histories."""
+    if len(undecided) <= 6:
+        for n in range(len(undecided), -1, -1):
+            yield from map(set, combinations(undecided, n))
+        return
+    everyone = set(undecided)
+    yield everyone
+    # A changed takeover can clear earlier rounds when it lands.
+    yield {key for key, row in undecided.items() if not row.takeover}
+    yield set()
+    yield from ({key} for key in undecided)
+    yield from (everyone - {key} for key in undecided)
+
+
 def decide(q, rows, f):
     """Rows in admission order. A missing digest matters only if its alternatives disagree."""
     rows = [r for r in rows if r.repo == q.repo]
@@ -297,8 +313,9 @@ def decide(q, rows, f):
             return unknown(r.id, "start head")
     events = landings(f.landings, f.now)
     cleared, replaced, reset = counted(mine, events)
+    undecided = {}
     for r in reversed(work):
-        if r.id in cleared and not r.takeover:
+        if r.changed is not None or r.end is None or (r.id in cleared and not r.takeover):
             continue
         if (
             r.id in reset
@@ -308,20 +325,32 @@ def decide(q, rows, f):
             and not (q.design and r.design == q.design.id)
         ):
             continue
-        if r.changed is None and r.end is not None:
+        undecided[r.id] = r
+    if undecided:
 
-            def trial(value, r=r):
-                return decide(q, [replace(x, changed=value) if x is r else x for x in rows], f)
+        def trial(ids):
+            resolved = [replace(r, changed=r.id in ids) if r.id in undecided else r for r in rows]
+            return decide(q, resolved, f)
 
-            yes = trial(True)
-            if yes.missing:
-                return yes
-            unchanged = trial(False)
+        def answer(a):
+            return a.code, a.step, a.block, a.free, a.rebuild, a.takeover, a.covered
 
-            def result(a):
-                return a.code, a.step, a.block, a.free, a.rebuild, a.takeover, a.covered
-
-            return yes if result(yes) == result(unchanged) else unknown(r.id, "digest")
+        trials = _digest_trials(undecided)
+        first = trial(next(trials))
+        empty = blocker = None
+        for ids in trials:
+            result = answer(trial(ids))
+            # Prefer a single row whose change alone explains the disagreement.
+            if not ids:
+                empty = result
+            if len(ids) == 1 and empty and result != empty:
+                return unknown(next(iter(ids)), "digest")
+            if result != answer(first):
+                omitted = next(key for key in undecided if key not in ids)
+                if len(undecided) <= 6 or len(ids) == len(undecided) - 1:
+                    return unknown(omitted, "digest")
+                blocker = blocker or omitted
+        return unknown(blocker, "digest") if blocker else first
 
     changed = [r for r in work if r.changed or r.end is None]
     counts = [r for r in changed if r.id not in cleared | reset]
@@ -353,7 +382,8 @@ def decide(q, rows, f):
     rebuilt = any(r.rebuild for r in changed)
     design = q.design
     valid = design and design.valid and not any(r.design == design.id and r.id not in cleared for r in changed)
-    adverse = [r for r in mine if r.adverse and r.id not in cleared | reset]
+    # A landing clears ordinary citations, but not the date a rebuild must beat.
+    adverse = [r for r in mine if r.adverse and r.id not in reset]
     if not free and (rounds >= 14 or (takeover and (rebuilt or sum(r.takeover for r in counts) >= 2))):
         last = max((r.end for r in adverse), default=0)
         if not (
@@ -423,7 +453,7 @@ def decide(q, rows, f):
         if steps and not takeover and not about:
             about = steps[-1].pr
         head = dict(f.heads).get(about, f.head) if takeover else f.head
-        reviews = [r for r in adverse if r.pr == about]
+        reviews = [r for r in adverse if r.pr == about and r.id not in cleared]
         for r in sorted(reviews, key=lambda r: r.end, reverse=True):
             if not r.head or not head:
                 return unknown(r.id, "head")

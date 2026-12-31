@@ -7,6 +7,8 @@ import sqlite3
 import subprocess
 import sys
 from dataclasses import replace
+from itertools import product
+from time import perf_counter
 
 import pytest
 
@@ -938,3 +940,141 @@ def test_33_takeover_uses_target_head():
     rows = [work(2), review("request_changes", head="previous")]
     a = check(rows, "round_needs:finding", replace(T, pr=200), heads=((100, "previous"),))
     assert "rv" in a.block
+
+
+def gate_record(*states, canary=None):
+    row = record("prior", 1, risk_declaration={"human_gate_required": True})
+    row["receipts"] = [
+        {
+            "recorded_at": EPOCH + i,
+            "human_gate_state": json.dumps(state),
+            "decision": "HUMAN_GATE",
+            "runtime_state": "",
+        }
+        for i, state in enumerate(states, 3)
+    ]
+    row["canary_at"] = canary
+    return row
+
+
+def undecided(n, step=0):
+    return [work(step, id=f"u{i}", changed=None) for i in range(n)]
+
+
+def possible_cap(takeovers):
+    # The last row keeps step 2 constant. Only 13 changes and no clearing takeover reach 14.
+    rows = undecided(13, 1)
+    rows.extend(replace(B, id=f"t{i}", changed=None, at=30 + i, end=31 + i) for i in range(takeovers))
+    return [*rows, work(1, at=50, end=51)]
+
+
+def capped_build(adverse):
+    return [
+        work(),
+        work(3, id="t1", pr=200, takeover=True, names=(100,)),
+        work(3, id="t2", pr=300, takeover=True, names=(200,), at=6, end=7),
+        adverse,
+    ]
+
+
+def exhaustive_answer(q, rows, facts):
+    answers = set()
+    for values in product((False, True), repeat=sum(r.changed is None for r in rows)):
+        bits = iter(values)
+        known = [replace(r, changed=next(bits)) if r.changed is None else r for r in rows]
+        a = decide(q, known, facts)
+        answers.add((a.code, a.step, a.block, a.free, a.rebuild, a.takeover, a.covered))
+    return answers.pop() if len(answers) == 1 else "digest"
+
+
+LATER = record("later", 10)
+STALE = replace(T, names=(300,), design=replace(D, landed=25))
+MERGED = (Landing(100, 50),)
+
+
+@pytest.mark.parametrize(
+    "rows,q,events,expected",
+    [
+        pytest.param([gate_record("PENDING", "NOT_REQUIRED")], LATER, (), 1, id="stored-cleared"),
+        pytest.param([dict(gate_record("NOT_REQUIRED"), hold="owner")], LATER, (), 1, id="stored-hold"),
+        pytest.param(
+            [gate_record("NOT_REQUIRED", "PENDING")], LATER, (), "prior: pending", id="latest-pending"
+        ),
+        pytest.param([gate_record("NOT_REQUIRED", canary=EPOCH + 5)], LATER, (), "prior: canary", id="canary"),
+        pytest.param([], gate_record(), (), "owner", id="request-declaration"),
+        pytest.param([], dict(LATER, hold="STOP"), (), "STOP", id="request-hold"),
+        pytest.param(
+            [
+                gate_record("PENDING"),
+                record("plan", 5, kind="review", verdict="approve", design_binding="d"),
+            ],
+            record("next", 10, pr=None, prev_task_id="plan"),
+            (),
+            "prior: pending",
+            id="held-parent",
+        ),
+        pytest.param(
+            [record("first", 1), record("unknown", 4, result_commit=None)],
+            record("next", 10, pr=None),
+            (),
+            "unknown: digest",
+            id="unlanded-question",
+        ),
+        pytest.param(undecided(20), Q, (), "digest", id="twenty-differ"),
+        pytest.param([work(), *undecided(20)], Q, (), 1, id="twenty-agree"),
+        pytest.param(undecided(20, 1), Q, (), "digest", id="twenty-rounds"),
+        pytest.param([work(), work(1, changed=None), *undecided(19)], Q, (), "w1: digest", id="decisive-row"),
+        pytest.param(possible_cap(1), Q, LAND, "digest", id="ordinary-only-cap"),
+        pytest.param(possible_cap(2), Q, LAND, "digest", id="two-clearing-takeovers"),
+        *[
+            pytest.param([work(), *undecided(n, n % 2)], Q, (), "exhaustive", id=f"exact-{n}")
+            for n in range(1, 7)
+        ],
+        # Step 6 needs two other writers. Only an interior combination permits it.
+        pytest.param(
+            [work(5, family="c"), *(replace(r, family=f) for r, f in zip(undecided(6, 1), "abcccc"))],
+            Q,
+            (),
+            "exhaustive",
+            id="exact-writers",
+        ),
+        pytest.param(
+            capped_build(review("request_changes", end=30)), STALE, MERGED, "2 takeovers", id="landed-review"
+        ),
+        pytest.param(
+            capped_build(review("fail", kind="test", end=30)), STALE, MERGED, "2 takeovers", id="landed-test"
+        ),
+        pytest.param([review("request_changes"), work(2, at=60, end=61)], Q, MERGED, 3, id="ordinary-citation"),
+        pytest.param([review("request_changes", pr=200), RB], replace(Q, pr=200), (), 4, id="rebuild-reset"),
+    ],
+)
+def test_replay_evidence(tmp_path, rows, q, events, expected):
+    if isinstance(q, dict):
+        h = history(tmp_path)
+        for row in rows:
+            h.add(row)
+        a = h.ask(q)
+        if expected == "unknown: digest":
+            assert reader.comparison(a, True)["outcome"] == "not_available"
+            assert a.missing == expected
+            return
+    else:
+        facts = replace(F, landings=events)
+        start = perf_counter()
+        a = decide(q, rows, facts)
+        elapsed = perf_counter() - start
+        if len(rows) >= 20:
+            assert elapsed < 1
+        if expected == "exhaustive":
+            expected = exhaustive_answer(q, rows, facts)
+
+    if isinstance(expected, tuple):
+        assert (a.code, a.step, a.block, a.free, a.rebuild, a.takeover, a.covered) == expected
+    elif isinstance(expected, int):
+        assert not a.code and a.step == expected
+    elif expected == "digest":
+        assert a.code == "held" and a.missing == a.block
+        assert a.block in {f"{r.id}: digest" for r in rows if r.changed is None}
+    else:
+        assert a.code == ("takeovers_spent" if expected == "2 takeovers" else "held")
+        assert a.block == expected

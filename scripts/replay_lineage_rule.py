@@ -319,8 +319,6 @@ def receipt_hold(receipt, done):
 
 
 def hold_at(r, at, done):
-    if r.get("hold"):
-        return r["hold"]
     if r.get("canary_at") is not None and r["canary_at"] <= at:
         return "canary"
     for receipt in reversed(r.get("receipts", ())):
@@ -528,7 +526,6 @@ class History:
             head=head,
             start=x.get("admission_head_sha"),
             prohibited=q.prohibited,
-            hold=q.hold,
             finding=q.finding,
             design=design_ref(x),
             automatic=q.automatic,
@@ -563,7 +560,8 @@ class History:
         missing = r.get("invalid", "")
         if not end and (r["status"] in TERMINAL_STATUSES or r["status"] == "needs_human"):
             missing = "end"
-        row = replace(row, end=end if done else None, hold=row.hold or hold_at(r, at, done), missing=missing)
+        # A declaration applied to the original request. Only live evidence carries forward.
+        row = replace(row, end=end if done else None, hold=hold_at(r, at, done), missing=missing)
         if row.kind != "implement":
             verdict = (r.get("verdict") or "") if done and visible else ""
             if row.kind == "test" and done and visible and r["status"] == "failed":
@@ -650,7 +648,7 @@ class History:
         at, x = r["created_at"], r["context"]
         self.advance(at)
         q = self.parse(r, stored)
-        q = replace(q, hold=q.hold or hold_at(r, at, False))
+        q = replace(q, hold=q.hold or r.get("hold") or hold_at(r, at, False))
         pr = q.pr or q.other_pr
         refs = (*q.names, pr, q.root, q.prev)
         builds = {
