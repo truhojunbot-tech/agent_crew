@@ -9,9 +9,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-import logging
 import math
 import os
+from pathlib import Path
 import re
 import sqlite3
 import subprocess
@@ -29,12 +29,16 @@ _LIVE_RUNTIME_STATES = frozenset({"HOLD", "STOP", "PARK"})
 _CEA_GRANT_KEYS = frozenset({"state", "decision_id"})
 
 
+class _DuplicateJSONKey(ValueError):
+    pass
+
+
 def _reject_duplicate_json_keys(pairs):
     """JSON ``object_pairs_hook`` that rejects duplicate object member names."""
     obj = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"duplicate JSON object key: {key!r}")
+            raise _DuplicateJSONKey(f"duplicate JSON object key: {key!r}")
         obj[key] = value
     return obj
 
@@ -123,26 +127,83 @@ _NAMED_REPLACEABLE_FAILURE_KINDS = frozenset({
     "provider_limit", "quota_exceeded", "config_error",
     *_NAMED_REPLACEABLE_TIMEOUT_KINDS,
 })
-COORDINATOR = {"athena": "athena-ops", "agent_crew": "agent-crew"}
+
+
+class LineageAuthorityError(Exception):
+    """The governance files cannot identify one coordinator for this project."""
 
 
 def lineage_authorizers(project: str) -> set[str]:
-    """Allow the project's coordinator and preserve Alfred's existing grants."""
-    coordinator = COORDINATOR.get(project)
-    raw = os.getenv("AGENT_CREW_PROJECT_COORDINATORS")
-    if raw is not None:
-        try:
-            overrides = json.loads(raw)
-            if not isinstance(overrides, dict) or not all(
-                isinstance(name, str) and name and name == name.strip()
-                for pair in overrides.items() for name in pair
-            ):
-                raise ValueError("expected a mapping of projects to coordinator names")
-            coordinator = overrides.get(project, coordinator)
-        except (ValueError, RecursionError) as exc:
-            logging.getLogger(__name__).warning(
-                "Invalid AGENT_CREW_PROJECT_COORDINATORS (%s), using defaults", exc)
-    return {"alfred", coordinator} if coordinator else {"alfred"}
+    """Resolve the single signer from the current governance files (Alfred #717)."""
+    snapshot = os.getenv("AGENT_CREW_CEA_SNAPSHOT_PATH")
+    if not snapshot:
+        raise LineageAuthorityError("MAP_UNAVAILABLE")
+
+    def name(value):
+        return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*", value)
+
+    def repo(value):
+        return isinstance(value, str) and re.fullmatch(r"[\w.-]+/[\w.-]+", value, re.ASCII)
+
+    try:
+        directory = Path(snapshot).expanduser().parent
+        bots = _strict_json((directory / "bot_inventory.json").read_text())["bots"]
+        data = _strict_json((directory / "project_coordinators.json").read_text())
+        overrides = data["coordinators"]
+        if (type(data["version"]) is not int or data["version"] != 1
+                or not isinstance(overrides, dict) or not isinstance(bots, list)):
+            raise ValueError
+        for row in bots:
+            projects = row.get("projects", [])
+            if (not name(row["name"]) or not isinstance(row.get("retained", True), bool)
+                    or (row.get("repo") is not None and not repo(row["repo"]))
+                    or not isinstance(projects, list) or not all(map(name, projects))
+                    or (row.get("session") is not None and not isinstance(row["session"], str))):
+                raise ValueError
+        for key, row in overrides.items():
+            if not repo(key) or (row is not None and not (name(row["bot"]) and name(row["project"]))):
+                raise ValueError
+    except _DuplicateJSONKey as exc:
+        raise LineageAuthorityError("AMBIGUOUS") from exc
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, RuntimeError) as exc:
+        raise LineageAuthorityError("MAP_UNAVAILABLE") from exc
+
+    sessions, claims = {}, {}
+    for row in bots:
+        if not row.get("retained", True):
+            continue
+        bot = row["name"]
+        if bot in sessions:
+            raise LineageAuthorityError("AMBIGUOUS")
+        sessions[bot] = row.get("session")
+        if row.get("repo"):
+            claims.setdefault(row["repo"], []).append(row)
+
+    # Resolve per repo before inverting by project. Even a null override
+    # replaces all inventory claims for that repo.
+    matches = [(key, row["bot"]) for key, row in overrides.items()
+               if row is not None and row["project"] == project]
+    for key, rows in claims.items():
+        if key in overrides or not any(project in r.get("projects", []) for r in rows):
+            continue
+        if len(rows) != 1:
+            raise LineageAuthorityError("AMBIGUOUS")
+        row = rows[0]
+        if row["name"] != "alfred" and row["projects"] == [project]:
+            matches.append((key, row["name"]))
+    if not matches:
+        raise LineageAuthorityError("NO_COORDINATOR")
+    full, owner = matches[0]
+    if len(matches) != 1 or sum(k.lower() == full.lower() for k in claims.keys() | overrides.keys()) != 1:
+        raise LineageAuthorityError("AMBIGUOUS")
+    if owner not in sessions:
+        raise LineageAuthorityError("UNKNOWN_BOT")
+    alfred_repo = full == "truhojunbot-tech/alfred"
+    if (owner == "alfred") != alfred_repo or (project == "alfred") != alfred_repo:
+        raise LineageAuthorityError("NOT_OWN_REPO")
+    if sessions[owner] and list(sessions.values()).count(sessions[owner]) != 1:
+        raise LineageAuthorityError("AMBIGUOUS")
+    return {owner}
 
 
 class LineageHumanGateError(Exception):
@@ -2221,10 +2282,13 @@ def _reconcile_design_history(conn, members, events):
             if len(records) != 1 or node not in designs:
                 hold(node)
             root, fields = records[0]
+            # The event stays spent across coordinator changes. Check the
+            # recorded identity and row binding without resolving a signer.
             if (fields.get("root_task_id") != root or not fields.get("design_decision_id")
                     or fields.get("review_task_id") != ctx.get("prev_task_id")
                     or not isinstance(fields.get("authorizer"), str)
-                    or fields["authorizer"] not in lineage_authorizers(row["project"])
+                    or not fields["authorizer"].strip()
+                    or fields.get("project", row["project"]) != row["project"]
                     or (isinstance(grant, dict) and "design_reconciliation" in grant
                         and fields.get("design_reconciliation") != grant["design_reconciliation"])
                     or ("design_reconciliation" in fields
@@ -5403,14 +5467,14 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     by_id = {row["task_id"]: (row, ctx) for row, ctx in rows}
     review_id = context.get("prev_task_id")
     predecessor = by_id.get(review_id)
-    # A grant cannot select its project. Missing predecessors are refused below.
-    lineage_project = predecessor[0]["project"] if predecessor else project
-    authorizer = grant.get("authorizer")
-    authorizers = lineage_authorizers(lineage_project)
-    authorized = isinstance(authorizer, str) and authorizer in authorizers
-    # The legacy role label needs a mapped coordinator and never grants named authority.
-    legacy_coordinator = authorizer == "coordinator" and authorizers != {"alfred"}
-    if not authorized and (terminal_round or not legacy_coordinator):
+    if predecessor is None:
+        return deny("durable_refusal_required")
+    lineage_project = predecessor[0]["project"]
+    try:
+        signer, = lineage_authorizers(lineage_project)
+    except LineageAuthorityError as exc:
+        return deny(f"invalid_technical_extra_round:authorizer:{exc}")
+    if grant.get("authorizer") != signer:
         return deny("invalid_technical_extra_round:authorizer")
 
     # The landed index for independent roots deliberately excludes our own
@@ -5473,12 +5537,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if "design_reconciliation" in grant:
         if corrective:
             return deny("invalid_technical_extra_round:grant_kind")
-        if not authorized:
-            return deny("invalid_technical_extra_round:authorizer")
         if type(reconciliation) is not int or reconciliation <= 0:
             return deny("invalid_technical_extra_round:design_reconciliation")
 
-    if predecessor is None or predecessor[0]["task_type"] not in ("review", "test"):
+    if predecessor[0]["task_type"] not in ("review", "test"):
         return deny("durable_refusal_required")
     terminal = predecessor[1].get("lineage_terminal_reason")
     explicit_proof = terminal in _TERMINAL_PREFIXES and conn.execute(
@@ -5524,8 +5586,6 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         if (not isinstance(grant_replaces, str) or not grant_replaces.strip()
                 or grant_replaces != grant_replaces.strip()):
             return deny("invalid_replaces_task_id")
-        if not authorized:
-            return deny("invalid_technical_extra_round:authorizer")
         if ctx_replaces != grant_replaces:
             return deny("replaces_task_id_mismatch")
         if grant_replaces == task_id:
@@ -5787,7 +5847,7 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             # this slot. Use the effective ledger after releases, and the PR
             # the design actually produced (which may differ from root's).
             design = admissions[-1]
-            if total != 3 or "design_reconciliation" not in design or not authorized:
+            if total != 3 or "design_reconciliation" not in design:
                 return deny("extra_rounds_exhausted")
             if grant.get("task_id") != task_id:
                 return deny("invalid_technical_extra_round:task_id")
@@ -5971,13 +6031,16 @@ def _signed_round_decision(fields, snapshot, kind):
     now = time.time()
     if decision.expires_at is not None and decision.expires_at <= now:
         refuse("expired")
-    if ((kind == "tier3" or fields.get("replacement_kind") == "named_post_spawn")
-            and lineage_authorizers(fields["project"]).isdisjoint(decision.principals)):
+    try:
+        signer, = lineage_authorizers(fields["project"])
+    except LineageAuthorityError as exc:
+        refuse(str(exc))
+    if decision.principals != (signer,) or fields.get("authorizer") != signer:
         refuse("invalid_principal")
     if (decision.authority_kind != "technical_self_approval"
             or capability not in decision.capabilities
             or decision.scope_capability_id not in (None, capability)
-            or fields["project"] not in decision.projects
+            or decision.projects != (fields["project"],)
             or decision.project not in (None, fields["project"])
             or decision.expires_at is None):
         refuse("invalid_decision")

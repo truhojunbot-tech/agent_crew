@@ -159,7 +159,7 @@ def test_replacement_admission_never_releases_with_stale_receipts(q):
 # replacement of the same target in, and only one.
 def named_replacement(name):
     from tests.unit.test_issue_1296_successor_identity import GRANT
-    grant = dict(GRANT, authorizer='alfred', replaces_task_id='xr1')
+    grant = dict(GRANT, authorizer='agent_crew', replaces_task_id='xr1')
     return task(name, prev_task_id='review', technical_extra_round=grant,
                 capability_id='lineage_design_round', replaces_task_id='xr1')
 
@@ -168,7 +168,7 @@ def signed_for(q, tmp_path, name):
     from tests.unit.test_issue_1081cr_lineage_admission import REPO, signed_queue
     binding = ('replace', REPO, '1081', 'root', 'review', '7207904048', 'xr1', name)
     (tmp_path / name).mkdir(exist_ok=True)
-    return signed_queue(q, tmp_path / name, binding=binding, principals=['alfred'])
+    return signed_queue(q, tmp_path / name, binding=binding, principals=['agent_crew'])
 
 
 def test_released_named_replacement_admits_one_fresh_signed_retry(q, monkeypatch, tmp_path):

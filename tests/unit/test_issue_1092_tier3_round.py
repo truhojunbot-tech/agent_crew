@@ -32,6 +32,7 @@ from tests.unit.test_issue_1081cr_lineage_admission import (
     refuse,
     review,
     signed_queue,
+    signer_map,
     task,
 )
 from tests.unit.test_issue_1081cr_lineage_admission import (
@@ -97,7 +98,9 @@ def refused_review(q, parent, name, head):
     )
 
 
-def signed_request(tmp_path, monkeypatch, fault=None, *, request=None, kind=None, dr=None, head=SHA):
+def signed_request(tmp_path, monkeypatch, fault=None, *, request=None, kind=None, dr=None, head=SHA,
+                   projects=("agent_crew",), principals=("agent_crew",)):
+    signer_map(tmp_path, monkeypatch)
     if request is None:
         request = extra("x1", capability_id=CAP)
     binding = dict(BINDING, reviewed_sha=head, review_task_id=request.context["prev_task_id"],
@@ -113,11 +116,11 @@ def signed_request(tmp_path, monkeypatch, fault=None, *, request=None, kind=None
         "decision_id": decision_id,
         "body_hash": "c" * 64,
         "authority_kind": "technical_self_approval",
-        "principals": ["alfred"],
+        "principals": list(principals),
         "effective_at": now,
         "expires_at": now + 48 * 3600,
         "scope": {
-            "projects": ["agent_crew"],
+            "projects": list(projects),
             "capabilities": [CAP],
             "capability_id": CAP,
         },
@@ -382,7 +385,7 @@ def stopped_child(q, monkeypatch):
 
 
 def test_named_needs_human_replacement_stays_spent(stopped_child, tmp_path):
-    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT, principals=["alfred"])
+    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT, principals=["agent_crew"])
     assert queue.enqueue(named()) == "rep"
     child, replacement = admissions(queue)
     assert replacement["replaces_task_id"] == child["admitted_task_id"] == "xr1"
@@ -435,7 +438,7 @@ def test_tier3_corrective_rules(after_two, tmp_path, monkeypatch, kind, reviewer
 @pytest.mark.parametrize("source", ["commit", "commit_sha", "result_commit", "event", "event_sha", "event_summary", "summary",
                                     "moved", "unknown", "missing_admission"])
 def test_needs_human_requires_unchanged_head(stopped_child, tmp_path, monkeypatch, source):
-    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT, principals=["alfred"])
+    queue = signed_queue(stopped_child, tmp_path, binding=REPLACEMENT, principals=["agent_crew"])
     other = "b" * 40
     reason = "commit_recorded"
     if source in ("moved", "unknown"):
@@ -558,7 +561,7 @@ def replace_second_round(tmp_path, monkeypatch, fault=None):
         kind = "design_round"
     request.context["replaces_task_id"] = "second"
     grant = request.context["technical_extra_round"]
-    grant.update(authorizer="alfred", replaces_task_id="second")
+    grant.update(authorizer="agent_crew", replaces_task_id="second")
     grant["failure_rca"]["evidence_ref"] = "second"
     reconciliation = ("7671297929",) if kind == "design_round" else ()
     dr = design_id("replace", REPO, "1081", "root", "review2", "222",
