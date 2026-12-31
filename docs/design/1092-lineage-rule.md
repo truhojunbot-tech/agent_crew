@@ -25,6 +25,7 @@ If the cases of part A do not fit in 500 lines, the work stops and Alfred is tol
 - **Changed row:** an implement row whose digest before and after differ. **Step:** the number a request is admitted at. A changed row has spent its step. **Charged row:** a changed row at step 1 or later that was not a free merge (A5.2).
 - **Takeover:** a request that names in `supersedes` what it replaces. It is an event inside a build: the steps start again at 3.
 - **Assessment:** a finished review or test. **Adverse:** a review that requests changes, or a failed test.
+- **Approval of a head:** the only newest finished review of that head, if it approves and the newest finished test of that head, if there is one, passed. Of several newest tests all must have passed. A passed test alone is never an approval. This one definition is used everywhere.
 - **Head:** the last commit of a PR. **Base:** the branch the PR merges into.
 
 The function reads only what it is given. A fact that is unknown is given as unknown. It never becomes "no".
@@ -34,13 +35,13 @@ The function reads only what it is given. A fact that is unknown is given as unk
 Only typed fields link: `lineage_root_task_id`, `prev_task_id`, the PR number (`pr_number` or `context.pr_number`) and `supersedes` (PR numbers or row ids). Issue number, titles, task text, quoted findings and the age of rows are never read.
 
 1. **Repository.** Every row and request uses the repository of its actual PR. `context.repo` counts only when no PR is known. The same number in two repositories links nothing. If the repository of a named row is unknown, the answer is `held` for missing evidence.
-2. **Connected rows are one build.** Connected are: all rows on one PR; a row and every row or PR that its typed fields name; builds that part C found to share commits (a join). It works in both directions and through other rows. Neither a landing nor a takeover undoes it. The verdict and status of a named row do not matter. Two exceptions: an implement row that never started, or finished without a change, connects nothing unless it carries a live hold (a request that names it follows its links); and an approved design review as `prev_task_id` is a parent, not a link: any number of builds may start from it, and that does not use it up.
-3. **All links of a request lead to one build.** If they lead to several: `lineage_conflict`, unless `supersedes` names each of these builds. A PR without a stored row is no build and conflicts with nothing.
+2. **Connected rows are one build.** Connected are: all rows on one PR; a row and every row or PR that its typed fields name; builds that part C found to share commits (a join). It works in both directions and through other rows. Neither a landing nor a takeover undoes it. The verdict and status of a named row do not matter. A row connects from its admission on, also if it never started or changed nothing: it then counts for nothing (A3), but its links stay. One exception: an approved design review as `prev_task_id` is a parent, not a link: any number of builds may start from it, and that does not use it up.
+3. **All links of a request lead to one build.** If they lead to several, `supersedes` included: `lineage_conflict`. There is no takeover of several builds. To combine two, take over one of them; the other joins when its commits are found in the new head (C1.4). A PR without a stored row is no build and conflicts with nothing.
 4. **`lineage_conflict`** is also the answer when both PR fields are set and differ, and when a reference leads to another project.
 5. **`unknown_reference`:** the named row or PR does not exist.
 6. **No link:** a new build at step 0, whatever else happened on the issue.
 
-**When `supersedes` counts.** A name in it is spent when an earlier changed row of the build carried the same name, also before a landing, or when no changed row it stands for still counts as a step. If all names are spent, the request is an ordinary next round. Otherwise it is a takeover of the whole build, and of every further build it names. To take over a build once more, the coordinator names its last changed row.
+**When `supersedes` counts.** A name in it is spent when an earlier changed row of the build carried the same name, also before a landing, or when no changed row it stands for still counts as a step. If all names are spent, the request is an ordinary next round. Otherwise it is a takeover of the whole build. To take over a build once more, the coordinator names its last changed row that still counts as a step.
 
 ### A2.1 New work after an approval
 
@@ -48,7 +49,7 @@ An approval on another PR is a normal link (rule 2), except when the request is 
 
 - the request has `prev_task_id` and no PR field, no root and no `supersedes`;
 - the approval was not used by another row;
-- it is the only newest finished assessment on the current head of the earlier PR, and it approves that head;
+- it is the approval (A1) of the current head of the earlier PR;
 - no row of the earlier PR's build carries a live hold;
 - it is proven that the start of the new branch is not on the earlier PR's branch, is not its head and contains none of its own commits that are not in the base.
 
@@ -58,14 +59,13 @@ Anything unknown keeps the link. The decision is stored with the row. A later re
 
 Everything is counted over the build. Two events end the count of earlier rows:
 
-- **A changed takeover** replaces every row that was in its build, or in a build it names, when it was admitted. It does so from the moment it finished. Rows that are joined later were not replaced and count.
-- **A landing** (A4) clears what finished strictly before it: the rows on the landed PR, the rows that such a takeover on that PR had replaced, and the rows on every closed, unmerged PR whose own commits the landed head all contains.
+- **A changed takeover** replaces every row that was in its build when it was admitted. It does so from the moment it finished. Rows that are joined later were not replaced and count.
+- **A landing** (A4) clears what finished strictly before it: (a) the rows on the landed PR; (b) the rows on every closed, unmerged PR that has at least one own commit and whose own commits the landed head all contains; (c) every row that a changed takeover among (a) and (b) had replaced. It clears nothing else.
 
 | What | Rows that no longer count |
 |---|---|
-| step, writers, automatic fixes | replaced or cleared |
+| step, writers, automatic fixes, prohibited work | replaced or cleared |
 | takeovers, charged rows (each once) | cleared |
-| prohibited work | replaced |
 | holds, open slots | none: they end only when the hold is cleared or the slot released |
 | used findings | none |
 | used assessments, used designs | none, and counted over the repository |
@@ -104,7 +104,7 @@ The next step is the highest spent step that counts (A2.2), plus one, or 0 if no
 - **The newest assessment.** From step 3 on, `prev_task_id` must be unused and the only newest adverse assessment of the current head of its PR. A changed row on that PR must still count as a step (A2.2), so the review of a replaced PR is no longer accepted.
 - **Used once.** A review or test cited as assessment, a finding and a `design_ref` each serve one row, as far as A2.2 says. They are given back only if that row did no work on the same head, or never started. One that was used and is cited again is refused at every step, also at step 0.
 - **Writers.** Step 6 looks at the last two changed rounds, or at the one there is; free merges are left out. If the family of one of them is unknown: `held` for missing evidence.
-- **A repeated finding.** If step 4 brings the finding of step 3, it is treated as step 5 and needs a design. Any other repeated finding is refused.
+- **A repeated finding.** This is looked at before "used once". If step 4 brings the finding of step 3, the request becomes step 5: it needs a design and an unused assessment, and the finding is not judged again. Any other used finding is refused, also the same one a third time.
 - **A valid design** was approved by another provider family than its author, and its text has not changed since.
 - **Cause.** `finding` is read from `failure_rca`, or from `technical_extra_round.failure_rca` where the request carries it there.
 
@@ -114,13 +114,13 @@ The next step is the highest spent step that counts (A2.2), plus one, or 0 if no
 - It needs a coordinator, the newest unused adverse assessment, a finding, and a design made for this takeover. The design of an earlier step does not count.
 - It counts, and replaces, once its row has changed something. Until then nothing has changed, and a retry is the same request again under the same conditions.
 - At most two takeovers count at one time. The third is `takeovers_spent`.
-- **The cap of 14.** When 14 or more charged rows count, every further charged round and every takeover is `takeovers_spent`. A join or a takeover of several builds can bring more than 14 together. Nothing is undone then, and nothing is added. A free merge stays possible.
+- **The cap of 14.** When 14 or more charged rows count, every further charged round and every takeover is `takeovers_spent`. A join can bring more than 14 together. Nothing is undone then, and nothing is added. A free merge stays possible.
 
 ### A5.2 One free merge of the base branch
 
 An approved PR that conflicts with its base may be brought up to date without spending a step.
 
-- It must work on an open PR with a row that still counts as a step (A2.2), be posted by hand, and cite the only newest, unused approval of the current head. Git must show a conflict between that head and the base tip. The request's text proves nothing.
+- It must work on an open PR with a row that still counts as a step (A2.2), be posted by hand, cite the unused approval (A1) of the current head, and not be a takeover. Git must show a conflict between that head and the base tip. The request's text proves nothing.
 - It is free once in the build for each pair of head and base tip. A changed row uses the pair up, also when it fails. If its result does not contain the base tip, no other head gets a free merge against that tip.
 - It needs neither an adverse assessment, a finding, a design nor another family, and it is allowed after step 6. A coordinator, a signature, holds, the slot and prohibited work are checked as at the ordinary next step.
 - Free rows count neither as rounds nor as writers. The new head needs its own review and test before the merge.
@@ -140,7 +140,7 @@ An approved PR that conflicts with its base may be brought up to date without sp
 ## A6. Order of the checks
 
 1. Connect the rows (A2). Then apply takeovers and landings in the order in which they finished (A2.2).
-2. Holds of the request and of every row in the build or builds it names.
+2. Holds of the request and of every row in the build, or in the builds if the links lead to several.
 3. The slot, over the same rows: an unfinished row, a row whose workers may still push, a row with missing evidence.
 4. Unknown references and conflicts.
 5. Free merge, takeover count, cap of 14, step.
@@ -155,7 +155,7 @@ Each refusal names the code, the row or field that blocks, one action and who do
 | Code | Action | Who |
 |---|---|---|
 | `unknown_reference` | Correct the reference and repost | poster; coordinator for an automatic fix |
-| `lineage_conflict` | Correct the link that is wrong. If all these builds are meant: submit a takeover that names each of them | poster; coordinator for an automatic fix |
+| `lineage_conflict` | Correct the link that is wrong. If all these builds are meant: name only one of them | poster; coordinator for an automatic fix |
 | `round_needs:<field>` | Supply the one named field and repost | coordinator |
 | `rounds_spent` | Submit a takeover with a new approved design | coordinator |
 | `takeovers_spent` | Bring the findings of the last round to Alfred for a signed decision | coordinator |
@@ -209,7 +209,8 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 95 | An open PR without a stored row; with `supersedes` instead; a PR number that does not exist | step 0; step 0; `unknown_reference` | |
 | 96 | A takeover on the PR of its target, with PR number, `supersedes` and the target's review; its retry with the same fields before it changed anything; the retry without `supersedes` | step 3; step 3; ordinary next step, after step 6 `rounds_spent` | |
 | 78c | A cycle in the stored links, in this build; in another build | ordinary answer; no effect | connection has no direction, so a cycle changes nothing |
-| 99 | Parent in one build, PR number in another; the same with both named in `supersedes` | `lineage_conflict` naming both; step 3 | A2, rule 3 |
+| 99 | Parent in one build, PR number in another; the same with both named in `supersedes`; with one of them named | `lineage_conflict` naming both, three times | A2, rule 3 |
+| 99a | Row U never started, or changed nothing, and names A as root; R names U as root and works on PR 200. While R runs, a request on A's PR; after R changed, a request on PR 200; the same with a live hold on A; U and another inert row name each other | `sibling_active`; next step after R; `held`; ordinary answer | a link stays, whatever the row did |
 | 79 | A fix whose parent is an approving review, a cancelled test or a test still in the queue; with and without the PR number | next step of its own build | the verdict does not matter for the link at steps 1 and 2 |
 | 81 | The root names a review or test row; a row of another repository | the build of that row; `lineage_conflict` | A2, rules 2 and 4 |
 | 87 | One automatic fix is used, the review requests changes, all rows are older than any date the old gate knows (apify-forge PR 492) | step 2 on the same PR | the age of rows plays no part |
@@ -220,6 +221,7 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | # | Case | Answer | Why |
 |---|---|---|---|
 | 67 | Parent is the newest approval of an earlier PR, independent start; parent is a refusing review | step 0; same build | A2.1 |
+| 67a | On the parent's head: review approves, then the test passes; review approves, then the test fails; review refuses, then the test passes and is the parent; two newest reviews at one time | step 0; same build, three times | one definition of approval |
 | 68 | A refusal is newer; the approval is for an older head; same PR; common commits; verdict unreadable | same build each time | otherwise an old approval would avoid the count |
 | 68a | Start unknown; two newest verdicts at one time; newer failed test; PR only in the context; the approval, or an older row of its build, with a live hold | same build each time; with the hold: `held`, twice | unknown keeps the link, a hold is never lost |
 | 68b | A refusal arrives on the earlier PR after the split; a common commit is found later | stays split; joined | the decision is stored; commits always join |
@@ -238,9 +240,8 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 90a | As 90, but `result_commit` or the branch shows another head | the row is a changed row, its step is spent | the recorded facts decide |
 | 57 | An old build with its first implementation and four changed fixes, joined with a build at step 0 | step 5 | A3.6 |
 | 84a | A row with a live hold never started: a fix on its PR; a takeover of that PR | `held`, twice | a hold is never lost |
-| 84b | A takeover of A (step 6) and B (step 0) finished without a change: a fix on B; a fix on B that supersedes A; a request that names only that row; its retry with both names | step 1; `lineage_conflict`, twice; step 3 | it joined nothing |
-| 84c | A landed and B is at step 6, `supersedes` names both; A landed and changed once since, `supersedes` names a row from before the landing | step 3; step 1 | |
-| 84 | A round is cancelled and never started; ten times; the same row started; the same without proof; a takeover that never started | review and finding free, step unchanged; the same; judged like every row, twice; no takeover used and its targets stay two builds | no worker, no use |
+| 84c | A landed and changed once since, `supersedes` names a row from before the landing | step 1 | the name is spent |
+| 84 | A round is cancelled and never started; ten times; the same row started; the same without proof; a takeover that never started | review and finding free, step unchanged; the same; judged like every row, twice; no takeover used | no worker, no use |
 
 ### Landing
 
@@ -252,10 +253,11 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 12 | Merged, reverted, then a fix | step counted from the landing | a revert restores nothing |
 | 37 | One squash merges two PRs and names both heads | both landed | |
 | 38, 63 | Merge into staging; staging merged into the base later; landing not verified | not landed; landed; not landed | |
-| 39 | A round finished after the landing; it is a takeover of the landed PR and of another build with 10 charged rows | its step stays; those 10 still count, until the takeover itself lands | A4.4 |
+| 39 | A round finished after the landing; it is a takeover on another PR and the build has 10 charged rows on a third | its step stays; those 10 still count, until the takeover itself lands | A4.4 |
 | 39a | PR 200 holds all own commits of PR 100, which is closed unmerged at step 5, and lands; a follow-up on PR 200; the same with one commit of PR 100 missing | step 0; next step | that work has landed |
 | 39b | PR 100 landed with a merge commit; new work from the base cites its approval | step 0, a new build | its commits are in the base |
-| 62 | `supersedes` a target that landed before the request; one second after it; one of two targets landed | step 0; step 3; step 3 | a name without a counting step is spent |
+| 39c | B on PR 200 replaced A at its cap on PR 100; PR 200 is closed unmerged; PR 300 holds all its own commits and lands: a follow-up on A's PR; the same after A got one more changed row, which finished after the landing; the same where PR 200 was reset to the base and has no own commit | step 0; that row's step plus one; next step after B | the landing reaches what a contained takeover had replaced |
+| 62 | `supersedes` a target that landed before the request; one second after it | step 0; step 3 | a name without a counting step is spent |
 | 62a | Two events at the same time; a second carrier in the future; a landing of a joined PR | no reset; earlier answer unchanged; the rows on the other PR keep step, hold and slot | |
 | 64 | A spent step 6, B took over and landed: a new request names A as root; works on A's PR; the same with A and B on one PR; the same while a row of A carries a live hold | step 0, three times; `held` | the landing cleared both, holds stay |
 | 64a | As 64, and after the landing A is joined with an unrelated build C at step 4 | step 5 | the landing cleared nothing of C |
@@ -265,7 +267,7 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 64f | Two pieces of work on one open PR, which lands; a request names the PR; after a change and a refusal: the next round; or `supersedes` with the PR and a new design; then its next fix | step 0; step 1; step 3; step 4 | |
 | 64c | After B's landing, A's and B's PRs each get new fixes, 14 together, then one more on A | `takeovers_spent` | one build |
 | 65 | As 64, but A changed after the landing, and the request supersedes A's last changed row; an automatic fix after the landing still carries B's old `supersedes` | without a design `round_needs:design_ref`; complete: step 3, takeover 1; ordinary next step | that work never landed; an old name is spent |
-| 64h | After B's landing: B's PR gets two takeovers, then a request supersedes A's last changed row; instead, a row of B gets a live hold and A asks for a fix; the same when A and C were both replaced by B and the hold is on C; the same along A, B, D with the hold on D | `takeovers_spent`; `held`, three times | connection reaches in both directions |
+| 64h | After B's landing: B's PR gets two takeovers, then a request supersedes A's last changed row; instead, a row of B gets a live hold and A asks for a fix; the same when A and C, joined before, were both replaced by B and the hold is on C; the same along A, B, D with the hold on D | `takeovers_spent`; `held`, three times | connection reaches in both directions |
 | 65a | As 65, then a second and a third takeover | the third is `takeovers_spent` | count since the finish |
 | 68c | After a landing the request cites a review that was already used | `round_needs:finding` | used once, at every step. The way on is a request without that link |
 
@@ -276,11 +278,11 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 2 | Takeover with the old step-5 design; with a new design and the newest assessment | `round_needs:design_ref`; step 3 | A5.1 |
 | 6, 66 | Third takeover without a landing | `takeovers_spent` | |
 | 21, 44 | Design approved by its author's own family; text edited after the approval | `round_needs:design_ref`, twice | |
-| 32 | Step 4 brings the finding of step 3; with a design; then the next | `round_needs:design_ref`; step 5; step 6 | the same cause twice means the design is wrong |
+| 32 | Step 4 brings the finding of step 3; with a design and a new assessment; then the next with a new finding; the next with the same finding a third time | `round_needs:design_ref`; step 5; step 6; `round_needs:finding` | the same cause twice means the design is wrong |
 | 33 | Step 3 with a review of an older head | `round_needs:finding`, names the current one | |
 | 45 | Step 6 and no allowed family | `round_needs:family`, Alfred's decision | |
 | 55 | First changed row of a takeover, then its next fix | step 3 spent; step 4 | the replaced steps no longer count |
-| 61 | A later round repeats the target of its own takeover; with one more build beside it | next step, no new takeover; step 3, second takeover | the first name is spent, the second is not |
+| 61 | A later round repeats the target of its own takeover; with a row of another build beside it | next step, no new takeover; `lineage_conflict` | the first name is spent |
 | 91 | Two unrelated builds spend steps 1 to 6 each and are then joined; a takeover; its next fix; a third charged round | step 3; step 4; `takeovers_spent` | 12 + 2 = 14, counted together |
 | 91a | The join is found when 16 rows already count; a free merge there; one of the two PRs lands | `takeovers_spent`; admitted; only the rows on that PR stop counting | a late join adds nothing |
 | 91b | The joined builds share an earlier row | that row counts once | |
@@ -296,6 +298,7 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 9 | Conflict with the base solved on an approved head; on a head without approval | no step spent; step spent | A5.2 |
 | 69 | Free merge after step 6; again for the same pair; after the base moved and the new head was approved | admitted; `rounds_spent`; admitted | one for each pair |
 | 69a | No coordinator at step 3; a third takeover; an approved PR that a takeover on another PR replaced; result without the base tip and a new head; new approval, same pair | `not_authorized`; `takeovers_spent`; ordinary table; not free; not free | the exception is only for the merge |
+| 69b | A takeover request on an approved PR in conflict with its base, no takeover so far; review approves and the test fails, then a free merge | `round_needs:finding`; ordinary table | a takeover is never free; no approval |
 | 70 | The text says "merge main", Git shows no conflict | ordinary table | |
 | 71 | Live hold; open sibling; prohibited work from step 3; tier 3 without a signature | `held`; `sibling_active`; `held`; `held` | |
 | 72 | The free row changes nothing and is repeated; the same at tier 3 with the used signature; its push is still under way, or its digest is missing | free again; `held`, needs a new signature; `held` | no work, no use; unknown is not "no work" |
@@ -324,13 +327,13 @@ Every case is a permanent test. All checks that a case does not mention pass. "S
 | 40 | External impact at step 3 with a signature | `held` | |
 | 53 | Takeover of an old build with a live hold | `held` | |
 | 58 | Each kind of prohibited work: step 3; takeover that keeps it; separated takeover; separated with a live hold | `held`; `held`; step 3; `held` | |
-| 58a | The first row was marked as prohibited work: step 3 of the same build without the mark; the separated takeover, then its step 4 | `held`; step 3, step 4 | the mark stays with its build |
+| 58a | The first row was marked as prohibited work: step 3 of the same build without the mark; the separated takeover, then its step 4; the marked row landed, then an unmarked step 3 | `held`; step 3, step 4; step 3 | the mark stays until its work is replaced or has landed |
 | 58b | A takeover without the mark whose design confirms no separation; its retry before a change, with such a design; a separated takeover joined later to another marked build | `held`, three times | A2.2 |
 | 97 | No risk tier: at steps 0 to 2; at step 3 | admitted; `round_needs:risk` | asked for where it decides |
 | 98 | Step 6, the family of one of the last two changed rounds is unknown | `held` | |
 | 60 | Every code, every reason for `held` and every fallback | exactly the one action and actor of A7 | |
 
-**Properties.** A generated test runs over all small histories and states: a row of an unrelated build never changes the answer, unless it used the same assessment or design; a row that never started or did no work never changes the step; a cleared row adds no step, charged row or takeover to new work; connecting two builds never lowers a count; a hold in the build is never lost; no charged row is admitted while 14 or more count together; every refusal has one action.
+**Properties.** A generated test runs over all small histories and states: a row of an unrelated build never changes the answer, unless it used the same assessment or design; a row that did no work never spends a step; a cleared row adds no step, charged row or takeover to new work; connecting two builds never lowers a count; a hold in the build is never lost; a row that never started changes no answer except through its links and its holds; no charged row is admitted while 14 or more count together; every refusal has one action.
 
 ---
 
@@ -377,6 +380,7 @@ For each crew: compared, same answer, newly refused, newly admitted, not availab
 | B-12 | The database after the run | byte for byte as before | read only |
 | B-13 (87) | The refused requests of apify-forge PR 492 | step 2 | a crew outside the first four |
 | B-14 (88) | The refused fix of alpha_engine PR 6351 | step 1 | |
+| B-19 (79) | alpha_engine `fix-test-review-impl-4810-renum-tbit-r0-r0-rt1-r1` (PR 6352, parent is its own passed test, a failed review of another PR on the same umbrella issue) | next step of its own build; no GitHub read for another PR of the issue | the issue number links nothing |
 | B-16 (90) | The stopped row of athena PR 1757 with a comment number in its summary; the same row with another commit in `result_commit` | no work; changed row | text is not read for commits |
 | B-17 (93) | A row got its PR number only after the request, and that number connects two builds | not connected in this answer; connected in later ones | as of the request |
 
@@ -392,7 +396,7 @@ This part is built after A and B are merged. It refuses nothing until a crew is 
 
 1. **Facts are stored** in the same transaction as the result: repository, PR, base and tip, merge base, heads and digests before and after, provider family that ran, proof that a worker started, end and settlement. The step, the build, the split of A2.1, the free pair and the cover are stored at admission.
 2. **Every real refusal is stored** with the full request and its facts, so that it can be replayed.
-3. **Proof of the coordinator.** The server follows the process that opened the connection up through its parents. A worker pane among them: `not_authorized`. The pane of the project's coordinator, or of Alfred: accepted, stored with pid and pane; for Alfred as "Alfred, for project X". Neither: refused from step 3 on, with the answer to post from the coordinator's session. A name in a field proves nothing.
+3. **Proof of the coordinator.** The server follows the process that opened the connection up through its parents. A worker pane among them: `not_authorized`. The pane of the coordinator that the governance map names for this project (#1558): accepted, stored with pid and pane. Any other pane, also Alfred's for a project that is not Alfred's: refused from step 3 on, with the answer to post from the coordinator's session. A name in a field proves nothing.
 4. **Joins** are worked out at each admission and each launch, from commits that are not in the base: the head contains all own commits of a PR of the same issue that is closed unmerged. A found join is stored and stays. Many equal files without a common commit give one line in the review request and block nothing.
 5. **One task for the coordinator.** `round_needs:coordinator` for an automatic fix creates exactly one task with the review attached, and stores the wait.
 6. **Many builds on one issue** give the coordinator one notice for each landing period, never a refusal. The limit is the value that 95% of the issues of the last 30 days stay under.
@@ -423,7 +427,7 @@ This part is built after A and B are merged. It refuses nothing until a crew is 
 | 22, 47 | Old builds with open rows; switch, crash and rollback in between | unmixed builds continue under their gate |
 | 52 | An old program writes a row without a rule value after the switch | the database refuses it |
 | 56 | A new build joins an old build with two changed fixes, whose PR was closed, is reopened and retried | the rule decides: step 3, coordinator needed |
-| 76 | Alfred's session posts for another project; Alfred's name without the proof | accepted and stored as Alfred; `not_authorized` |
+| 76 | Alfred's session posts for another project; the coordinator's name without the proof | `not_authorized`, twice |
 | 77, 77a | A refused automatic fix is tried three times, with and without an earlier coordinator's round | exactly one task with the review, one stored wait |
 | 89 | After the switch the old gate refuses a continuation of an old build because of its age (PR 492); the same build with a live hold | the rule decides, step 2; `held` |
 
