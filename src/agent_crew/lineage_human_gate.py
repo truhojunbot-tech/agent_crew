@@ -5803,6 +5803,37 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
                         lookup=allow_pr_state_lookup and not record and not conn.in_transaction):
         inherited = {}
     inherited = inherited or {}
+
+    def inherited_builds_landed():
+        """#1571: the rebuild itself and every other prior build must have landed."""
+        latest = {}
+        for row, ctx in by_id.values():
+            if row["task_type"] != "implement":
+                continue
+            number, _ = _checked_row_pr(row, ctx)
+            if number is None:
+                return False
+            if number != pr:
+                created = _valid_epoch(row["created_at"])
+                if created is None:
+                    return False
+                latest[number] = max(latest.get(number, 0), created)
+        # Require the root among the other builds before adding stamp-only PRs.
+        root_pr, _ = _checked_row_pr(root_row, root_ctx)
+        if root_pr not in latest:
+            return False
+        numbers = inherited.get("pr_numbers", [])
+        if not isinstance(numbers, list):
+            return False
+        for number in numbers:
+            if type(number) is not int or number <= 0:
+                return False
+            latest.setdefault(number, 0)
+        return all(landed_other_pr(number, created) for number, created in latest.items())
+
+    if ((inherited.get("corrective_rounds", 0) or inherited.get("terminal_rounds", 0))
+            and inherited_builds_landed()):
+        inherited = {**inherited, "corrective_rounds": 0, "terminal_rounds": 0}
     replacement_root = _has_replacement_rca(root_row, root_ctx, inherited)
     fresh = replacement_root and _fresh_replacement_cap(root, by_id, inherited, pr, parsed)
     usage = {} if fresh and not terminal_round else inherited
