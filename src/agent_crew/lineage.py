@@ -228,7 +228,7 @@ def remedy(code, why, automatic):
     if code == "not_authorized":
         return "Repost from this project's coordinator session", "coordinator"
     if code == "round_needs:supersedes":
-        return "Replace the named PRs or list them as unrelated and repost", "coordinator"
+        return "List the named PRs as replaced or as unrelated and repost", "coordinator"
     if why == "none left":
         return "Obtain Alfred's signed decision", "coordinator"
     return f"Supply {code.split(':')[1]} and repost", "coordinator"
