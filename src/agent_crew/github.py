@@ -1104,14 +1104,17 @@ def _required_checks_evidence(repo: str, branch: Optional[str]) -> dict:
         return evidence
     if result.returncode != 0:
         # stderr is diagnostic text, not proof that this destination is
-        # unprotected. Require the API's specific, typed 404 response.
+        # unprotected. Require an exact status and message from the API.
         try:
             error = json.loads(result.stdout or "")
         except (TypeError, ValueError):
             error = None
-        unprotected = (isinstance(error, dict)
-                       and error.get("status") in ("404", 404)
-                       and error.get("message") == "Branch not protected")
+        unprotected = isinstance(error, dict) and (
+            str(error.get("status")), error.get("message")
+        ) in (
+            ("404", "Branch not protected"),
+            ("403", "Upgrade to GitHub Pro or make this repository public to enable this feature."),
+        )
         evidence["reason"] = ("destination_unprotected" if unprotected
                               else "protection_read_failed")
         return evidence
