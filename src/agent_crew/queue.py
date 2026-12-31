@@ -9366,15 +9366,43 @@ class TaskQueue:
             conn.close()
 
     def pending_ci_merge_ops(self) -> list[dict]:
-        """Merge receipts awaiting a bounded CI recheck on dispatcher ticks."""
+        """Merge receipts awaiting a CI recheck or a due coordinator reminder."""
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT * FROM external_op WHERE state='reserved' AND "
-                "op_key LIKE 'merge:pr:%' AND last_error LIKE '% CI pending since=%'").fetchall()
-            return [dict(row) for row in rows]
+                "SELECT * FROM external_op WHERE op_key LIKE 'merge:pr:%' AND ("
+                "(state='reserved' AND last_error LIKE '% CI pending since=%') OR "
+                "(state='skipped' AND last_error GLOB 'head=* auto_merge_disabled since=*'))")
+            pending = []
+            for row in rows:
+                op = dict(row)
+                if op["state"] == "skipped":
+                    match = re.fullmatch(
+                        r"head=(\S+) auto_merge_disabled since=(\d+(?:\.\d+)?) review=(.+)",
+                        op["last_error"], re.DOTALL)
+                    if not match or time.time() - float(match[2]) < 15 * 60:
+                        continue
+                    op.update(head=match[1], review_task_id=match[3])
+                pending.append(op)
+            return pending
         finally:
             conn.close()
+
+    def finish_merge_handoff(self, op: dict, pr_state: str) -> tuple[str, str, str] | None:
+        """Consume only the handoff we checked, persisting any wake in the same commit."""
+        with contextlib.closing(self._connect()) as conn, conn:
+            checked = op["last_error"].replace(" since=", f" checked={pr_state} since=", 1)
+            changed = conn.execute(
+                "UPDATE external_op SET last_error=? WHERE op_key=? AND state='skipped' "
+                "AND merge_repo=? AND last_error=?",
+                (checked, op["op_key"], op["merge_repo"], op["last_error"])).rowcount
+            if not changed or pr_state in ("merged", "closed"):
+                return None
+            notice = (op["review_task_id"], "merge_left_to_coordinator",
+                      f"pr_number={op['pr_number']} head={op['head']} "
+                      f"reason_code=auto_merge_disabled pr_state={pr_state}")
+            self._queue_coordinator_notice_on(conn, *notice)
+            return notice
 
     def external_op_reset_failed_head(self, op_key: str, head_sha: str) -> Optional[dict]:
         """Give a new PR head its own retry budget in the existing merge receipt."""
