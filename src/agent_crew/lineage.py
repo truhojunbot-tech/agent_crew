@@ -1,10 +1,8 @@
-"""Pure v4.3 rule. Supply authoritative as-of facts and rows in admission order.
-Repo is the actual PR repository, including for historical rows. Times are UTC seconds.
-"""
+"""Pure lineage decision over as-of facts. Rows carry their build from admission."""
+
 import hashlib
 import re
-from dataclasses import dataclass
-from graphlib import CycleError, TopologicalSorter
+from dataclasses import dataclass, replace
 
 
 def digest(diff: bytes) -> str:
@@ -25,21 +23,25 @@ class Design:
     current: str
     author: str
     reviewer: str
-    takeover: str = ""
+    issue: int | None = None
+    landed: float | None = None
     separated: bool = False
 
-    def valid(self, takeover: str | None, reserved: list["Row"]) -> bool:
-        if (not self.id or not self.approved or self.approved != self.current
-                or not self.author or not self.reviewer or self.author == self.reviewer):
-            return False
-        return takeover is None or (
-            self.takeover == takeover and all(r.design_id != self.id for r in reserved)
+    @property
+    def valid(self):
+        return bool(
+            self.id
+            and self.current
+            and self.current == self.approved
+            and self.author
+            and self.reviewer
+            and self.author != self.reviewer
         )
 
 
 @dataclass(frozen=True)
 class Signature:
-    scope: tuple  # repo, issue, PR, root, review, head, task
+    scope: tuple  # repository, issue, PR, root, head, task
     issued: float
     expires: float
     used: bool = False
@@ -49,17 +51,23 @@ class Signature:
 class Request:
     id: str
     repo: str
-    risk: int
     issue: int | None = None
     pr: int | None = None
-    context_pr: int | None = None
+    other_pr: int | None = None
     prev: str | None = None
     root: str | None = None
-    supersedes: tuple[str | int, ...] = ()
-    finding: str = ""  # canonical identity of a validated finding and cause
+    names: tuple = ()
+    finding: str = ""
     design: Design | None = None
     automatic: bool = False
-    prohibited: str = ""  # external, irreversible or excluded capability
+    coordinator: bool | None = False
+    prohibited: str = ""
+    family: str = ""
+    risk: int | None = None
+    signature: Signature | None = None
+    hold: str = ""
+    unrelated: tuple = ()
+    poster: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,434 +75,394 @@ class Row:
     id: str
     build: str
     repo: str
-    pr: int | None
-    kind: str = "implement"  # design denotes an approved design parent only
+    pr: int | None = None
+    kind: str = "implement"
     prev: str | None = None
-    parents: tuple[str, ...] = ()  # superseded build IDs on the takeover root
-    step: int | None = None  # None only on rule-1 implementations
-    end: float | None = None
-    active: bool = False
-    settled: bool = True  # no remaining worker, helper or push
-    limit: float | None = None
-    start_head: str | None = None
+    names: tuple = ()
+    takeover: bool = False
+    rebuild: bool = False
+    step: int = 0
+    at: float = 0
+    end: float | None = None  # active, unless missing says otherwise
     head: str | None = None
-    before: str | None = None
-    after: str | None = None
+    start: str | None = None
+    changed: bool | None = False
+    started: bool | None = True
     family: str = ""
-    adverse: bool = False
+    verdict: str = ""
     finding: str = ""
-    design_id: str = ""
+    design: str = ""
     hold: str = ""
     prohibited: str = ""
-    admitted: float | None = None
-    verdict: str = ""
-    coordinator: bool = False
     automatic: bool = False
-    coverage: str = ""
-    free_pair: tuple[str, str] | None = None
-    incorporated: bool | None = None
+    coordinator: bool | None = False
+    covered: str = ""
+    free: tuple | None = None
+    missing: str = ""
 
     @property
-    def no_work(self) -> bool:
-        return self.settled and not self.active and bool(self.before) and self.before == self.after
+    def adverse(self):
+        return (
+            self.kind in ("review", "test")
+            and self.end is not None
+            and self.verdict in ("fail", "request_changes")
+        )
 
 
 @dataclass(frozen=True)
 class Landing:
     pr: int
-    head: str
     at: float
+    head: str = ""
     carrier: int | None = None
     on_base: bool = True
-    repo: str = ""
-    verified: bool = False
 
 
 @dataclass(frozen=True)
 class Facts:
     now: float
-    head: str | None = None  # superseded head on takeover
-    coordinator: bool = False
-    family: str = ""
-    families: tuple[str, ...] = ()
-    limits: tuple[int, ...] = ()  # crew, task, quota and inherited grants
-    automatic_guard: str = ""  # failure of an existing pipeline check
-    signature: Signature | None = None
-    hold: str = ""
-    landings: tuple[Landing, ...] = ()
-    joined: tuple[str, ...] = ()  # already established joins only
-    legacy: bool = False  # ordinary unmixed rule-1 continuation
-    impossible: bool = False  # correction or separation impossible
-    recognition_failed: bool = False
-    recoverable: bool = False
-    unresolved: bool = False  # coordinator could not settle the worker
-    heads: dict[str, tuple[str, float | None]] | None = None  # target head and last change
-    earlier_head: str = ""
-    independent: bool | None = None  # verified distinct branch, tip, PR and no commit join
-    open_pr: bool = False
+    head: str | None = None  # current head, or the target head for a takeover
+    exists: tuple = ()  # verified PRs without rows
+    unknown: tuple = ()  # unresolved PR lookups
+    unlanded: tuple = ()  # same issue, unlanded and adverse or changed at step >= 1
+    landings: tuple = ()
+    limits: tuple = ()
+    independent: bool | None = None
+    conflict: bool | None = False
+    open_pr: bool | None = True
     base: str = ""
-    conflict: bool | None = None
-    prior: tuple[Row, ...] = ()  # reservation owners outside the selected history
+    families: tuple = ()
+    heads: tuple = ()  # observed (PR, head) pairs for named takeover targets
 
 
 @dataclass(frozen=True)
 class Decision:
+    build: str
     step: int | None = None
     code: str = ""
     block: str = ""
     action: str = ""
     actor: str = ""
-    legacy: bool = False  # route back, never an admission
-    build: str = ""
-    parents: tuple[str, ...] = ()
-    free_pair: tuple[str, str] | None = None
-    coverage: str = ""
-    threshold: int | None = None  # ordinary step if replaying a refused historical attempt
+    takeover: bool = False
+    rebuild: bool = False
+    free: tuple | None = None
+    covered: str = ""
+    would: int = 0  # historical rows were admitted even when today's rule refuses
+    rounds: int = 0
+    missing: str = ""
+    unrelated: tuple = ()
 
 
-REFER = "Stop and refer to Alfred for closure or a design decision"
-TAKEOVERS = "Stop and bring the last takeover findings to Alfred for a signed disposition"
-HOLDS = {
-    "github": ("Retry the required read on recovery", "crew"),
-    "suspended": ("Decide the disposition of the posted list", "Alfred"),
-    "pending": ("Seek the owner's decision through Alfred", "coordinator"),
-    "denied": ("Stop work covered by the denial", "coordinator"),
-    "unreadable": ("Restore the authoritative receipt and enforce its disposition", "Alfred"),
-    "signature": (("Obtain Alfred's fresh single-use signature bound to project, issue, PR, "
-                  "root, review, head and task for at most 48 hours"), "coordinator"),
-}
+def approval(rows, review):
+    if not (review and review.kind == "review" and review.verdict == "approve" and review.end is not None):
+        return False
+    later = [
+        r
+        for r in rows
+        if r.id != review.id
+        and r.pr == review.pr
+        and r.end is not None
+        and r.end >= review.end
+        and (r.kind == "review" or r.adverse)
+    ]
+    if any(r.head and r.head == review.head for r in later):
+        return False
+    return None if not review.head or any(not r.head for r in later) else True
 
 
-def periods(rows, f):
-    """Apply verified landings to the declarations in force at that instant."""
-    events = [x for x in f.landings if x.verified and x.on_base and x.head
-              and x.at is not None and x.at < f.now]
-    reset, finished, applied = {}, set(), set()
-    for x in sorted(events, key=lambda x: x.at):
-        key = (x.repo, x.pr, x.head)
-        if key in applied:
+def landings(events, now):
+    actual = [x for x in events if x.on_base and x.at < now and (not x.carrier or x.head)]
+    carriers = {}
+    for x in actual:
+        if x.carrier:
+            carriers.setdefault((x.pr, x.head), set()).add(x.carrier)
+    return [x for x in actual if not x.carrier or len(carriers[x.pr, x.head]) == 1]
+
+
+def counted(rows, events):
+    cleared, replaced, reset = set(), set(), set()
+    for i, r in enumerate(rows):
+        if r.end is None:
             continue
-        if x.carrier and len({y.carrier for y in events if y.carrier and
-                              (y.repo, y.pr, y.head) == key}) != 1:
+        takeover = r.takeover and r.changed and r.started is not False
+        earlier = {x.id for x in rows[:i]} if takeover else set()
+        if takeover:
+            replaced |= earlier
+            if r.rebuild:
+                reset |= earlier
+        if any(x.pr == r.pr and r.end < x.at for x in events):
+            cleared.add(r.id)
+            cleared |= earlier
+    return cleared, replaced, reset
+
+
+def remedy(code, why, automatic):
+    poster = "coordinator" if automatic else "poster"
+    if code == "held":
+        if why in ("denied", "pending"):
+            return "Ask through Alfred, or stop the work it covers, takeovers included", "coordinator"
+        if why in ("github", "unreadable"):
+            return "Try again, then contact Alfred after one hour", "crew"
+        if why == "signature":
+            return "Obtain a signature for this task", "coordinator"
+        if why == "evidence":
+            return "Try again, then recover evidence one hour after the row ends", "crew, then coordinator"
+        if why == "prohibited":
+            return "Submit the separated takeover", "coordinator"
+        return "Stop until the named authority clears it", "crew"
+    if code == "unknown_reference":
+        return "Correct the reference and repost", poster
+    if code == "lineage_conflict":
+        return "Name only one of the two builds and repost", poster
+    if code == "sibling_active":
+        return "Wait until the named row has ended", "crew"
+    if code == "rounds_spent":
+        return "Submit a takeover with a new approved design", "coordinator"
+    if code == "takeovers_spent":
+        return (
+            "Bring the findings to Alfred"
+            if why == "used"
+            else "Merge a revised, approved design for the issue and post the one rebuild with it"
+        ), "coordinator"
+    if code == "not_authorized":
+        return "Repost from this project's coordinator session", "coordinator"
+    if code == "round_needs:supersedes":
+        return "Replace the named PRs or list them as unrelated and repost", "coordinator"
+    if why == "none left":
+        return "Obtain Alfred's signed decision", "coordinator"
+    return f"Supply {code.split(':')[1]} and repost", "coordinator"
+
+
+def decide(q, rows, f):
+    """Rows in admission order. A missing digest matters only if its alternatives disagree."""
+    rows = [r for r in rows if r.repo == q.repo]
+    by = {r.id: r for r in rows}
+    prs = {r.pr: r.build for r in rows if r.pr}
+    pr, prev = q.pr or q.other_pr, by.get(q.prev)
+    build = prs.get(pr, q.id)
+    state = {"unrelated": tuple((n, q.poster) for n in q.unrelated)}
+
+    def no(code, block, why=""):
+        action, actor = remedy(code, why, q.automatic)
+        missing = block if why in ("evidence", "unreadable", "github") else ""
+        return Decision(build, code=code, block=block, action=action, actor=actor, missing=missing, **state)
+
+    def unknown(row, field):
+        return no("held", f"{row}: {field}", "evidence")
+
+    if q.pr and q.other_pr and q.pr != q.other_pr:
+        return no("lineage_conflict", f"pr_number {pr} / {q.other_pr}")
+    held_parent = prev and any(r.hold for r in rows if r.build == prev.build)
+    eligible = not (pr or q.root or q.names or held_parent) and f.independent and prev and prev.pr
+    fresh = eligible and approval(rows, prev)
+    if eligible and fresh is None:
+        return unknown(prev.id, "head")
+    plan = prev and prev.kind == "design" and prev.verdict == "approve" and not held_parent
+    refs = list(q.names)
+    if pr:
+        refs.append(pr)
+    if pr not in prs:
+        if q.root:
+            refs.append(q.root)
+        if q.prev and not fresh and not plan:
+            refs.append(q.prev)
+    links = {n: prs.get(n) if isinstance(n, int) else by[n].build if n in by else None for n in refs}
+    builds = sorted({v for v in links.values() if v})
+    if len(builds) > 1:
+        return no("lineage_conflict", " / ".join(builds))
+    build = builds[0] if builds else q.id
+    for n, target in links.items():
+        if not target and n not in f.exists:
+            if n in f.unknown:
+                return no("held", f"PR {n}", "github")
+            return no("unknown_reference", str(n))
+    if not builds and not q.automatic:
+        left = [n for n in f.unlanded if n not in q.unrelated and not (fresh and prev.pr == n)]
+        if left:
+            return no("round_needs:supersedes", ", ".join(map(str, left)))
+    mine = [r for r in rows if r.build == build]
+    for r in mine:
+        if r.hold:
+            return no("held", f"{r.id}: {r.hold}", r.hold)
+    if q.hold and not (q.hold == "github" and not builds and not pr):
+        return no("held", q.hold, q.hold)
+    work = [r for r in mine if r.kind == "implement" and (r.end is None or r.started is not False)]
+    for r in work:
+        if r.end is None and not r.missing and ((pr and r.pr == pr) or (f.head and r.start == f.head)):
+            return no("sibling_active", r.id)
+    for r in work:
+        if r.missing:
+            return unknown(r.id, r.missing)
+        if r.end is None and not (f.head and r.start):
+            return unknown(r.id, "start head")
+    events = landings(f.landings, f.now)
+    cleared, replaced, reset = counted(mine, events)
+    for r in reversed(work):
+        if r.id in cleared and not r.takeover:
             continue
-        for r in rows:
-            if (r.repo, r.pr, r.head) != key or r.end is None or r.end >= x.at:
-                continue
-            if any(a.build == r.build and a.end and r.end < a.end < x.at and a.head != x.head
-                   and a.before != a.after for a in rows):
-                continue
-            applied.add(key)
-            earlier = {a.build: a.parents for a in rows if a.parents and
-                       a.admitted is not None and a.admitted < x.at and a.build not in finished}
-            reset[r.build] = x.at
-            successor = any(r.build in a.parents and a.build not in finished
-                            and (a.admitted is None or a.admitted <= x.at) for a in rows)
-            if r.build in earlier and not successor:
-                chain = linked_builds({r.build}, earlier)
-                finished.update(chain)
-                reset.update(dict.fromkeys(chain, x.at))
-    parents = {r.build: r.parents for r in rows if r.parents and r.build not in finished}
-    return reset, parents
-
-
-def linked_builds(seeds, parents, *, both_ways=False):
-    """Follow active declarations to predecessors, or throughout the chain for shared guards."""
-    members = set(seeds)
-    while True:
-        size = len(members)
-        for build, links in parents.items():
-            if build in members or (both_ways and members.intersection(links)):
-                members.add(build)
-                members.update(links)
-        if len(members) == size:
-            return members
-
-
-def decide(q: Request, rows: list[Row], f: Facts) -> Decision:
-    """Rows exclude the launching task. Prior reservations may include its own."""
-    root, declared, step = q.id, (), None
-    if f.legacy and not (q.supersedes or f.joined):
-        return Decision(legacy=True)
-
-    def refuse(code, block, action, actor="coordinator"):
-        return Decision(None, code, block, action, actor, build=root, parents=declared, threshold=step)
-
-    def correct(code, block, action, actor="coordinator"):
-        return refuse(code, block, REFER) if f.impossible else refuse(code, block, action, actor)
-
-    def conflict(block, stored=False):
-        if stored:
-            return refuse("lineage_conflict", block, "Stop and refer the record defect to Alfred")
-        return correct("lineage_conflict", block, "Reconcile links and PRs to one acyclic "
-                       "same-project build and repost", poster)
-
-    def hold(reason, block):
-        action, actor = HOLDS.get(reason, (f"Stop affected work until cleared by {reason}", "crew"))
-        return refuse("held", block, action, actor)
-
-    def evidence(row):
-        if row.end is None or f.now < row.end + 3600:
-            return refuse("held", row.id, "Retry evidence recovery at each request", "crew")
-        return refuse("held", row.id, "Recover and verify the evidence" if f.recoverable else REFER)
-
-    def need(field, action, block=None):
-        return correct("round_needs:" + field, block or field, action)
-
-    poster = "coordinator" if q.automatic else "poster"
-    if not q.repo:
-        return hold("github", q.id)
-    if q.pr and q.context_pr and q.pr != q.context_pr:
-        return conflict(f"pr_number {q.pr} / context.pr_number {q.context_pr}")
-    pr = q.pr or q.context_pr
-    by_id = {r.id: r for r in rows}
-    previous = by_id.get(q.prev)
-    local = [r for r in rows if r.repo == q.repo]
-    builds = {r.build for r in local}
-    work = [r for r in local if r.kind == "implement"]
-    raw = {r.build: r.parents for r in work if r.parents}
-
-    def pr_builds(number):
-        matches = {r.build for r in local if r.pr == number}
-        return {b for b in matches if b not in linked_builds(matches - {b}, raw)}
-
-    links = pr_builds(pr) if pr else set()
-    targets = set()
-    missing = None
-    references = {q.prev, q.root, pr, *q.supersedes} - {None}
-    for row in rows:
-        if not row.repo and references.intersection((row.pr, row.id, row.build)):
-            return evidence(row)
-    if q.prev == q.id or q.id in q.supersedes:
-        return conflict(q.id)
-    for ref in (q.prev, q.root, *q.supersedes):
-        if ref is None or ref == q.id:
+        if (
+            r.id in reset
+            and not r.rebuild
+            and not set(r.names).intersection(q.names)
+            and not (q.finding and r.finding == q.finding)
+            and not (q.design and r.design == q.design.id)
+        ):
             continue
-        named = by_id.get(ref)
-        if ref == q.prev or ref == q.root and named:
-            found = {named.build} if named and named.repo == q.repo else set()
-        else:
-            found = pr_builds(ref) if isinstance(ref, int) else builds.intersection({ref})
-        if len(found) != 1:
-            if named or any(ref in (r.build, r.pr) for r in rows):
-                return conflict(str(ref))
-            missing = str(ref)
-        if ref == q.root:
-            links.update(found)
-        if ref in q.supersedes:
-            targets.update(found)
-    try:
-        TopologicalSorter(raw).prepare()
-        TopologicalSorter({r.id: [r.prev] for r in local if r.prev} | {q.id: [q.prev]}).prepare()
-    except CycleError as exc:
-        return conflict(exc.args[1][0], stored=True)
-    if any(p not in builds for r in work for p in r.parents):
-        return conflict("supersedes", stored=True)
-    reset, parents = periods(work, f)
-    heads = f.heads or {}
-    for b in targets.intersection(reset):
-        target_head, changed = heads.get(b, (None, None))
-        unresolved = any(r.build == b and (r.active or not r.settled or not r.after or not r.before
-                         or r.end is None or r.end >= reset[b] and r.after != r.before) for r in work)
-        covered = any(r.build == b and r.head == target_head and r.end is not None
-                      and r.end < reset[b] for r in work)
-        if covered and target_head and not unresolved and changed is not None and changed < reset[b]:
-            targets.remove(b)
+        if r.changed is None and r.end is not None:
 
-    def latest(builds, head, adverse=False):
-        reviews = [r for r in local if r.build in builds and r.kind in ("test", "review")
-                   and head and r.head == head and r.end is not None and r.end <= f.now
-                   and not r.active and (not adverse or r.adverse)]
-        last = max((r.end for r in reviews), default=None)
-        winners = [r for r in reviews if r.end == last]
-        return winners[0] if len(winners) == 1 else None
+            def trial(value, r=r):
+                return decide(q, [replace(x, changed=value) if x is r else x for x in rows], f)
 
-    # A cited assessment stays reserved even when its successor split off.
-    owners = [r for r in work + list(f.prior) if r.id != q.id and r.repo == q.repo]
-    reservations = [r for r in owners
-                    if not (r.no_work and r.start_head and r.start_head == r.head == f.head)]
-    used = {r.prev for r in reservations if r.prev}
-    assessment = previous and previous.kind in ("review", "test")
-    approved = assessment and previous.pr and previous.verdict == "approve" and not previous.adverse
-    split = (approved and not previous.hold and f.independent
-             and not (pr or q.root or q.supersedes or f.joined) and q.prev not in used
-             and latest({previous.build}, f.earlier_head) == previous)
-    parent_review = assessment and (previous.build in targets or
-                                    any(previous.build in parents.get(b, ()) for b in links))
-    if previous and previous.kind != "design" and not (parent_review or split):
-        links.add(previous.build)
-    if len(links) > 1:
-        return conflict(" / ".join(sorted(links)))
-    root = next(iter(links), q.id)
-    if links and targets:
-        if root in targets or not targets <= linked_builds({root}, parents):
-            return conflict("supersedes")
-        targets.clear()
-    if len(targets - set(f.joined)) > 1:
-        return conflict("supersedes")
-    declared = tuple(sorted(targets))
-    selected = linked_builds(links | targets | set(f.joined), parents, both_ways=True)
-    chain = [r for r in local if r.build in selected]
-    prior = [r for r in owners if r.build in selected or (pr and r.pr == pr)]
-    reserved = [r for r in reservations if r.build in selected]
-    if selected - builds:
-        return conflict(min(selected - builds), stored=True)
-    closed = {p for b in selected for p in parents.get(b, ())}
-    implementations = [r for r in chain if r.kind == "implement"]
-    for row in chain:
-        if row.hold:
-            return hold(row.hold, row.id)
-    if f.hold and (f.hold != "github" or links or targets or pr):
-        return hold(f.hold, f.hold)
-    for row in implementations:
-        if row.active and (row.limit is None or f.now < row.limit):
-            return refuse("sibling_active", row.id, "Wait for this row to release its slot", "crew")
-        if row.active or not row.settled:
-            if row.limit is None or f.now < row.limit + 3600:
-                return refuse("held", row.id, "Wait for writers and pushes, stopping the worker "
-                              "at its limit", "crew")
-            return refuse("held", row.id, REFER if f.unresolved else
-                          "Resolve outstanding workers, helpers and pushes")
-        if not row.before or not row.after:
-            return evidence(row)
-        if row.free_pair and row.before != row.after and (not row.head or row.incorporated is None):
-            return evidence(row)
-    if missing is not None:
-        return correct("unknown_reference", missing, "Correct the reference to a valid target "
-                       "and repost", poster)
-    if type(q.risk) is not int or not 0 <= q.risk <= 3:
-        return need("risk", "State the risk tier and repost")
+            yes = trial(True)
+            if yes.missing:
+                return yes
+            unchanged = trial(False)
 
-    count = len(selected.intersection(parents))
+            def result(a):
+                return a.code, a.step, a.block, a.free, a.rebuild, a.takeover, a.covered
+
+            return yes if result(yes) == result(unchanged) else unknown(r.id, "digest")
+
+    changed = [r for r in work if r.changed or r.end is None]
+    counts = [r for r in changed if r.id not in cleared | reset]
+    steps = [r for r in counts if r.id not in replaced and not r.free]
+    spent = {n for r in changed if r.id not in cleared for n in r.names}
+    targets = [r for n in q.names if n not in spent for r in steps if n in (r.id, r.pr)]
     takeover = bool(targets)
-    if count >= 2 and (takeover or root in closed):
-        return refuse("takeovers_spent", "supersedes", TAKEOVERS)
-    if root in closed or targets & closed:
-        return conflict("closed predecessor")
-    writers, spent = [], []
-    legacy, originals = {}, {}
-    rounds = 0
-    for r in implementations:
-        original = r.step is None and originals.setdefault(r.build, r.id) == r.id
-        if r.free_pair:
-            continue
-        if r.end is None and (f.joined or not takeover and r.build not in closed):
-            return evidence(r)
-        if r.no_work:
-            continue
-        charged = not original and r.step != 0
-        if charged and r.build not in closed:
-            writers.append(r)
-        if r.end is None or r.end < reset.get(r.build, 0):
-            continue
-        rounds += charged
-        if takeover or r.build in closed:
-            continue
-        spent.append(r)
-        if r.step is None:
-            legacy[r.build] = min(6, legacy.get(r.build, 0) + int(not original))
-    highest = max([r.step for r in spent if r.step is not None] + list(legacy.values()), default=-1)
-    current = [r for r in spent if r.build == root]
-    retry = root in parents and not current
-    if parent_review and not (retry or takeover):
-        return conflict(previous.id)
-    first = takeover or retry
-    step = 3 if first else highest + 1
-    pair = (f.head, f.base)
-    own = next((r for r in f.prior if r.id == q.id), None)
-    free = (not first and not q.automatic and pr and f.open_pr and f.base and f.conflict
-            and (not own or own.free_pair == pair and own.prev == q.prev)
-            and approved and previous.pr == pr and q.prev not in used
-            and latest({root}, f.head) == previous and any(r.pr == pr and r.build == root for r in work))
-    for r in prior:
-        if not r.free_pair or r.no_work:
-            continue
-        if free and r.free_pair[1] == f.base and (not r.after or not r.head or r.incorporated is None):
-            return evidence(r)
-        if r.free_pair == pair or r.free_pair[1] == f.base and r.incorporated is not True:
-            free = False
-    if not free and (step > 6 or f.joined and rounds >= 14):
-        if count >= 2:
-            return refuse("takeovers_spent", root, TAKEOVERS)
-        if f.joined and rounds >= 14:
-            return refuse("rounds_spent", root, REFER)
-        return correct("rounds_spent", root, "Submit a takeover with a new approved design "
-                       "and all first-row requirements")
-    valid_design = q.design and q.design.valid(root if first else None, reserved)
-    review_builds = set(parents[root]) if retry else targets or {root}
-    if step >= 3:
-        exempt = closed - review_builds
-        prohibited = q.prohibited or next((r.prohibited for r in implementations
-                                          if r.prohibited and r.build not in exempt), "")
-        if prohibited and (q.prohibited or not first or not valid_design or not q.design.separated):
-            return correct("held", prohibited, "Submit a reversible internal takeover with a new "
-                           "independently approved design confirming complete separation")
-    coverage = ""
+    step = 3 if takeover else 1 + max((r.step for r in steps), default=-1)
+    rounds = sum(r.step > 0 and not r.free for r in counts)
+    state.update(takeover=takeover, would=step, rounds=rounds)
+    free = False
+    if (
+        not takeover
+        and not q.automatic
+        and pr
+        and prev
+        and prev.pr == pr
+        and approval(mine, prev) is not False
+        and f.open_pr is not False
+        and f.conflict is not False
+        and (not f.head or not prev.head or prev.head == f.head)
+        and not any(r.free and r.free[1] == f.base for r in counts)
+    ):
+        if not (approval(mine, prev) and f.head and f.base and f.open_pr and f.conflict):
+            return unknown(prev.id, "head, open PR or Git conflict")
+        free = True
+        state.update(free=(f.head, f.base))
+
+    rebuilt = any(r.rebuild for r in changed)
+    design = q.design
+    valid = design and design.valid and not any(r.design == design.id and r.id not in cleared for r in changed)
+    adverse = [r for r in mine if r.adverse and r.id not in cleared | reset]
+    if not free and (rounds >= 14 or (takeover and (rebuilt or sum(r.takeover for r in counts) >= 2))):
+        last = max((r.end for r in adverse), default=0)
+        if not (
+            takeover
+            and not rebuilt
+            and valid
+            and q.issue
+            and design.issue == q.issue
+            and design.landed
+            and last < design.landed < f.now
+        ):
+            return no(
+                "takeovers_spent",
+                "rebuild" if rebuilt else "14 rounds" if rounds >= 14 else "2 takeovers",
+                "used" if rebuilt else "",
+            )
+        state.update(rebuild=True)
+    if not free and step > 6:
+        return no("rounds_spent", f"step {step}")
+
+    bad = next(
+        (
+            r.id
+            for r in mine
+            if r.prohibited
+            and r.id not in cleared | replaced | reset
+            and (r.kind != "implement" or r in changed)
+        ),
+        "",
+    )
+    if step >= 3 and (q.prohibited or (bad and not (takeover and valid and design.separated))):
+        return no("held", q.prohibited or bad, "prohibited")
+    covered = ""
     if q.automatic:
-        if f.automatic_guard:
-            return need(f.automatic_guard, "Correct the automatic fix prerequisite and repost")
-        used_grants = {r.coverage for r in prior}
-        automatic_count = 1
-        for row in reversed(current):
-            if (row.coordinator and not row.automatic and row.step
-                    and (row.admitted or 0) >= reset.get(root, 0)):
-                if (not first and automatic_count == 1 and row.id not in used_grants
-                        and (not own or own.coverage == row.id)):
-                    coverage = row.id
+        limited = step > 2 or sum(r.automatic for r in steps) >= min((2, *f.limits))
+        last = steps[-1] if steps else None
+        if (
+            last
+            and last.step
+            and not last.automatic
+            and prev
+            and prev.adverse
+            and prev.build == build
+            and (
+                prev.prev == last.id
+                or (
+                    prev.kind == "test"
+                    and by.get(prev.prev)
+                    and by[prev.prev].kind == "review"
+                    and by[prev.prev].prev == last.id
+                )
+            )
+            and not any(r.covered == last.id for r in counts)
+        ):
+            if last.coordinator is None and limited:
+                return unknown(last.id, "coordinator")
+            if last.coordinator:
+                covered = last.id
+                state.update(covered=covered)
+        if not covered and limited:
+            return no("round_needs:coordinator", f"step {step}")
+    elif step >= 3 and not q.coordinator:
+        return no("not_authorized", "coordinator")
+
+    if step >= 3 and not free:
+        about = targets[-1].pr if takeover else pr or (prev.pr if prev else steps[-1].pr)
+        if steps and not takeover and not about:
+            about = steps[-1].pr
+        head = dict(f.heads).get(about, f.head) if takeover else f.head
+        reviews = [r for r in adverse if r.pr == about]
+        for r in sorted(reviews, key=lambda r: r.end, reverse=True):
+            if not r.head or not head:
+                return unknown(r.id, "head")
+            if r.head == head:
+                if r != prev:
+                    return no("round_needs:finding", "cite " + r.id)
                 break
-            automatic_count += row.automatic
-        ceiling = min(f.limits, default=2)
-        if automatic_count > ceiling or (not coverage and step > min(2, ceiling)):
-            return need("coordinator", "Review the attached assessment and submit the correction")
-    if step >= 3 and not (f.coordinator or coverage):
-        if f.recognition_failed:
-            return refuse("not_authorized", "poster", "Report the recognition defect to Alfred")
-        return correct("not_authorized", "poster", "Repost with the correct coordinator name "
-                       "from this project's coordinator session", "project coordinator")
-    head = f.head
-    if first:
-        cited = assessment and previous.build in review_builds
-        target = previous.build if cited else min(review_builds)
-        head = heads.get(target, (f.head if len(review_builds) == 1 else None,))[0]
-    newest = previous if free else latest(review_builds, head, True)
-    review = newest.id if newest and retry and not q.prev else q.prev
+        if not takeover and pr in prs and any(r.pr for r in steps) and not any(r.pr == pr for r in steps):
+            return no("round_needs:finding", "that PR was replaced")
+        used = [r for r in changed if q.finding and r.finding == q.finding and r.id not in cleared]
+        if step == 4 and len(used) == 1 and used[0].step == 3:
+            step = 5
+            state.update(would=step)
+        elif used and not covered:
+            return no("round_needs:finding", used[0].id)
+        if step in (3, 4, 6) and not covered and not q.finding:
+            return no("round_needs:finding", "failure_rca")
+        if (step == 5 or takeover) and not valid:
+            return no("round_needs:design_ref", "design_ref")
+        if step == 6:
+            writers = [r for r in steps if r.step][-2:]
+            wrote = {r.family for r in writers}
+            if q.family and q.family in wrote:
+                none = f.families and not set(f.families) - wrote
+                return no("round_needs:family", "family", "none left" if none else "")
+            if not q.family or "" in wrote:
+                return unknown(next((r.id for r in writers if not r.family), q.id), "family")
+    if step >= 3 and q.risk is None:
+        return no("round_needs:risk", "risk_tier")
     if step >= 3 and q.risk == 3:
-        sig = f.signature
-        scope = (q.repo, q.issue, pr, root, review, head, q.id)
-        if (not sig or sig.used or sig.scope != scope or not q.issue or not head
-                or not sig.issued <= f.now < sig.expires or sig.expires - sig.issued > 172800):
-            return hold("signature", q.id if q.automatic else "signature")
-    if step >= 3 and not head:
-        return evidence(previous or chain[-1])
-    if review in used or (step >= 3 or coverage) and (not newest or newest.id in used):
-        return need("finding", "Request a fresh adverse review or failed test of the "
-                    "required head", review or "prev_task_id")
-    if (step >= 3 or coverage) and review != newest.id:
-        return need("finding", "Set prev_task_id to the newest eligible assessment and repost",
-                    newest.id)
-    if free:
-        return Decision(step, build=root, free_pair=pair)
-    finding = newest.finding if coverage and newest else q.finding
-    repeated = [r for r in reserved if finding and finding == r.finding]
-    if step == 4 and any(r.step == 3 and r in spent for r in repeated):
-        step = 5
-    elif repeated:
-        return need("finding", "Supply a new unused finding and its cause")
-    if (coverage and not finding) or (step in (3, 4, 6) and not finding.strip()):
-        return need("finding", "Supply what failed and why")
-    if (step == 5 or first) and not valid_design:
-        if repeated:
-            return need("design_ref", "Supply the independently approved step-5 design")
-        return need("design_ref", "Supply a valid independently approved design_ref")
-    if step == 6:
-        writers = sorted(writers, key=lambda r: r.end)[-2:]
-        if len(writers) < 2:
-            return evidence(spent[-1])
-        for row in writers:
-            if not row.family:
-                return evidence(row)
-        allowed = set(f.families) - {r.family for r in writers}
-        if not allowed:
-            return refuse("round_needs:family", "family", "Seek Alfred's signed decision")
-        if f.family not in allowed:
-            return need("family", "Select an eligible provider family")
-    return Decision(step, build=root, parents=declared, coverage=coverage)
+        s = q.signature
+        if s and not f.head:
+            return unknown(q.id, "head")
+        if not (
+            s
+            and not s.used
+            and s.issued <= f.now < s.expires <= s.issued + 48 * 3600
+            and f.head
+            and s.scope == (q.repo, q.issue, pr, build, f.head, q.id)
+        ):
+            return no("held", "signature", "signature")
+    return Decision(build, step, **state)
