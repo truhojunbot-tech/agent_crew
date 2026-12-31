@@ -38,7 +38,7 @@ def _record_evidence(q, evidence):
 
 
 def _check_replacement(q, tmp_path, refusal):
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     if refusal:
         denied(queue, named(), refusal)
     else:

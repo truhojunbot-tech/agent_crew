@@ -13,6 +13,7 @@ from tests.unit.test_issue_1033_pool_hold import _events, _wait, notices  # noqa
 from tests.unit.test_issue_1081cr_lineage_admission import (
     design,
     signed_queue,
+    signer_map,
     two_plain,
 )
 from tests.unit.test_issue_1171_gemini_implement_projects import _post
@@ -85,6 +86,7 @@ def _setup_crew_with_roles(
     worktree_agents=("claude", "codex", "gemini"),
     loop=False,
 ):
+    signer_map(tmp_path, monkeypatch)
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1" if loop else "0")
     monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "0.03")
     monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")

@@ -107,7 +107,7 @@ def _extra_for(name, *, parent, pr_number, finding, issue=1081, repo=REPO, **con
         'authority_version': '405-v1.1',
         'issue': f'{repo}#{issue}',
         'finding': finding,
-        'authorizer': 'coordinator',
+        'authorizer': 'agent_crew',
         'source': 'owner:17253',
         'failure_rca': rca,
     }

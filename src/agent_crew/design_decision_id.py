@@ -1,8 +1,8 @@
 """Print the decision ID for a proposed POST /tasks body without touching the queue.
 
 Run python -m agent_crew.design_decision_id tasks.db request.json with
-context.capability_id set to lineage_design_round. Give the printed ID to
-Alfred for record-technical, then submit the unchanged request.
+context.capability_id set to lineage_design_round. Have the project's coordinator record
+the printed ID with record-technical, then submit the unchanged request.
 """
 import argparse
 from contextlib import closing

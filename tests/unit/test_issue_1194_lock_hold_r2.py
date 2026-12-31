@@ -29,8 +29,9 @@ from agent_crew.queue import (
     DuplicateReviewError, MalformedStoredRow, PausedError, TaskAlreadyExistsError, TaskQueue,
 )
 
-from tests.unit.test_issue_1081cr_lineage_admission import (  # noqa: F401
-    REPO, exhausted, extra, finish, q, review, task,
+from tests.unit.test_issue_1081cr_lineage_admission import (
+    REPO, exhausted, extra, finish, review, task,
+    q as q,  # noqa: PLC0414 - expose the shared pytest fixture
 )
 
 PROJECT_READ = 'FROM tasks WHERE project'
@@ -304,12 +305,8 @@ def _state(q):
     return tasks, events, receipts
 
 
-def test_outcomes_rows_and_receipts_match_the_cold_fallback(tmp_path, monkeypatch):
-    monkeypatch.setenv('AGENT_CREW_REVIEW_FIX_MAX_ROUNDS', '1')
-    monkeypatch.setenv('AGENT_CREW_CEA_MODE', 'off')
-    monkeypatch.setattr(TaskQueue, '_resolve_review_head', lambda *a: '')
-    new = TaskQueue(str(tmp_path / 'new.db'))
-    new_out = _scenario(new)
+def test_outcomes_rows_and_receipts_match_the_cold_fallback(q, tmp_path, monkeypatch):
+    new_out = _scenario(q)
     # No precheck: the cold fallback must reach the same decision.
     monkeypatch.setattr(TaskQueue, '_admission_precheck', lambda *a, **kw: None)
     old = TaskQueue(str(tmp_path / 'old.db'))
@@ -318,7 +315,7 @@ def test_outcomes_rows_and_receipts_match_the_cold_fallback(tmp_path, monkeypatc
     assert 'extra1' in new_out
     assert any(str(o).startswith('TaskAlreadyExistsError') for o in new_out)
     assert any(str(o).startswith('LineageSiblingActiveError') for o in new_out)
-    assert _state(new) == _state(old)
+    assert _state(q) == _state(old)
 
 
 # ── large fixture: statements under the lock, not wall time ───────────
