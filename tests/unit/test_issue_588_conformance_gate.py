@@ -6,6 +6,7 @@ installed through ``AGENT_CREW_CONFORMANCE_GATE_CMD``.
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,6 +45,21 @@ with open(args[args.index("--receipt") + 1], "w") as fh:
     json.dump({"verdict": mode, "change": change}, fh)
 sys.exit(10 if mode == "BLOCK" and "--enforce" in args else 0)
 '''
+
+
+def _write_temp_registry(tmp_path) -> Path:
+    registry = tmp_path / "registry.json"
+    if not registry.exists():
+        registry.write_text(json.dumps({"records": [
+            {"capability_id": "cap.widget", "owning_project": "proj",
+             "lifecycle_state": "active"}]}))
+    return registry
+
+
+@pytest.fixture(autouse=True)
+def _isolated_registry(tmp_path, monkeypatch):
+    """#1535: every test in #588 uses a temp registry, never the host file."""
+    monkeypatch.setenv("AGENT_CREW_CEA_REGISTRY_PATH", str(_write_temp_registry(tmp_path)))
 
 
 @pytest.fixture
@@ -269,6 +285,9 @@ def test_block_does_not_merge_and_needs_human(tmp_path, monkeypatch, gate, comme
 
 def _run_auto_merge(tmp_path, monkeypatch, review_evidence=None, events=None,
                     destination=None, publisher=None):
+    if not os.environ.get("AGENT_CREW_CEA_REGISTRY_PATH"):
+        monkeypatch.setenv("AGENT_CREW_CEA_REGISTRY_PATH",
+                           str(_write_temp_registry(tmp_path)))
     # This suite tests the merge gate. Supply the review row that the server
     # normally creates after an implement result; crew run only follows it.
     def server_review(queue, stage, parent, timeout):

@@ -91,6 +91,8 @@ def test_change_builder_precedence_and_issue_reference(
     records = [record(implementation_location=REPO + ":tools/okx/")]
     if tie:
         records.append(record(capability_id="athena.other", identifiers=sorted(PATHS)))
+    if context:  # #1535: only a registered context id keeps its precedence
+        records.append(record(capability_id=context["capability_id"]))
     monkeypatch.setenv("AGENT_CREW_CEA_REGISTRY_PATH", registry(tmp_path, records))
     monkeypatch.setenv("AGENT_CREW_CONFORMANCE_GATE_CMD", "fake-gate")
     monkeypatch.setattr("agent_crew.github.pr_head_sha", lambda *a, **k: "a" * 40)
