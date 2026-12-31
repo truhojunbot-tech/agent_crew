@@ -394,6 +394,8 @@ def ensure_index_schema(db: sqlite3.Connection) -> None:
         db.execute("DROP TABLE adr001_supersedes_candidates")
     logger.info("memory hybrid legacy migration invalidated=%d superseded=%d",
                 invalidated, legacy_links + linked)
+    # Fresh stores only gained revision columns here. Avoid a full index build on second open.
+    SQLiteMemoryStorage._ensure_project_layer_index(db)
     fresh = db.execute("SELECT 1 FROM sqlite_master WHERE name='adr001_fts'").fetchone() is None
     triggers_changed = any(_trigger_definition_changed(db, name, ddl) for name, ddl in (
         ("adr001_fts_ai", _FTS_AI_SQL), ("adr001_fts_au", _FTS_AU_SQL)))

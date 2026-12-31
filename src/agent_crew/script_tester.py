@@ -2138,6 +2138,27 @@ def _reuse_suite_receipt(record: dict, lookup: ReceiptLookup) -> bool:
     return False
 
 
+class ReceiptHeadChanged(ValueError):
+    """The fetched PR head no longer matches the independent approval."""
+
+
+def expected_merge_receipt(*, repo: str, repo_slug: str, pr_number: int, head_sha: str,
+                           project: str, db_path: str, state_path: str | None) -> dict:
+    """Rebuild the strict merge gate's suite plan from current PR and project inputs."""
+    state = {}
+    if state_path:
+        with open(state_path) as stream:
+            state = json.load(stream)
+    base_branch = pr_base_branch(pr_number, repo_slug)
+    if not base_branch:
+        raise ValueError("base branch unavailable")
+    base_sha, current_head = resolve_refs(repo, base_branch=base_branch, pr_number=pr_number)
+    if current_head != head_sha:
+        raise ReceiptHeadChanged("head_changed")
+    cache_dir = os.path.join(os.path.dirname(os.path.abspath(db_path)), "script_test_cache")
+    return expected_receipt(repo, base_sha, head_sha, state, cache_dir, pr_number, project)
+
+
 def expected_receipt(repo: str, base_sha: str, head_sha: str, state: Mapping,
                      cache_dir: str = "", pr_number: int | None = None, project: str = "") -> dict:
     """Reconstruct current inputs without running a suite."""
