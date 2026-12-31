@@ -9666,41 +9666,56 @@ def create_app(
             return defer()
         from agent_crew.conformance_gate import (ConformancePersistenceFailure,
                                                  _conformance_gate_allows_merge,
+                                                 _review_design_conformance_allows_merge,
+                                                 resolve_merge_lineage,
                                                  test_pass_for_head)
 
         progress["stage"] = "lineage"
-        review_task = mq.get_eligible_task(review_task_id)
-        tasks_by_id = _ancestor_tasks_by_id(mq, review_task, eligible_only=True)
-        implement_task = (tasks_by_id.get(_lineage_root_task_id(tasks_by_id, review_task))
-                          if review_task else None)
-        # A nonempty predecessor at the stopping point means a missing,
-        # quarantined or cyclic edge, even if the last visible task is a fix.
-        if (not implement_task or implement_task.task_type != "implement"
-                or implement_task.context.get("prev_task_id")):
-            reason = f"conformance gate lineage unresolved for review {review_task_id}"
+        lineage = resolve_merge_lineage(mq, review_task_id, int(pr_number), head_sha)
+        if lineage.error or lineage.kind not in ("implement", "review"):
+            reason = lineage.error or f"conformance gate lineage unresolved for review {review_task_id}"
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s %s", pr_number, reason)
             return
-        progress["implement_task_id"] = implement_task.task_id
+        is_review_rooted = lineage.kind == "review"
+        implement_task = None if is_review_rooted else lineage.root_task
+        gate_task = lineage.review_task if is_review_rooted else lineage.root_task
+        if implement_task is not None:
+            progress["implement_task_id"] = implement_task.task_id
         progress["stage"] = "conformance_gate"
-        implement_ctx = (implement_task.context
-                         if isinstance(implement_task.context, dict) else {})
-        decision = _conformance_gate_allows_merge(
-            q(), implement_task.task_id, project=_server_identity()["project"],
-            pr_number=int(pr_number),
-            title=implement_task.description.splitlines()[0][:72],
-            task_desc=implement_task.description, issue=implement_ctx.get("issue"),
-            receipt_dir=os.path.join(os.path.dirname(os.path.abspath(db_path)),
-                                     "conformance_receipts"), repo=_merge_repo)
-        if isinstance(decision, ConformancePersistenceFailure):
-            # The leased crash handler needs the original SQLITE_BUSY/LOCKED.
-            raise decision.error
-        if not decision:
-            gate_record = mq.get_task_context(implement_task.task_id).get("conformance_gate", {})
-            reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
-            fail(reason)
-            logger.warning("_auto_merge_pr: %s", reason)
-            return
+        if is_review_rooted:
+            decision = _review_design_conformance_allows_merge(
+                q(), lineage, pr_number=int(pr_number), head_sha=head_sha)
+            if isinstance(decision, ConformancePersistenceFailure):
+                raise decision.error
+            if not decision:
+                gate_record = mq.get_task_context(gate_task.task_id).get("conformance_gate", {})
+                reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
+                fail(reason)
+                logger.warning("_auto_merge_pr: %s", reason)
+                return
+            if mq.get_task_context(gate_task.task_id).get("conformance") == "external_pr_no_implement":
+                logger.info("_auto_merge_pr: PR #%s conformance: external_pr_no_implement (review %s)",
+                            pr_number, gate_task.task_id)
+        else:
+            implement_ctx = (implement_task.context
+                             if isinstance(implement_task.context, dict) else {})
+            decision = _conformance_gate_allows_merge(
+                q(), implement_task.task_id, project=_server_identity()["project"],
+                pr_number=int(pr_number),
+                title=implement_task.description.splitlines()[0][:72],
+                task_desc=implement_task.description, issue=implement_ctx.get("issue"),
+                receipt_dir=os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                                         "conformance_receipts"), repo=_merge_repo)
+            if isinstance(decision, ConformancePersistenceFailure):
+                # The leased crash handler needs the original SQLITE_BUSY/LOCKED.
+                raise decision.error
+            if not decision:
+                gate_record = mq.get_task_context(implement_task.task_id).get("conformance_gate", {})
+                reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
+                fail(reason)
+                logger.warning("_auto_merge_pr: %s", reason)
+                return
         # The HTTP cascade is allowed to run for every admitted task. Its
         # test result alone is not authority to merge: crew run and external
         # coordinators also submit test results and own their own merge policy.
@@ -9718,34 +9733,25 @@ def create_app(
             destination = receipt_destination(_merge_repo, int(pr_number))
             head_only = receipt_destination_head_only(destination)
             if destination["reason"] and not head_only:
-                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id,
                                      {"receipt_destination": destination})
                 fail(destination["reason"])
                 return
             if head_only:
                 # Proven outside-scope destination: pre-receipt path.
-                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id,
                                      {"receipt_destination": destination})
                 logger.info("_auto_merge_pr: PR #%s receipt path not used: %s",
                             pr_number, destination["reason"])
         if not head_only:
             try:
-                receipt_state = {}
-                if state_path:
-                    with open(state_path) as stream:
-                        receipt_state = json.load(stream)
-                base_branch = _script_tester.pr_base_branch(int(pr_number), _merge_repo)
-                if not base_branch:
-                    raise ValueError("base branch unavailable")
-                base_sha, current_head = _script_tester.resolve_refs(
-                    _any_worktree_path(), base_branch=base_branch, pr_number=int(pr_number))
-                if current_head != head:
-                    fail("head_changed")
-                    return
-                expected = _script_tester.expected_receipt(
-                    _any_worktree_path(), base_sha, head, receipt_state,
-                    os.path.join(os.path.dirname(db_path), "script_test_cache"),
-                    int(pr_number), _server_identity()["project"])
+                expected = _script_tester.expected_merge_receipt(
+                    repo=_any_worktree_path(), repo_slug=_merge_repo, pr_number=int(pr_number),
+                    head_sha=head, project=_server_identity()["project"], db_path=db_path,
+                    state_path=state_path)
+            except _script_tester.ReceiptHeadChanged:
+                fail("head_changed")
+                return
             except Exception:
                 logger.exception("suite receipt inputs unavailable")
                 fail("receipt_inputs_unavailable")
@@ -9759,14 +9765,18 @@ def create_app(
             if expected is not None:
                 from agent_crew.github import defer_receipt_publication
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
-                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id,
                                      {"receipt_status_invalidation": invalidation})
             fail(reason, has_notice=True)
-            retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
-                                 {"merge_test_gate": {"error": reason,
-                                                       "pr_number": int(pr_number),
-                                                       "head_sha": head}})
-            coordinator_notice_once(mq, implement_task.task_id,
+            gate_extra = {"merge_test_gate": {"error": reason,
+                                              "pr_number": int(pr_number),
+                                              "head_sha": head}}
+            if implement_task is not None:
+                retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
+                                     gate_extra)
+            else:
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id, gate_extra)
+            coordinator_notice_once(mq, gate_task.task_id,
                                     "merge_test_pass_missing", reason,
                                     coordinator_notify_fn)
             logger.warning("_auto_merge_pr: PR #%s has no test PASS for head %s",
@@ -9779,11 +9789,14 @@ def create_app(
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
                 fail(boundary["reason"], has_notice=True)
-                retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
-                                     boundary["reason"],
-                                     {"merge_test_gate": {"error": boundary["reason"],
-                                                          "pr_number": int(pr_number), **boundary}})
-                coordinator_notice_once(mq, implement_task.task_id,
+                boundary_extra = {"merge_test_gate": {"error": boundary["reason"],
+                                                      "pr_number": int(pr_number), **boundary}}
+                if implement_task is not None:
+                    retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
+                                         boundary["reason"], boundary_extra)
+                else:
+                    retry_on_sqlite_lock(q().patch_context, gate_task.task_id, boundary_extra)
+                coordinator_notice_once(mq, gate_task.task_id,
                                         "same_base_publication_blocked", boundary["reason"],
                                         coordinator_notify_fn)
                 return
@@ -9827,9 +9840,9 @@ def create_app(
         if hold:
             retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped",
                                  last_error=f"head={head} {hold}")
-            if implement_task is not None:
+            if gate_task is not None:
                 coordinator_notice_once(
-                    mq, implement_task.task_id, "merge_left_to_coordinator",
+                    mq, gate_task.task_id, "merge_left_to_coordinator",
                     f"pr_number={pr_number} head={head} reason_code={hold} "
                     f"label={COORDINATOR_HOLD_LABEL}", coordinator_notify_fn)
             logger.warning("_auto_merge_pr: PR #%s %s — merge left to coordinator",
