@@ -12,7 +12,7 @@ from agent_crew.queue import TaskQueue
 from tests.conftest import gemini_pace_signal
 from tests.unit.test_issue_1033_pool_hold import _events, _wait, notices  # noqa: F401
 from tests.unit.test_issue_1047_pool_grant import _grant, _grants
-from tests.unit.test_issue_1081cr_lineage_admission import exhausted, extra
+from tests.unit.test_issue_1081cr_lineage_admission import exhausted, extra, signer_map
 from tests.unit.test_issue_1171_gemini_implement_projects import _app, _post
 
 pytestmark = pytest.mark.gemini_policy
@@ -27,6 +27,7 @@ def pace(codex="hold", claude="hold", gemini=.033):
 
 
 def setup_crew(tmp_path, monkeypatch, *, loop=False):
+    signer_map(tmp_path, monkeypatch)
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1" if loop else "0")
     monkeypatch.setenv("AGENT_CREW_DISPATCH_INTERVAL", "0.03")
     monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
