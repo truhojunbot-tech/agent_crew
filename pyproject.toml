@@ -33,5 +33,7 @@ markers = [
   "stress: stress tests (50-run simulations)",
   "live_github: opts out of the GitHub write block; must target a disposable repo/PR (#263)",
   "real_pane_process_kind: runs the real G_DT pane-process probe instead of the autouse agent default",
+  "real_merged_pr_times: runs the real #1414 merged-PR lookup instead of the autouse empty reply",
+  "real_pull_body: runs the real #1329 PR body read instead of the autouse empty body",
   "gemini_policy: keeps the real #924 Gemini Athena-only allowlist instead of the autouse allow-all",
 ]

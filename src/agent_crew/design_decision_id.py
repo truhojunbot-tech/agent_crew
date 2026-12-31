@@ -1,8 +1,8 @@
 """Print the decision ID for a proposed POST /tasks body without touching the queue.
 
 Run python -m agent_crew.design_decision_id tasks.db request.json with
-context.capability_id set to lineage_design_round. Give the printed ID to
-Alfred for record-technical, then submit the unchanged request.
+context.capability_id set to lineage_design_round. Have the project's coordinator record
+the printed ID with record-technical, then submit the unchanged request.
 """
 import argparse
 from contextlib import closing
@@ -32,7 +32,7 @@ def main(argv=None):
                 project=task['project'], task_id=task['task_id'], task_context=context,
                 issue_number=context.get('issue', context.get('issue_number')),
                 pr_number=normalize_pr_number(task.get('pr_number') or context.get('pr_number')),
-                record=False, pr_states={})
+                record=False, pr_states={}, design_prs={})
             # As in queue admission, never hold a read lock across GitHub.
             # On a racing commit, decide again with only the cached evidence.
             version = conn.execute('PRAGMA data_version').fetchone()[0]

@@ -25,6 +25,8 @@ CAP_NOTICE = "successor_refused:conflict_rebase:fix_budget_exhausted"
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
+    from tests.unit.test_issue_1081cr_lineage_admission import signer_map
+    signer_map(tmp_path, monkeypatch)
     monkeypatch.setenv("AGENT_CREW_AUTO_REBASE_ON_CONFLICT", "1")
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "0")
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")

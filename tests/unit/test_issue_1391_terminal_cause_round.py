@@ -71,7 +71,7 @@ def terminal(name='last', parent='review5', finding='c555', category='IMPLEMENTA
                          rca={'category': category, 'triager_family': 'gemini',
                               'evidence_ref': parent, 'corrective_strategy': f'Use {model}.', **rca})
     grant = request.context['technical_extra_round']
-    grant.update(grant_kind='terminal_cause_round', authorizer='agent-crew', reason=REASON)
+    grant.update(grant_kind='terminal_cause_round', authorizer='agent_crew', reason=REASON)
     if category in ('DESIGN', 'REQUIREMENT'):
         request.context['capability_id'] = 'lineage_design_round'
         grant['design_reconciliation'] = records.REV3[3]
@@ -205,7 +205,6 @@ def test_new_signed_reconciliation_and_approved_design(spent, tmp_path, monkeypa
     request = terminal(category=category, design_review_ref=f'c{records.REV3[4]}',
                        design_binding=records.binding(rows, records.REV3[3]))
     grant = request.context['technical_extra_round']
-    grant['authorizer'] = 'alfred'
     signed = signed_queue(q, tmp_path, binding=BINDING)
     grant['design_reconciliation'] = 7671297929
     denied(q, request, 'design_reconciliation_reused')

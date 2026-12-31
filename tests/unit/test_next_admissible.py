@@ -62,7 +62,7 @@ def test_design_capability_refusal_gets_no_hint(q):
     _two_rounds_used(q)
     request = extra('dr1', 'review3', 'c333')
     request.context['technical_extra_round'].update(
-        authorizer='alfred', design_reconciliation=8094496603)
+        authorizer='agent_crew', design_reconciliation=8094496603)
     error = denied(q, request, 'invalid_technical_extra_round:design_capability_mismatch')
     assert error.next_admissible is None
 
@@ -72,7 +72,7 @@ def test_drafted_design_or_corrective_grant_gets_no_predecessor_hint(q):
     q.enqueue(extra('extra1'))
     review(q, 'extra1', 'review2')
     refuse(q, 'review2')
-    for update in ({'design_reconciliation': 1, 'authorizer': 'alfred'},
+    for update in ({'design_reconciliation': 1, 'authorizer': 'agent_crew'},
                    {'grant_kind': 'corrective_round'}):
         ctx = extra('dup', 'review', 'c222').context
         ctx['technical_extra_round'].update(update)

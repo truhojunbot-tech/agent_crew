@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from agent_crew import instructions
 from agent_crew.cea.input_providers.budget import QuotaBudgetProvider
 from agent_crew.port_validation import require_project_port
+from agent_crew.refusal_log import RefusalLog
 from agent_crew import claude_transcript as _claude_transcript
 from agent_crew.anomaly import check_wrong_repo
 from agent_crew import context_pack as _cpack
@@ -118,6 +119,7 @@ from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
 from agent_crew import pool_signal as _pool_signal
 from agent_crew import notice_policy as _notice_policy
+from agent_crew import post_review as _post_review
 from agent_crew import contract_emit as _contract_emit
 from agent_crew.cea import wiring as cea_wiring
 from agent_crew.fallback import load_fallback_chains
@@ -127,11 +129,14 @@ from agent_crew.role_mapping import (
     gemini_athena_only_refusal, gemini_context_refusal, gemini_implementer_binding_refusal,
     PANE_PROVIDERS, default_role_mapping, effective_role_mapping, is_agy_claude,
     is_agy_runner, is_gemini_family, pane_provider,
-    provider_family, resolve_agent_role,
+    provider_family, provider_pin_refusal, resolve_agent_role,
     provider_task_types, role_policy, role_policy_refusal,
 )
 from agent_crew.risk_tier import risk_declaration as _risk_declaration
+from agent_crew.script_test_selection import unreadable_test_command as _unreadable_test_command
 from agent_crew.testing_policy import (
+    STATE_SCOPE_FILE as _STATE_SCOPE_FILE,
+    _base as _state_base,
     effective_scope as _effective_scope,
     load_scope as _load_test_scope,
     scope_fingerprint as _scope_fingerprint,
@@ -315,14 +320,26 @@ COORDINATOR_NOTICE_CLASS: dict[str, str] = {
     "same_base_publication_blocked": "actionable",
     "merge_test_pass_missing": "actionable",
     "chatgpt_review_missing_pinned_pr_or_sha": "actionable",
+    _chatgpt_review.EVIDENCE_NOTICE: "actionable",
+    _chatgpt_review.NO_VERDICT_NOTICE: "actionable",
     "dispatcher_idle_timeout": "actionable",
     "dispatcher_timeout": "actionable",
     "cascade_enqueue_locked_review": "actionable",
+    "test_command_unreadable": "actionable",
     "lineage_end": "lineage_end",
     "pool_hold_parked": "state",
     "chatgpt_review_reposted": "state",
     "superseded_by_union": "state",
+    "awaiting_batch_overdue": "actionable",
+    "batch_switch_pending": "actionable",
+    "union_coverage_lost": "actionable",
 }
+
+
+#: #1329: this notice is about state.json, so it has no task row. Its lease key
+#: is this fixed id plus the hash of the command.
+TEST_COMMAND_NOTICE_ID = "config:test_command"
+TEST_COMMAND_NOTICE = "test_command_unreadable"
 
 
 def _notice_actionable_only() -> bool:
@@ -408,6 +425,14 @@ def _coordinator_notice_fix_hint(
         return "enqueue missing successor once queue lock clears"
     if notice_kind == "no_pr_for_review_exhausted":
         return "push branch, open PR, and enqueue review with pr_number"
+    if notice_kind == TEST_COMMAND_NOTICE:
+        return "remove or replace that word in test_command in state.json"
+    if notice_kind == "awaiting_batch_overdue":
+        return "land these PRs in a batch or enqueue a test row by hand"
+    if notice_kind == "batch_switch_pending":
+        return "cancel the rows the batch will cover or let them run"
+    if notice_kind == "union_coverage_lost":
+        return "enqueue a test row for each PR or a new union test"
     if notice_kind == "malformed_stored_row":
         return "inspect quarantined task row and repair or cancel"
 
@@ -488,18 +513,24 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         intent = (queue.get_work_intent(task_id[len("work-intent:"):])
                   if not quarantine_field and kind.startswith("work_intent")
                   and task_id.startswith("work-intent:") else None)
-        task = None if quarantine_field or intent is not None else queue.get_task(task_id)
-        if task is None and intent is None and not quarantine_field:
+        config_notice = (task_id == TEST_COMMAND_NOTICE_ID
+                         and kind.startswith(TEST_COMMAND_NOTICE + ":"))
+        task = (None if quarantine_field or intent is not None or config_notice
+                else queue.get_task(task_id))
+        if task is None and intent is None and not quarantine_field and not config_notice:
             return
         ctx = task.context if task is not None and isinstance(task.context, dict) else {}
         # Internal lease keys distinguish outcomes. The external kind is a
         # stable coordinator routing contract; keep reasons in the body.
         notice_kind = kind
-        if kind.startswith(_chatgpt_review.EDITED_REPLY_NOTICE + ":"):
-            # Each edited comment has its own lease, including on delivery retry.
-            notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
+        if kind.startswith((_chatgpt_review.EDITED_REPLY_NOTICE + ":",
+                            _chatgpt_review.EVIDENCE_NOTICE + ":")):
+            # Each comment has its own lease, including on delivery retry.
+            notice_kind = kind.partition(":")[0]
         elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
             notice_kind = _notice_policy.MERGE_RECHECK_FAILED
+        elif config_notice:
+            notice_kind = TEST_COMMAND_NOTICE
         refusal_reason = (kind[len("successor_refused:"):]
                           if kind.startswith("successor_refused:") else
                           recovered_reason[len("successor_refused: "):]
@@ -515,7 +546,8 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
                     detail = (_lineage_end_task_detail(queue, task)
                               + " refusal_reason=fix_rounds_exhausted")
         lineage_end = notice_kind == "lineage_end" or notice_kind.startswith("lineage_end:")
-        detail_limit = 800 if lineage_end else 300
+        detail_limit = (800 if lineage_end else
+                        _post_review.LIST_LIMIT if notice_kind in _post_review.LIST_KINDS else 300)
         safe_detail = detail.split("\npane_tail:", 1)[0].replace("\n", " ")[:detail_limit]
         notice_class, state_reason = _classify_coordinator_notice(
             queue, task, notice_kind, lineage_end=lineage_end)
@@ -2386,15 +2418,31 @@ def _write_dispatch_prompt_file(state_dir: str, task_id: str, data: bytes) -> st
     return path
 
 
-async def _wait_for_dispatch_activity(
-    proc, log_path: str, initial_offset: int, *, hard_timeout_s: float,
-    idle_timeout_s: float, on_progress, input_data: Optional[bytes] = None,
-) -> tuple[Optional[str], float]:
-    """Wait for a child while observing growth in its dedicated dispatch log.
+def _open_dispatch_log_handles(log_path: str):
+    """Open the child's append handle and a read handle on the same inode (#1524)."""
+    append_f = open(log_path, "ab")
+    try:
+        try:
+            return append_f, open(f"/proc/self/fd/{append_f.fileno()}", "rb")
+        except FileNotFoundError:
+            return append_f, open(log_path, "rb")
+    except Exception:
+        append_f.close()
+        raise
 
-    The caller wrote its task marker before ``initial_offset``. Only bytes
-    written by this child count as progress. Return the fired limit and the
-    age of the last output; a clean process exit returns no limit.
+
+async def _wait_for_dispatch_activity(
+    proc, log_handle, initial_offset: int, *, hard_timeout_s: float,
+    idle_timeout_s: float, on_progress, input_data: Optional[bytes] = None,
+    on_truncate=None,
+) -> tuple[Optional[str], float]:
+    """Wait for a child while observing growth on its dispatch log handle (#1524).
+
+    The caller wrote its task marker before ``initial_offset``. Progress is read
+    via ``os.fstat`` on the open file handle rather than the path; a size above
+    or below ``offset`` (in-place truncation) is progress and updates ``offset``.
+    Return the fired limit and the age of the last output; a clean exit returns
+    no limit.
     """
     started = last_output = time.monotonic()
     offset = initial_offset
@@ -2423,19 +2471,27 @@ async def _wait_for_dispatch_activity(
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, RuntimeError):
                 await proc.stdin.wait_closed()
 
+    owned_handle = None
+    if isinstance(log_handle, (str, os.PathLike)):
+        with contextlib.suppress(OSError):
+            owned_handle = open(log_handle, "rb")
+        log_handle = owned_handle
     # Feed concurrently so backpressure cannot bypass the existing kill limits.
     input_task = (asyncio.create_task(feed_stdin())
                   if input_data is not None and getattr(proc, "stdin", None) is not None
                   else None)
     wait_task = asyncio.create_task(proc.wait())
     try:
+        fd = log_handle.fileno() if log_handle is not None else None
         while True:
             now = time.monotonic()
             try:
-                size = os.path.getsize(log_path)
+                size = os.fstat(fd).st_size if fd is not None else offset
             except OSError:
                 size = offset
-            if size > offset:
+            if size != offset:
+                if size < offset and on_truncate is not None:
+                    on_truncate(size)
                 offset = size
                 last_output = now
                 on_progress()
@@ -2454,6 +2510,9 @@ async def _wait_for_dispatch_activity(
                         idle_timeout_s - (now - last_output))
             await asyncio.wait({wait_task}, timeout=max(delay, 0.001))
     finally:
+        if owned_handle is not None:
+            with contextlib.suppress(OSError):
+                owned_handle.close()
         if input_task is not None:
             if not input_task.done():
                 input_task.cancel()
@@ -3665,6 +3724,46 @@ async def _memory_ingest_loop(
         await sleep_fn(idle_interval)
 
 
+class _CrewApp(FastAPI):
+    """Observe the wire response outside Starlette's error and validation handlers."""
+
+    def __init__(self, db_path: str, **kwargs):
+        super().__init__(**kwargs)
+        self._refusals = RefusalLog(db_path)
+
+    async def __call__(self, scope, receive, send) -> None:
+        if (scope["type"] != "http" or scope["method"] != "POST"
+                or scope["path"] not in ("/tasks", "/work-intents/admit")
+                or os.getenv("AGENT_CREW_REFUSAL_LOG") == "0"):
+            return await super().__call__(scope, receive, send)
+
+        # Keep references to the wire chunks. Only a refusal needs a second decode.
+        request, response = [], []
+        status = None
+
+        async def observe_request():
+            message = await receive()
+            if message["type"] == "http.request":
+                request.append(message.get("body", b""))
+            return message
+
+        async def observe_response(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body" and status != 201:
+                response.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    try:
+                        await asyncio.to_thread(self._refusals.record, scope["path"], status,
+                                                request, response)
+                    except Exception as exc:
+                        logger.warning("could not write admission refusal log (%s)", type(exc).__name__)
+            await send(message)
+
+        await super().__call__(scope, observe_request, observe_response)
+
+
 def create_app(
     db_path: str,
     pane_map: Optional[dict] = None,
@@ -4256,7 +4355,7 @@ def create_app(
             if _ranked_memory is not None:
                 await asyncio.to_thread(_ranked_memory.close)
 
-    app = FastAPI(lifespan=lifespan)
+    app = _CrewApp(db_path, lifespan=lifespan)
 
     try:
         slow_request_ms = max(0.0, float(os.getenv("AGENT_CREW_SLOW_REQUEST_MS", "2000")))
@@ -4582,6 +4681,9 @@ def create_app(
         if (held["rule"] != _pool_signal.HOLD or held.get("invalid")
                 or _pool_grant_for(task, source, held)):
             return None
+        allowed_families = q().family_bound_reroute_families(task)
+        if allowed_families is not None and not (allowed_families - {provider_family(source)}):
+            return None
 
         # A legacy ungated Codex or last-valid Claude signal isn't an
         # admissions_effective decision. Gemini has its own model window.
@@ -4599,7 +4701,7 @@ def create_app(
                 signal["grant_id"] = grant["grant_id"]
                 granted.add(pool)
         admitted = opened | granted
-        if not admitted:
+        if not admitted or (allowed_families is not None and not (admitted & allowed_families)):
             return None
 
         prior = set()
@@ -4630,7 +4732,9 @@ def create_app(
                                     *_DISPATCH_DISCUSS_WORKTREES, *worktree_map))
         for agent in candidates:
             family = provider_family(agent)
-            if (family not in admitted or agent in ROLE_BOUND_PROVIDERS
+            if (family not in admitted
+                    or (allowed_families is not None and family not in allowed_families)
+                    or agent in ROLE_BOUND_PROVIDERS
                     or role_policy_refusal("implementer", agent, project)
                     or gemini_athena_only_refusal(project, agent, task_type=task.task_type)
                     or not (_DISPATCH_DISCUSS_WORKTREES.get(agent) or _agent_worktree(
@@ -5190,6 +5294,48 @@ def create_app(
         role = _TYPE_TO_ROLE.get(task_type)
         return pane_map.get(role) if role else None
 
+    _test_command_seen: list = [None]
+
+    def _check_test_command() -> None:
+        """#1329: a test_command that selection cannot read runs the full suite
+        on every row. Say so once per command. Files are parsed only when changed."""
+        if not state_path:
+            return
+        project_name = _server_identity()["project"]
+
+        def _stamp(path: str):
+            try:
+                st = os.stat(path)
+            except OSError:
+                return None
+            return st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        stamp = (_stamp(state_path),
+                 _stamp(os.path.join(_state_base(), project_name, _STATE_SCOPE_FILE)))
+        if stamp == _test_command_seen[0]:
+            return
+        try:
+            with open(state_path) as file:
+                refused = _unreadable_test_command(json.load(file), project_name)
+        except (OSError, ValueError) as exc:
+            # Bad content stays bad until the file changes; a failed read may not.
+            if not isinstance(exc, OSError) and not isinstance(exc.__cause__, OSError):
+                _test_command_seen[0] = stamp
+            return
+        if refused:
+            command, word = refused
+            kind = f"{TEST_COMMAND_NOTICE}:{hashlib.sha256(command.encode()).hexdigest()}"
+            _coordinator_notice(
+                TEST_COMMAND_NOTICE_ID, kind,
+                f"project={project_name} test selection cannot read {word!r} in "
+                "test_command; every test row runs the full suite")
+            # No stored claim (tasks DB locked): try again on the next tick.
+            if q().coordinator_notice_detail(TEST_COMMAND_NOTICE_ID, kind) is None:
+                return
+        _test_command_seen[0] = stamp
+
+    post_review_state: dict = {}
+
     def _watchdog_tick(now: float) -> dict:
         """One pass of the heartbeat watchdog. Returns a summary of actions for
         observability and tests:
@@ -5217,6 +5363,15 @@ def create_app(
                 _coordinator_notice(notice_task_id, notice_kind, "delivery retry")
         except Exception:
             logger.exception("watchdog: coordinator notice retry failed")
+        try:
+            _check_test_command()
+        except Exception:
+            logger.exception("watchdog: test_command check failed")
+        try:
+            _post_review.tick(q(), project or q().queue_project, _coordinator_notice,
+                              now=now, state=post_review_state)
+        except Exception:
+            logger.exception("watchdog: post-review test notices failed")
         # #499 r0 HIGH: claude_cloud dispatches have no pane and are
         # otherwise invisible to this pane-oriented watchdog (every check
         # below resolves a pane per row and skips rows with none) — without
@@ -7450,6 +7605,7 @@ def create_app(
         _terminal = True
         _task_log_tail = ""
         _prompt_path = None
+        _task_log_f = None
         try:
             _oversized = _oversized_argv_element(cmd)
             if _oversized is not None:
@@ -7474,19 +7630,22 @@ def create_app(
                 )
                 return
             import datetime as _dt
-            with open(log_path, "a") as log_f:
+            _log_f, _task_log_f = _open_dispatch_log_handles(log_path)
+            with _log_f as log_f:
                 log_f.write(
-                    f"\n{'='*60}\n"
-                    f"TASK {task.task_id} | {role} | "
-                    f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-                    f"{'='*60}\n"
+                    (
+                        f"\n{'='*60}\n"
+                        f"TASK {task.task_id} | {role} | "
+                        f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                        f"{'='*60}\n"
+                    ).encode("utf-8")
                 )
-            # Captured after the marker so the transient-error scan below
-            # never reads into a prior task's leftover output (#200).
-            _task_log_start_offset = os.path.getsize(log_path)
-            # #236: window for correlating agy's own log with this task.
-            _task_started_wall = time.time()
-            with open(log_path, "ab") as log_f:
+                log_f.flush()
+                # Captured after the marker via fstat on the open read handle so
+                # the transient-error scan and progress wait follow this inode (#200, #1524).
+                _task_log_start_offset = os.fstat(_task_log_f.fileno()).st_size
+                # #236: window for correlating agy's own log with this task.
+                _task_started_wall = time.time()
                 # Override TELEGRAM_STATE_DIR to worktree's .telegram so the
                 # subagent doesn't inherit the crew server's state dir and steal
                 # the coordinator bot's Telegram connection.
@@ -7643,11 +7802,16 @@ def create_app(
                 await _claim_spawned_child(task.task_id, _slot, proc)
                 raise
             _idle_timeout_secs = _dispatch_idle_timeout()
+            def _on_log_truncate(new_size: int) -> None:
+                nonlocal _task_log_start_offset
+                if new_size < _task_log_start_offset:
+                    _task_log_start_offset = 0
             _timeout_reason, _last_output_age = await _wait_for_dispatch_activity(
-                proc, log_path, _task_log_start_offset,
+                proc, _task_log_f, _task_log_start_offset,
                 hard_timeout_s=timeout_secs, idle_timeout_s=_idle_timeout_secs,
                 on_progress=lambda: q().record_heartbeat(
                     task.task_id, source="output_progress"),
+                on_truncate=_on_log_truncate,
             )
             session_killed = []
             if _timeout_reason:
@@ -7675,7 +7839,7 @@ def create_app(
             _attempt_failed = (_exit_failed
                                or q().get_task_status(task.task_id) == "in_progress")
             _provider_failure = provider_failure_from_log(
-                log_path, since_offset=_task_log_start_offset, agent=agent,
+                _task_log_f, since_offset=_task_log_start_offset, agent=agent,
                 failed_at=_provider_failed_at) if _attempt_failed else None
             if _provider_failure:
                 # A clean exit failed only for want of a result, and one may
@@ -7695,9 +7859,10 @@ def create_app(
             # doesn't mean anything went wrong, just that nothing reliable
             # was observed on stdout for this provider.
             try:
-                with open(log_path, "r", errors="replace") as _lf:
-                    _lf.seek(_task_log_start_offset)
-                    _task_log_tail = _lf.read()
+                _task_log_f.seek(
+                    0 if os.fstat(_task_log_f.fileno()).st_size < _task_log_start_offset
+                    else _task_log_start_offset)
+                _task_log_tail = _task_log_f.read().decode("utf-8", errors="replace")
                 if agent == "claude":
                     _discovered_session_id = extract_claude_session_id(_task_log_tail)
                     if _discovered_session_id and _discovered_session_id != _ctx_info.get("provider_session_id"):
@@ -7908,6 +8073,9 @@ def create_app(
             logger.exception(f"dispatcher: error task={task.task_id}")
             _fail_if_active(task.task_id, "dispatcher_exception")
         finally:
+            if _task_log_f is not None:
+                with contextlib.suppress(OSError):
+                    _task_log_f.close()
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
@@ -10023,6 +10191,9 @@ def create_app(
             _escalation_refusal = model_escalation_refusal(ctx, task_failure_rca(ctx))
             if _escalation_refusal:
                 raise HTTPException(status_code=422, detail=_escalation_refusal)
+        _pin_refusal = provider_pin_refusal(task.task_type, ctx)
+        if _pin_refusal is not None:
+            raise HTTPException(status_code=422, detail=_pin_refusal)
         if (ctx.get("directive") or ctx.get("op")) and not ctx.get("external_operation_id"):
             raise HTTPException(status_code=422, detail="directive requires external_operation_id")
         is_rebase_directive = (task.task_type == "implement" and
