@@ -573,6 +573,154 @@ def test_normal_rounds_after_the_build_then_nothing(q, gh):
     assert len(admissions(q)) == 1
 
 
+# --- #1571: inherited rounds after the rebuild lands ----------------------------
+
+ROOT_PR, BATCH_PR, OTHER_PR = 1756, 1759, 1760
+ROOT_HEAD = 'b' * 40
+
+
+def spent_build(q, gh, *, root_pr=ROOT_PR, siblings=()):
+    chain(q)
+    q.enqueue(rebuild(branch='agent/root'))
+    finish(q, 'rebuild', root_pr)
+    q.enqueue(row('root-review', 'review', prev_task_id='rebuild', pr_number=root_pr))
+    finish(q, 'root-review', root_pr, 'request_changes')
+    for name, number in siblings:
+        q.enqueue(row(name, prev_task_id='rebuild'))
+        finish(q, name, number)
+    # Put the earlier builds before pull()'s fixed merge time.
+    with q._connect() as conn:
+        builds = ['rebuild'] + [name for name, _ in siblings]
+        conn.executemany("UPDATE tasks SET created_at=? WHERE task_id=?",
+                         [(REFUSED_AT + 100, name) for name in builds])
+
+    # A closed leaf whose head was carried by a squash merge to main.
+    api = gh['root']
+    leaf = pull(ROOT_PR, ROOT_HEAD, 'agent/root', merged=False)
+    leaf['state'] = 'closed'
+    batch = pull(BATCH_PR, ROOT_HEAD, 'agent/integration', merged=True)
+    batch.update(body=f'Integration-of: #{ROOT_PR}@{ROOT_HEAD}', merge_commit_sha=TIP)
+    gh[f'{api}/pulls/{ROOT_PR}'] = leaf
+    gh[f'{api}/commits/{ROOT_HEAD}/pulls'] = [batch]
+    gh[f'{api}/pulls/{BATCH_PR}'] = batch
+    gh[f'{api}/commits/{TIP}/pulls'] = [batch]
+    gh[f'{api}/pulls/{OTHER_PR}'] = pull(OTHER_PR, 'c' * 40, 'agent/other', merged=False)
+
+    q.enqueue(row('second', branch=NEW_BRANCH, prev_task_id='rebuild', pr_number=NEW_PR,
+                  fix_round_grant=1))
+    review_new(q, 'second', 'n1')
+    fix = fix_after(q, 'n1')
+    assert fix is not None
+    review_new(q, fix, 'n2')
+    assert fix_after(q, 'n2') is None
+    for name, parent, review, finding in [('x1', 'n2', 'n3', 111), ('x2', 'n3', 'n4', 222)]:
+        assert q.enqueue(later(name, parent, finding)) == name
+        review_new(q, name, review)
+        assert fix_after(q, review) is None
+
+
+def correction(name='corr', parent='n4', finding=333, *, terminal=False):
+    kind = 'terminal_cause_round' if terminal else 'corrective_round'
+    request = later(name, parent, finding, kind, implementer_agent='claude',
+                    reviewer_agent='codex', model_escalation={'claude': 'claude-fable-5-1'})
+    if terminal:
+        grant = request.context['technical_extra_round']
+        grant['reason'] = 'The corrective round is spent.'
+        grant['failure_rca']['triager_family'] = 'gemini'
+    return request
+
+
+def test_landed_rebuild_still_requires_correction_before_terminal(q, gh):
+    spent_build(q, gh)
+    denied(q, correction(terminal=True), 'terminal_cause_round:ladder_not_exhausted')
+    denied(q, later('x3', 'n4', 444), 'extra_rounds_exhausted')
+
+
+def test_landed_rebuild_allows_one_correction_and_cached_recheck(q, gh, monkeypatch):
+    spent_build(q, gh)
+    stamp = design_rebuild_stamp(q.get_task('rebuild').context)
+    precheck = q._admission_precheck
+
+    def recheck(conn, task, context, **kwargs):
+        assert precheck(conn, task, context, **kwargs).grant
+        reads = gh['reads']
+        # #1404 normally refreshes outside the lock. Exercise the cache-only
+        # snapshot under a real write lock as well.
+        conn.execute('BEGIN IMMEDIATE')
+        snapshot = q._read_admission_snapshot(conn, task, context, **kwargs)
+        assert gh['reads'] == reads
+        return snapshot
+
+    with monkeypatch.context() as patch:
+        patch.setattr(q, '_admission_precheck', recheck)
+        assert q.enqueue(correction()) == 'corr'
+    assert design_rebuild_stamp(q.get_task('rebuild').context) == stamp
+    review_new(q, 'corr', 'n5')
+    assert fix_after(q, 'n5') is None
+    denied(q, correction('again', 'n5', 555), 'corrective_rounds_exhausted')
+
+
+@pytest.mark.parametrize('terminal, reason', [
+    (False, 'corrective_rounds_exhausted'), (True, 'terminal_rounds_exhausted'),
+])
+def test_root_pr_keeps_both_counts_even_with_a_landed_sibling(q, gh, terminal, reason):
+    spent_build(q, gh, root_pr=NEW_PR, siblings=[('sibling', ROOT_PR)])
+    denied(q, correction(terminal=terminal), reason)
+
+
+@pytest.mark.parametrize('path', [
+    f'pulls/{ROOT_PR}', 'branches/main', f'commits/{TIP}/pulls',
+])
+def test_unreadable_rebuild_landing_keeps_stamp(q, gh, path):
+    spent_build(q, gh)
+    del gh[f'{gh["root"]}/{path}']
+    denied(q, correction(), 'corrective_rounds_exhausted')
+
+
+def test_closed_rebuild_without_integration_keeps_stamp(q, gh):
+    spent_build(q, gh)
+    gh[f'{gh["root"]}/commits/{ROOT_HEAD}/pulls'] = []
+    denied(q, correction(), 'corrective_rounds_exhausted')
+
+
+@pytest.mark.parametrize('number', [OTHER_PR, None], ids=['unlanded', 'missing-pr'])
+def test_unproven_sibling_keeps_stamp(q, gh, number):
+    spent_build(q, gh, siblings=[('sibling', number)])
+    denied(q, correction(), 'corrective_rounds_exhausted')
+
+
+def test_conflicting_implement_pr_keeps_stamp(q, gh):
+    spent_build(q, gh, siblings=[('sibling', ROOT_PR)])
+    q.patch_context('sibling', {'pr_number': NEW_PR})
+    denied(q, correction(), 'corrective_rounds_exhausted')
+
+
+def test_unlanded_pr_named_only_in_stamp_keeps_counts(q, gh):
+    spent_build(q, gh)
+    stamp = design_rebuild_stamp(q.get_task('rebuild').context)
+    q.patch_context('rebuild', {'cap_inherited_from': {**stamp, 'pr_numbers': [OTHER_PR]}})
+    denied(q, correction(), 'corrective_rounds_exhausted')
+    q.patch_context('rebuild', {'cap_inherited_from': {**stamp, 'pr_numbers': [DESIGN_PR]}})
+    assert q.enqueue(correction()) == 'corr'
+
+
+def test_newer_implement_on_landed_pr_keeps_stamp(q, gh):
+    spent_build(q, gh, siblings=[('sibling', ROOT_PR)])
+    with q._connect() as conn:
+        conn.execute("UPDATE tasks SET created_at=? WHERE task_id='sibling'", (REFUSED_AT + 7200,))
+    denied(q, correction(), 'corrective_rounds_exhausted')
+
+
+def test_zero_inherited_counts_skip_landing_reads(q, gh):
+    spent_build(q, gh)
+    stamp = design_rebuild_stamp(q.get_task('rebuild').context)
+    q.patch_context('rebuild', {'cap_inherited_from': {
+        **stamp, 'corrective_rounds': 0, 'terminal_rounds': 0}})
+    reads = gh['reads']
+    assert q.enqueue(correction()) == 'corr'
+    assert gh['reads'] == reads
+
+
 def follow_ups(q, db, moved_review):
     branch = 'agent/other' if moved_review else NEW_BRANCH
     review_new(q, 'rebuild', 'n1', branch)
