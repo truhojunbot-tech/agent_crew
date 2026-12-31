@@ -27,18 +27,24 @@ import site
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-from agent_crew.process_cleanup import kill_session
+from agent_crew.process_cleanup import (
+    kill_session, parent_death_preexec, process_stat, session_members,
+)
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
-from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
+from agent_crew.host_suite import (
+    HostSuiteAbandoned, HostSuiteDeferred, HostSuiteResume, host_suite_slot,
+)
 from agent_crew.memory_capture import _redact
 from agent_crew import script_testmon
 from agent_crew.script_test_selection import pytest_parts, selection_plan, shared_configuration_changed
@@ -100,12 +106,77 @@ def _rerun_limit(state: Mapping, key: str, env_key: str, default: int | float,
 
 MAX_LOAD_ENV = "AGENT_CREW_SCRIPT_TEST_MAX_LOAD"
 WORKERS_ENV = "AGENT_CREW_SCRIPT_TEST_WORKERS"
-DEFAULT_MAX_LOAD = 20.0
-DEFAULT_WORKERS = 4
-LOAD_RECHECK_S = 120.0
-LOAD_MAX_WAIT_S = 3600.0
+PR_CHECK_ENV = "AGENT_CREW_TEST_PR_CHECK"
+CANCEL_KILL_ENV = "AGENT_CREW_TEST_CANCEL_KILL"
+ONE_SLOT_ENV = "AGENT_CREW_TEST_ONE_SLOT"
+DEFAULT_MAX_LOAD, DEFAULT_WORKERS, LOAD_RECHECK_S, LOAD_MAX_WAIT_S = 20.0, 4, 120.0, 3600.0
+PR_CHECK_INTERVAL_S, PR_CLOSED_CONFIRM_S, _COMMAND_POLL_S = 300.0, 60.0, 0.25
 HOST_BUSY_WAIT_EVENT = "host_busy_wait"
+HEAD_FAILED_EVENT = "script_test_head_failed"
+PR_CHECK_UNREAD_EVENT = "script_test_pr_check_unread"
 _LOADAVG_PATH = "/proc/loadavg"
+
+def pr_check_enabled() -> bool:
+    return os.getenv(PR_CHECK_ENV, "1").strip() != "0"
+
+def cancel_kill_enabled() -> bool:
+    return os.getenv(CANCEL_KILL_ENV, "1").strip() != "0"
+
+def one_slot_enabled() -> bool:
+    return os.getenv(ONE_SLOT_ENV, "1").strip() != "0"
+
+def _script_kill_grace() -> float:
+    for key in ("AGENT_CREW_SCRIPT_CANCEL_KILL_GRACE", "AGENT_CREW_CANCEL_KILL_GRACE"):
+        with suppress(TypeError, ValueError):
+            if (raw := os.getenv(key)) is not None and math.isfinite(val := float(raw)) and val >= 0:
+                return val
+    return 10.0
+
+class _PRMonitor:
+    """Check PR state at slot acquisition and every 5 minutes during a run (#1101)."""
+
+    def __init__(self, read_state: Callable[[], str], *, clock: Callable[[], float] = time.monotonic,
+                 on_error: Optional[Callable[[dict], None]] = None,
+                 interval_s: float = PR_CHECK_INTERVAL_S, confirm_s: float = PR_CLOSED_CONFIRM_S):
+        self._read_state, self._clock, self._on_error = read_state, clock, on_error
+        self._interval_s, self._confirm_s = interval_s, confirm_s
+        self._next_check_at = self._first_closed_at = None
+        self._unread_logged = False
+
+    def _read(self) -> str:
+        try:
+            state = self._read_state()
+        except Exception:
+            state = "unknown"
+        if state in ("open", "closed", "merged"):
+            if state == "open":
+                self._unread_logged = False
+            return state
+        if not self._unread_logged and self._on_error:
+            self._unread_logged = True
+            self._on_error({"state": str(state or "unknown")})
+        return "unknown"
+
+    def check_now(self) -> Optional[str]:
+        state = self._read()
+        self._first_closed_at, self._next_check_at = None, self._clock() + self._interval_s
+        return f"pr_{state}" if state in ("closed", "merged") else None
+
+    def poll(self, now: float) -> Optional[str]:
+        if self._next_check_at is None:
+            self._next_check_at = now + self._interval_s
+        if now < self._next_check_at:
+            return None
+        if (state := self._read()) not in ("closed", "merged"):
+            self._first_closed_at, self._next_check_at = None, now + self._interval_s
+            return None
+        if self._first_closed_at is None:
+            self._first_closed_at, self._next_check_at = now, now + self._confirm_s
+            return None
+        if now - self._first_closed_at >= self._confirm_s:
+            return f"pr_{state}"
+        self._next_check_at = self._first_closed_at + self._confirm_s
+        return None
 
 
 def read_load_5m() -> Optional[float]:
@@ -149,11 +220,21 @@ class HostLoadGate:
     on_deferred: Optional[Callable[[dict], None]] = None
     on_acquired: Optional[Callable[[], None]] = None
     check_active: Optional[Callable[[], bool]] = None
+    cancel_event: Optional[threading.Event] = None
+    read_pr_state: Optional[Callable[[], str]] = None
+    on_pr_check_error: Optional[Callable[[dict], None]] = None
+    on_head_failed: Optional[Callable[[dict], None]] = None
+    initial_resume: Optional[HostSuiteResume] = None
+    on_ticket_registered: Optional[Callable[[HostSuiteResume], None]] = None
+    on_slot_acquired: Optional[Callable[[], None]] = None
+    keep_queued: bool = False
+    wall_clock: Optional[Callable[[], float]] = None
 
     @classmethod
     def from_env(cls, *, cancel_event=None, **kwargs) -> "HostLoadGate":
         if cancel_event is not None:
             kwargs.setdefault("sleep", cancel_event.wait)
+            kwargs["cancel_event"] = cancel_event
         return cls(max_load=max_load(), **kwargs)
 
     def confirm_launch(self) -> bool:
@@ -659,31 +740,127 @@ def _test_environment_identity(state: Optional[Mapping], timeout_s: float) -> st
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
 
-def run_command(command: str, cwd: str, timeout_s: float,
-                *, env: Optional[Mapping[str, str]] = None) -> RunOutcome:
-    """Run ``command`` in ``cwd``; kill its process group and session on timeout."""
-    started = time.monotonic()
-    proc = subprocess.Popen(
-        ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, start_new_session=True,
-        env=dict(env) if env is not None else test_environment(cwd, {}))
-    timed_out = False
+def _has_original_member(pgid: int, members: Mapping[int, Optional[int]]) -> bool:
+    return any(ticks is not None and members.get(pid) == ticks for pid, ticks in session_members(pgid))
+
+def _kill_group_and_session(pgid: int) -> list[int]:
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+    return kill_session(pgid, signal.SIGKILL)
+
+def _wait_group_exit(pgid: int, start_ticks: Optional[int], members: Mapping[int, Optional[int]],
+                     deadline: float, *, check_leader: bool = True) -> str:
+    while True:
+        current = process_stat(pgid)[1] if check_leader else None
+        if current is None and not _has_original_member(pgid, members):
+            return "gone"
+        if current is not None and current != start_ticks:
+            return "recycled"
+        if (remaining := deadline - time.monotonic()) <= 0:
+            return "alive"
+        time.sleep(min(0.05, remaining))
+
+def terminate_script_group(pgid: int, start_ticks: int, grace_s: float) -> str:
+    """Signal only the recorded session leader, rechecking identity at escalation."""
+    if not (isinstance(pgid, int) and pgid > 1 and isinstance(start_ticks, int)):
+        return "process_group_unavailable"
     try:
-        output, _ = proc.communicate(timeout=timeout_s)
+        if os.getsid(pgid) != pgid or process_stat(pgid)[1] != start_ticks:
+            return "process_group_unavailable"
+        members = dict(session_members(pgid))
+        if process_stat(pgid)[1] != start_ticks:
+            return "process_group_unavailable"
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        return "process_group_unavailable"
+    state = _wait_group_exit(pgid, start_ticks, members, time.monotonic() + max(0.0, grace_s))
+    if state != "alive":
+        return "script_group_terminated" if state == "gone" else "process_group_unavailable"
+    try:
+        with suppress(ProcessLookupError):
+            os.killpg(pgid, signal.SIGKILL)
+        kill_session(pgid, signal.SIGKILL)
+    except PermissionError:
+        return "process_group_unavailable"
+    return "script_group_terminated"
+
+GroupWriter = Callable[[Optional[int], Optional[int]], bool]
+
+def _stop_child_group(proc: subprocess.Popen, start_ticks: Optional[int], grace_s: float) -> None:
+    """SIGTERM process group, wait up to grace_s, then SIGKILL group and session."""
+    members, deadline = dict(session_members(proc.pid)), time.monotonic() + max(0.0, grace_s)
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.communicate(timeout=max(0.0, grace_s))
     except subprocess.TimeoutExpired:
-        timed_out = True
+        current = process_stat(proc.pid)[1]
+        if (proc.returncode is None or current == start_ticks
+                or (current is None and _has_original_member(proc.pid, members))):
+            _kill_group_and_session(proc.pid)
+        proc.communicate()
+        return
+    if _wait_group_exit(proc.pid, start_ticks, members, deadline, check_leader=False) == "alive":
+        _kill_group_and_session(proc.pid)
+
+
+def run_command(command: str, cwd: str, timeout_s: float, *, env: Optional[Mapping[str, str]] = None,
+                set_group: Optional[GroupWriter] = None, cancel_event: Optional[threading.Event] = None,
+                pr_monitor: Optional[_PRMonitor] = None, clock: Callable[[], float] = time.monotonic,
+                kill_grace_s: Optional[float] = None) -> RunOutcome:
+    """Run ``command`` in ``cwd``; stop on cancel/PR close or kill on timeout."""
+    started, cancel_kill = clock(), cancel_kill_enabled()
+    proc = subprocess.Popen(
+        ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, start_new_session=True,
+        preexec_fn=parent_death_preexec(signal.SIGTERM) if cancel_kill else None,
+        env=dict(env) if env is not None else test_environment(cwd, {}))
+    start_ticks = process_stat(proc.pid)[1]
+    if cancel_kill and set_group:
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-            session_killed = kill_session(proc.pid, signal.SIGKILL)
+            if start_ticks is None or not set_group(proc.pid, start_ticks):
+                raise RuntimeError("cannot identify script process group") if start_ticks is None else HostSuiteAbandoned("lease_changed")
+        except BaseException:
+            _kill_group_and_session(proc.pid)
+            proc.communicate()
+            raise
+    timed_out, abandoned_reason, output = False, None, ""
+    watch = (cancel_kill and cancel_event is not None) or pr_monitor is not None
+    grace = _script_kill_grace() if kill_grace_s is None else kill_grace_s
+    try:
+        while True:
+            now = clock()
+            if cancel_kill and cancel_event is not None and cancel_event.is_set():
+                abandoned_reason = "cancelled"
+                break
+            if pr_monitor is not None and (pr_reason := pr_monitor.poll(now)):
+                abandoned_reason = pr_reason
+                break
+            if (remaining := timeout_s - (now - started)) <= 0:
+                timed_out = True
+                break
+            try:
+                output, _ = proc.communicate(timeout=min(_COMMAND_POLL_S, remaining) if watch else remaining)
+                break
+            except subprocess.TimeoutExpired:
+                if not watch:
+                    timed_out = True
+                    break
+        if abandoned_reason is not None:
+            _stop_child_group(proc, start_ticks, grace)
+            raise HostSuiteAbandoned(abandoned_reason)
+        if timed_out:
             logger.warning("script test timeout: pid=%s session_killed=%s",
-                           proc.pid, session_killed)
-        except (ProcessLookupError, PermissionError):
-            pass
-        output, _ = proc.communicate()
+                           proc.pid, _kill_group_and_session(proc.pid))
+            output, _ = proc.communicate()
+    finally:
+        if cancel_kill and set_group and not set_group(None, None) and abandoned_reason is None:
+            raise HostSuiteAbandoned("lease_changed")
+    if cancel_kill and cancel_event is not None and cancel_event.is_set():
+        raise HostSuiteAbandoned("cancelled")
     counts, ids = parse_test_output(output or "")
-    return RunOutcome(exit_code=None if timed_out else proc.returncode, counts=counts,
-                      failing_ids=ids, timed_out=timed_out,
-                      duration_s=time.monotonic() - started,
+    return RunOutcome(exit_code=None if timed_out else proc.returncode, counts=counts, failing_ids=ids,
+                      timed_out=timed_out, duration_s=max(0.0, clock() - started),
                       output_tail=(output or "")[-_OUTPUT_TAIL_CHARS:],
                       observed_workers=observed_xdist_workers(output or ""))
 
@@ -779,12 +956,28 @@ def _admit_full_suite(load_gate: Optional[HostLoadGate], record: Optional[dict])
 
 
 @contextmanager
-def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
+def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict],
+                     *, pr_monitor: Optional[_PRMonitor] = None):
     ticket = {key: record.get(key) for key in ("project", "task_id", "priority")} if record else {}
-    timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
-               "on_check": load_gate.on_check, "port": load_gate.port,
-               "check_active": load_gate.check_active, "confirm_launch": load_gate.confirm_launch}
+    stay_queued = bool(load_gate is not None and load_gate.keep_queued
+                       and not (record and record.get("head")))
+
+    def _on_wait_limit(receipt, _resume):
+        deferred = {**receipt, "outcome": "DEFERRED", "reason": HostSuiteDeferred.reason}
+        count = int((record or {}).get("host_suite_resume_count") or 0)
+        if record is not None:
+            record.setdefault("host_suite", []).append(deferred)
+            record["host_suite_resume_count"] = count + 1
+        if load_gate is not None and load_gate.on_deferred:
+            load_gate.on_deferred({**deferred, "resume_count": count, "will_resume": True})
+    timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep, "on_check": load_gate.on_check,
+               "port": load_gate.port, "check_active": load_gate.check_active,
+               "confirm_launch": load_gate.confirm_launch, "wall_clock": load_gate.wall_clock,
+               "on_registered": load_gate.on_ticket_registered, "keep_queued": stay_queued,
+               "on_wait_limit": _on_wait_limit if stay_queued else None}
               if load_gate is not None else {})
+    if load_gate is not None and load_gate.initial_resume is not None:
+        ticket["resume"] = load_gate.initial_resume
     with ExitStack() as stack:
         # Resume once in the same task/executor binding; never enter unlocked.
         for attempt in range(2):
@@ -805,6 +998,10 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
                 ticket["resume"] = exc.resume
                 if record is not None:
                     record["host_suite_resume_count"] = 1
+        if load_gate is not None and load_gate.on_slot_acquired:
+            load_gate.on_slot_acquired()
+        if pr_monitor is not None and (pr_reason := pr_monitor.check_now()):
+            raise HostSuiteAbandoned(pr_reason)
         if record is not None:
             record.setdefault("host_suite", []).append(receipt)
             record["queue_wait_s"] = round(
@@ -1149,7 +1346,9 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
                  load_gate: Optional[HostLoadGate] = None,
                  record: Optional[dict] = None,
                  worker_cap: Optional[int] = None,
-                 node_ids: tuple[str, ...] | None = None) -> tuple[RunOutcome, bool]:
+                 node_ids: tuple[str, ...] | None = None,
+                 slot_receipt: Optional[dict] = None,
+                 pr_monitor: Optional[_PRMonitor] = None) -> tuple[RunOutcome, bool]:
     """The base outcome, cached per base sha, command and test environment.
 
     Only reuse or store runs with integer exit code 0 or 1, no timeout and
@@ -1187,17 +1386,20 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
         _use_report_failures(cached)
         if _cacheable_base(cached):
             return cached, True
-    contended = _admit_full_suite(load_gate, record)
+    contended = (_admit_full_suite(load_gate, record) if slot_receipt is None
+                 else bool(record and record.get("load_contended")))
     with Checkout(repo, base_sha) as checkout:
         env, launched = test_environment(checkout, state), command
         if worker_cap is not None:
             launched, env, injection = cap_xdist_workers(command, env, worker_cap,
                                                          cwd=checkout)
-        with _full_suite_slot(load_gate, record) as slot_receipt:
+        slot_cm = (nullcontext(slot_receipt) if slot_receipt is not None
+                   else _full_suite_slot(load_gate, record, pr_monitor=pr_monitor))
+        with slot_cm as active_slot:
             snapshot = None
             if (node_ids is None and script_testmon.supported(command, env)
                     and not (record or {}).get("collection_command")
-                    and not contended and not slot_receipt["host_suite_contended"]):
+                    and not contended and not active_slot["host_suite_contended"]):
                 # Worker-specific result caches share a single sealed snapshot.
                 candidate = script_testmon.Snapshot.for_suite(cache_dir, base_sha, command, identity)
                 if not candidate.verified_digest() and _target_has_testmon(command, checkout, env):
@@ -1212,7 +1414,7 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
     path = path_for(None if worker_cap is None else
                     outcome.worker_cap["observed_workers"] or "unknown")
     if (_cacheable_base(outcome) and not contended
-            and not slot_receipt["host_suite_contended"]):
+            and not active_slot["host_suite_contended"]):
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
@@ -1355,6 +1557,23 @@ def _plan_suite(checkout: str, base_sha: str, config: TestConfig, state: Mapping
     return suite
 
 
+def _step_guard(load_gate: Optional[HostLoadGate], pr_monitor: Optional[_PRMonitor]) -> None:
+    if load_gate is not None and load_gate.check_active:
+        load_gate.check_active()
+    if pr_monitor is not None and (pr_reason := pr_monitor.check_now()):
+        raise HostSuiteAbandoned(pr_reason)
+
+
+def _bind_command_runner(runner: Callable, load_gate: Optional[HostLoadGate],
+                         pr_monitor: Optional[_PRMonitor]) -> Callable:
+    if not (runner is run_command or (isinstance(runner, partial) and runner.func is run_command)):
+        return runner
+    extra = {**({"clock": load_gate.clock} if load_gate else {}),
+             **({"cancel_event": load_gate.cancel_event} if load_gate and cancel_kill_enabled() and load_gate.cancel_event else {}),
+             **({"pr_monitor": pr_monitor} if pr_monitor else {})}
+    return partial(runner, **extra) if extra else runner
+
+
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
@@ -1370,8 +1589,15 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                     "selection_mode": "full", "datafile_digest": None, "selected_node_count": 0,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
+    pr_monitor = (
+        _PRMonitor(load_gate.read_pr_state, clock=load_gate.clock,
+                   on_error=load_gate.on_pr_check_error)
+        if pr_check_enabled() and load_gate is not None and load_gate.read_pr_state is not None
+        else None)
+    runner = _bind_command_runner(runner, load_gate, pr_monitor)
+    one_slot = one_slot_enabled()
     try:
-        with Checkout(repo, base_sha, head_sha) as checkout:
+        with Checkout(repo, base_sha, head_sha) as checkout, ExitStack() as row_stack:
             config = resolve_test_config(state, checkout)
             command, timeout_s = config.command, config.timeout_s
             record.update(command=command, timeout_s=timeout_s)
@@ -1388,13 +1614,24 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 record.update(suite.receipt_inputs(checkout))
                 if receipt_lookup and _reuse_suite_receipt(record, receipt_lookup):
                     return record
+            row_slot = None
+            if one_slot:
+                _admit_full_suite(load_gate, record)
+                row_slot = row_stack.enter_context(
+                    _full_suite_slot(load_gate, record, pr_monitor=pr_monitor))
+
+            def _step_slot():
+                if one_slot:
+                    return nullcontext(row_slot)
+                _admit_full_suite(load_gate, record)
+                return _full_suite_slot(load_gate, record, pr_monitor=pr_monitor)
+
             collection_duration = 0.0
             if plan.get("collection_command"):
                 collect_command, collect_env, _ = cap_xdist_workers(
                     plan["collection_command"], head_env, cap, cwd=checkout)
                 record["collection_command"] = collect_command
-                _admit_full_suite(load_gate, record)
-                with _full_suite_slot(load_gate, record):
+                with _step_slot():
                     collection = runner(collect_command, checkout, timeout_s, env=collect_env)
                 record["collection"] = collection.to_dict()
                 collection_duration = collection.duration_s
@@ -1413,8 +1650,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 if timeout_s <= collection_duration:
                     record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                     return record
-            _admit_full_suite(load_gate, record)
-            with _full_suite_slot(load_gate, record):
+                _step_guard(load_gate, pr_monitor)
+            with _step_slot():
                 head, selected = _suite_run(
                     runner, suite.command, checkout, timeout_s - collection_duration,
                     suite.env, snapshot=suite.snapshot, selection_digest=suite.digest)
@@ -1431,17 +1668,21 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             if head.timed_out:
                 record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                 return record
+            if one_slot and head.failing_ids and load_gate and load_gate.on_head_failed:
+                load_gate.on_head_failed({"failing_ids": list(head.failing_ids[:20]), "total": len(head.failing_ids)})
             if ((head.exit_code == 1 and
                  (head.node_outcomes is None or head.node_outcomes_error))
                     or head.node_outcomes_error == "report_failure_counts_inconsistent"):
                 record.update(outcome=FAILED, reason="head_failure_identity_unproven")
                 return record
             if head.failing_ids:
+                _step_guard(load_gate, pr_monitor)
                 base_paths, changed = pr_test_paths(checkout, base_sha)
                 base_command, nodes = _base_selection(plan, head.failing_ids, base_paths)
                 base, cached = base_outcome(
                     repo, base_sha, base_command, timeout_s, cache_dir, state, runner,
-                    load_gate=load_gate, record=record, worker_cap=cap, node_ids=nodes)
+                    load_gate=load_gate, record=record, worker_cap=cap, node_ids=nodes,
+                    slot_receipt=row_slot, pr_monitor=pr_monitor)
                 record["base"] = {**base.to_dict(diagnostics=False), "cached": cached,
                                   "command": base_command if nodes else None}
                 if base.no_matching_tests:
@@ -1504,6 +1745,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                             for _ in range(2):
                                 if load_gate:
                                     load_gate.wait_for_rerun(rerun_deadline)
+                                if pr_monitor is not None and (pr_reason := pr_monitor.check_now()):
+                                    raise HostSuiteAbandoned(pr_reason)
                                 remaining = rerun_deadline - clock()
                                 if remaining <= 0:
                                     record.update(outcome=INCOMPLETE,
@@ -1682,7 +1925,8 @@ def integration_test_task(task, repo: str, project: str, has_snapshot: bool = Fa
 
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
-                      runner: Callable = run_command,
+                      runner: Optional[Callable] = None,
+                      set_group: Optional[GroupWriter] = None,
                       receipt_lookup: Optional[ReceiptLookup] = None,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
     """Run one script test. Hand-offs and abandoned waits propagate to the server."""
@@ -1709,6 +1953,8 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                            task.task_id, ctx.get("test_scope"))
         has_snapshot = _has_snapshot(cache_dir, base_sha)
         force_full = integration_test_task(task, repo, project, has_snapshot)
+        if runner is None:
+            runner = partial(run_command, set_group=set_group) if set_group else run_command
         record = run_script_test(repo, base_sha=base_sha, head_sha=head_sha, state=state,
                                  cache_dir=cache_dir, runner=runner, load_gate=load_gate,
                                  receipt_lookup=receipt_lookup,

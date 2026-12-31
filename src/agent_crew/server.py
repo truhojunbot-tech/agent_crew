@@ -795,6 +795,7 @@ def cancel_task_with_signal(
     reason: str = _CANCEL_REASON_ATTEMPT,
     expected_status: Optional[str] = None,
     out_of_process: bool = False,
+    script_group_out: Optional[list[tuple[int, int]]] = None,
 ) -> dict:
     """Cancel in the DB and signal only its server-recorded, project-owned pane.
 
@@ -810,7 +811,8 @@ def cancel_task_with_signal(
     status. An unknown id raises ValueError.
     """
     cancelled, prior_status, bound_pane = queue.cancel_with_binding(
-        task_id, reason=reason, expected_status=expected_status)
+        task_id, reason=reason, expected_status=expected_status,
+        script_group_out=script_group_out)
     if prior_status is None:
         raise ValueError(f"Task not found: {task_id!r}")
     if not cancelled:
@@ -4252,6 +4254,25 @@ def create_app(
             await asyncio.to_thread(replay_suppressed)
         except Exception:
             logger.exception("outbox replay at startup failed — rows remain recoverable")
+
+        def _recover_orphaned_script_suites() -> None:
+            for o in state["queue"].list_script_suite_orphans():
+                tid = o["task_id"]
+                if (_script_tester.cancel_kill_enabled() and o["script_pgid"]
+                        and o["script_start_ticks"] is not None):
+                    out = _script_tester.terminate_script_group(
+                        o["script_pgid"], o["script_start_ticks"], _script_tester._script_kill_grace())
+                    state["queue"].record_exec_event(tid, "script_suite_startup_stop", pgid=o["script_pgid"], outcome=out)
+                if o["script_pgid"] is not None:
+                    state["queue"].clear_script_group(tid)
+                if o["script_pgid"] is not None or (o["lease_owner"] and (
+                        o["claim_source"] == "script_tester" or o["suite_enqueued_at"] is not None)):
+                    state["queue"].requeue(tid, reason="server_restart_script_orphan")
+
+        try:
+            await asyncio.to_thread(_recover_orphaned_script_suites)
+        except Exception:
+            logger.exception("startup script suite recovery failed — continuing")
         background_tasks: list[asyncio.Task] = []
         if memory_db and os.getenv(CHECKPOINT_RETENTION_ENV):
             async def checkpoint_retention():
@@ -5896,8 +5917,36 @@ def create_app(
                 raise _script_tester.HostSuiteAbandoned("lease_changed")
             return True
 
+        def set_group(pgid: Optional[int], start_ticks: Optional[int]) -> bool:
+            from agent_crew.host_suite import held_suite_slot
+            if cancelled.is_set():
+                raise _script_tester.HostSuiteAbandoned("cancelled")
+            return retry_on_sqlite_lock(
+                q().set_script_group, task.task_id, lease_owner, pgid, start_ticks,
+                held_suite_slot.get() if pgid else None)
+
+        ctx = task.context if isinstance(task.context, dict) else {}
+        pr_num = ctx.get("pr_number") if ctx.get("pr_number") is not None else task.pr_number
+        pr_num = pr_num if type(pr_num) is int and pr_num > 0 else None
+        pr_repo = str(ctx.get("repo") or "").strip()
+
+        def _read_pr_state() -> str:
+            from agent_crew.github import pr_state
+            return pr_state(pr_num, repo=pr_repo) if pr_repo else "unknown"
+
+        ws = q().get_suite_wait_state(task.task_id)
+        initial_resume = (_script_tester.HostSuiteResume(
+            ws["ticket_id"], ws["enqueued_at"], ws["enqueued_wall"], ws["boot_id"]) if ws else None)
         load_gate = _script_tester.HostLoadGate.from_env(
             port=port, cancel_event=cancelled, check_active=check_active,
+            read_pr_state=_read_pr_state if pr_num is not None else None,
+            on_pr_check_error=lambda f: q().record_exec_event(
+                task.task_id, _script_tester.PR_CHECK_UNREAD_EVENT, pr_number=pr_num, repo=pr_repo, **f),
+            on_head_failed=lambda f: q().record_exec_event(task.task_id, _script_tester.HEAD_FAILED_EVENT, **f),
+            initial_resume=initial_resume, keep_queued=True,
+            on_ticket_registered=lambda r: q().record_suite_enqueue(
+                task.task_id, enqueued_at=r.enqueued_at, enqueued_wall=r.enqueued_wall, boot_id=r.boot_id),
+            on_slot_acquired=lambda: q().record_suite_slot_acquired(task.task_id),
             on_acquired=lambda: auto_batch.at_acquire(q(), task, repo_path),
             on_wait_start=lambda fields: q().record_exec_event(
                 task.task_id, _script_tester.HOST_BUSY_WAIT_EVENT, **fields),
@@ -5910,12 +5959,22 @@ def create_app(
             result = _script_tester.execute_test_task(
                 task, repo=repo_path, state=state,
                 cache_dir=os.path.join(os.path.dirname(db_path), "script_test_cache"),
-                receipt_lookup=q().iter_script_test_results,
-                load_gate=load_gate, project=_server_identity()["project"])
+                receipt_lookup=q().iter_script_test_results, load_gate=load_gate,
+                project=_server_identity()["project"], set_group=set_group)
+            check_active()
         except _script_tester.HostSuiteAbandoned as exc:
-            q().record_exec_event(task.task_id, "host_suite_abandoned",
-                                  reason=str(exc), lease_owner=lease_owner,
-                                  unresolved_ticket_id=exc.unresolved_ticket_id)
+            reason = str(exc)
+            if reason in ("pr_closed", "pr_merged"):
+                try:
+                    if cancel_task_with_signal(
+                        q(), task.task_id, state_path=state_path, pane_map=pane_map,
+                        events_path=_context_events_path, reason=reason, expected_status="in_progress",
+                    ).get("cancelled"):
+                        _lineage_end_notice(task.task_id)
+                except Exception:
+                    logger.exception("script test: cancel for %s failed for %s", reason, task.task_id)
+            q().record_exec_event(task.task_id, "host_suite_abandoned", reason=reason,
+                                  lease_owner=lease_owner, unresolved_ticket_id=exc.unresolved_ticket_id)
             return
         except auto_batch.BatchHandoff:
             _try_push_next("reviewer")
@@ -5950,6 +6009,8 @@ def create_app(
                     result.summary)
         if nonce:
             result.executor_binding = {"nonce": nonce, "presenter": _script_tester.SCRIPT_TESTER}
+        if cancelled.is_set():
+            return
         submit_result(task.task_id, result,
                       x_agent_crew_project=_server_identity()["project"])
 
@@ -11506,10 +11567,12 @@ def create_app(
         # Snapshot the actual waiter before committing. A later dispatch of the
         # same task ID must never receive this attempt's wakeup.
         script_waiter = _script_waiters.get(task_id)
+        script_group: list[tuple[int, int]] = []
         try:
             outcome = cancel_task_with_signal(
                 q(), task_id, state_path=state_path, pane_map=pane_map,
                 events_path=_context_events_path, reason=reason,
+                script_group_out=script_group,
             )
         except ValueError:
             return {"status": "unknown", "reason": "NO_SUCH_TASK",
@@ -11535,8 +11598,16 @@ def create_app(
         if script_waiter is not None:
             script_waiter.set()
         outcome.pop("cancelled", None)
-        outcome["worker_termination"] = _stop_worker_for_ended_task(
-            task_id, reason=_CANCEL_REASON_ATTEMPT)
+        if _script_tester.cancel_kill_enabled() and script_waiter is not None:
+            outcome["worker_termination"] = "script_suite_stopping"
+        elif _script_tester.cancel_kill_enabled() and script_group:
+            term = _script_tester.terminate_script_group(
+                *script_group[0], grace_s=_script_tester._script_kill_grace())
+            outcome["worker_termination"] = (
+                "script_suite_stopping" if term == "script_group_terminated" else term)
+        else:
+            outcome["worker_termination"] = _stop_worker_for_ended_task(
+                task_id, reason=_CANCEL_REASON_ATTEMPT)
         _lineage_end_notice(task_id)
         return outcome
 
