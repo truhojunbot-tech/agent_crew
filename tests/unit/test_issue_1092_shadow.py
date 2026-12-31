@@ -79,6 +79,19 @@ def test_off_cancel_before_worker(q, monkeypatch):
     assert answers(q) == []
 
 
+def test_off_starts_no_worker_and_on_catches_up(q, monkeypatch):
+    monkeypatch.delenv("AGENT_CREW_LINEAGE_SHADOW", raising=False)
+    started = []
+    monkeypatch.setattr(shadow, "drain", lambda *args: started.append(args))
+    monkeypatch.setattr(shadow.threading.Thread, "start", lambda self: self.run())
+    q.enqueue(task("quiet"))
+    TaskQueue(q.db_path)
+    assert started == [] and facts(q, "quiet")[3] is None
+    monkeypatch.setenv("AGENT_CREW_LINEAGE_SHADOW", "1")
+    TaskQueue(q.db_path)
+    assert len(started) == 1
+
+
 def test_death_names_missing(pending):
     q = pending
     q.enqueue(task("die"))

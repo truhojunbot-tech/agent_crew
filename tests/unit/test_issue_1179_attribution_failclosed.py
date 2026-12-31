@@ -1193,7 +1193,9 @@ def test_begin_immediate_lock_is_bounded_typed_and_prevents_handoff(
     monkeypatch.setattr(TaskQueue, "record_dispatch", dispatch)
     with TestClient(app):
         asyncio.run(app.state.dispatch_task(claim, "implementer"))
-    assert attempts == ["BEGIN IMMEDIATE"] * 3
+    # #1092 reads the row once for its facts, before and outside the write lock.
+    facts = "SELECT task_type,project,branch,context,pr_number FROM tasks WHERE task_id='atomic-lock'"
+    assert attempts == [facts, "BEGIN IMMEDIATE"] * 3
     assert spawned == []
     assert queue.get_task_status("atomic-lock") == "pending"
 
@@ -1247,6 +1249,7 @@ def test_provider_handoff_observes_single_completed_dispatch_commit(
     with TestClient(app):
         asyncio.run(app.state.dispatch_task(claim, "implementer"))
     assert len(spawned) == 1
+    assert trace.pop(0).startswith("SELECT task_type,project,branch,context,pr_number FROM tasks")  # #1092
     assert trace[0] == "BEGIN IMMEDIATE"
     assert trace[-1] == "COMMIT"
     assert trace.count("COMMIT") == 1

@@ -473,13 +473,13 @@ def drain(path, only=None):
 
 @safe
 def wake(path, only=None):
-    threading.Thread(target=safe(drain), args=(path, only), daemon=True).start()
+    enabled() and threading.Thread(target=safe(drain), args=(path, only), daemon=True).start()
 
 
 @safe
 def recover(path):
     with contextlib.closing(sqlite3.connect(path)) as db:
-        if db.execute("SELECT 1 FROM lineage_facts WHERE decision IS NULL AND "
+        if enabled() and db.execute("SELECT 1 FROM lineage_facts WHERE decision IS NULL AND "
                       "json_extract(admission,'$.task_type')='implement' LIMIT 1").fetchone() or any(
                 Path(path).parent.glob(Path(path).name + ".lineage-*")):
             wake(path)
