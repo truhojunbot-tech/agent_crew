@@ -138,6 +138,7 @@ class RefusalLog:
         row["request"] = _bounded(body, 64 * 1024, row, "request", request, task)
         row["response"] = _bounded(answer, 16 * 1024, row, "response", response)
         self._append(now.date(), _encode(row) + b"\n")
+        return row
 
     def _append(self, today: date, line: bytes):
         self.folder.mkdir(mode=0o700, exist_ok=True)

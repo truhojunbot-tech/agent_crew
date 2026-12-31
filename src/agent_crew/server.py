@@ -31,7 +31,8 @@ from pydantic import BaseModel
 from agent_crew import instructions
 from agent_crew.cea.input_providers.budget import QuotaBudgetProvider
 from agent_crew.port_validation import require_project_port
-from agent_crew.refusal_log import RefusalLog
+from agent_crew.refusal_log import RefusalLog, _decode
+from agent_crew import lineage_shadow
 from agent_crew import claude_transcript as _claude_transcript
 from agent_crew.anomaly import check_wrong_repo
 from agent_crew import context_pack as _cpack
@@ -3730,11 +3731,11 @@ class _CrewApp(FastAPI):
     def __init__(self, db_path: str, **kwargs):
         super().__init__(**kwargs)
         self._refusals = RefusalLog(db_path)
+        self._lineage_path = db_path
 
     async def __call__(self, scope, receive, send) -> None:
         if (scope["type"] != "http" or scope["method"] != "POST"
-                or scope["path"] not in ("/tasks", "/work-intents/admit")
-                or os.getenv("AGENT_CREW_REFUSAL_LOG") == "0"):
+                or scope["path"] not in ("/tasks", "/work-intents/admit")):
             return await super().__call__(scope, receive, send)
 
         # Keep references to the wire chunks. Only a refusal needs a second decode.
@@ -3755,13 +3756,29 @@ class _CrewApp(FastAPI):
                 response.append(message.get("body", b""))
                 if not message.get("more_body", False):
                     try:
-                        await asyncio.to_thread(self._refusals.record, scope["path"], status,
-                                                request, response)
+                        row = None
+                        if os.getenv("AGENT_CREW_REFUSAL_LOG") != "0":
+                            row = await asyncio.to_thread(self._refusals.record, scope["path"], status,
+                                                          request, response)
                     except Exception as exc:
                         logger.warning("could not write admission refusal log (%s)", type(exc).__name__)
+                    try:
+                        if lineage_shadow.enabled() and not observer.get("stored") and (status >= 400 or row):
+                            body = row["request"] if row and not row.get("truncated") else _decode(request)
+                            await asyncio.to_thread(lineage_shadow.refused, self._lineage_path,
+                                body.get("task", body), row or status, observer.get("data"))
+                    except Exception as exc:
+                        logger.warning("could not observe refusal (%s)", type(exc).__name__)
             await send(message)
 
-        await super().__call__(scope, observe_request, observe_response)
+        observer = {"pid": await asyncio.to_thread(lineage_shadow.peer, scope)}
+        token = lineage_shadow.wire.set(observer)
+        try:
+            await super().__call__(scope, observe_request, observe_response)
+        finally:
+            lineage_shadow.wire.reset(token)
+            if observer.get("data"):
+                lineage_shadow.wake(self._lineage_path, observer["data"]["id"])
 
 
 def create_app(

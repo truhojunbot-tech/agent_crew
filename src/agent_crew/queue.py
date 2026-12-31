@@ -40,7 +40,7 @@ from agent_crew.cea.intent import (
 from agent_crew.cea.schema import canonical_json as _cea_canonical_json
 from agent_crew.cea.store import ensure_schema as _cea_ensure_schema
 from agent_crew.cea.validator import ValidationOutcome as _CeaOutcome
-from agent_crew import notice_policy, pool_signal
+from agent_crew import notice_policy, pool_signal, lineage_shadow
 from agent_crew.lineage_human_gate import (
     DESIGN_CORRECTIVE_V1, TEST_NOT_RUN_CODES, LineageHumanGateError, check_design_route,
     check_tier3_round, design_route_binding, model_escalation_refusal, task_failure_rca,
@@ -1817,9 +1817,11 @@ class TaskQueue:
         # 화해시킨다 — 더 높은 epoch가 승자, 같은 epoch인데 상태 불일치면 fail-closed(paused 유지).
         # restart-while-paused(기존 armed pause.json)가 새 코드에서 첫 요청부터 DB 게이트로 이어진다.
         self._reconcile_stop_on_boot()
+        lineage_shadow.recover(self.db_path)
 
     def _initialize_schema(self, conn: sqlite3.Connection) -> None:
         conn.execute(_DDL)
+        lineage_shadow.schema(conn)
         conn.execute(_DDL_GATES)
         conn.execute(_DDL_TASK_METADATA_MIGRATIONS)
         gate_columns = {row[1] for row in conn.execute("PRAGMA table_info(gates)")}
@@ -3895,6 +3897,7 @@ class TaskQueue:
         # No reachable root: use only a verified local parent, if any.
         return parent_priority if parent_priority is not None else task.priority
 
+    @lineage_shadow.watch
     def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
                              context: Optional[dict] = None,
                              _capacity_predecessor: str = "",
@@ -3931,6 +3934,7 @@ class TaskQueue:
         unbind is never overridden by an older copy (#1509).
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        lineage_shadow.bind_receipt(receipt)
         # #1249: also covers internal fix successors and direct receipt writes.
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
         enforce_agy_claude_role(role, context.get("agent_override"))
@@ -4248,10 +4252,14 @@ class TaskQueue:
                 mutate=mutate)
             if binding:
                 _index_design_binding(conn, task.task_id, admitted, binding)
+            lineage_shadow.admit(conn, task, lineage_shadow.attempt.get(), resolved_implement_head,
+                                 pr_states, owner_conflict)
             parked = not owner_conflict and self._park_gemini_if_held(
                 conn, task.task_id, task.task_type, context.get("agent_override"),
                 context=context)
             conn.commit()
+            if lineage_shadow.wire.get() is not None:
+                lineage_shadow.wire.get()["stored"] = True
         except sqlite3.IntegrityError as e:
             # #273: task_id is the primary key, so a duplicate insert raises
             # here. Report the existing row's status rather than letting the
@@ -4275,6 +4283,7 @@ class TaskQueue:
             raise TaskAlreadyExistsError(task.task_id, existing_status) from None
         finally:
             conn.close()
+            lineage_shadow.evidence(lineage_shadow.attempt.get(), pr_states)
         if missing_root_risk:
             logger.warning("implement root %s missing risk_tier and risk_declaration",
                            task.task_id)
@@ -5768,6 +5777,7 @@ class TaskQueue:
             conn.close()
         return notices
 
+    @lineage_shadow.watch
     def enqueue(self, task: TaskRequest, *, ingress: Optional[str] = None,
                 provenance: Optional["_CeaProvenance"] = None,
                 _successor_provenance: object | None = None,
@@ -7277,6 +7287,7 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
+            lineage = lineage_shadow.prepare(conn, self.db_path, task_id)
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT context FROM tasks WHERE task_id=?",
                                (task_id,)).fetchone()
@@ -7287,6 +7298,7 @@ class TaskQueue:
             conn.execute(
                 "UPDATE tasks SET status='needs_human', summary=?, context=? WHERE task_id=?",
                 (summary, json.dumps(merged), task_id))
+            lineage_shadow.store(conn, task_id, lineage, time.time())
             conn.execute("COMMIT")
             return True
         except Exception:
@@ -7882,6 +7894,7 @@ class TaskQueue:
             # #314 §3: result 저장·outbox 기록·pause 판단을 하나의 write-lock 트랜잭션으로 원자화한다.
             # 이렇게 해야 outbox의 state(pending=억제 / applied=라이브처리)가 결과 저장 시점의 STOP
             # 상태와 원자적으로 확정돼, 서버가 별도로 pause를 재확인하며 생기는 divergence가 사라진다.
+            lineage = lineage_shadow.prepare(conn, self.db_path, task_id, result=result)
             _receipt_id, _receipt, current = self._begin_result_write(conn, task_id)
             row = conn.execute(
                 "SELECT task_type, status, context, dispatch_attempt, result_posted_at "
@@ -8143,6 +8156,7 @@ class TaskQueue:
                                 posted=True, strict=(dispatcher_failed or result.status == "timed_out"
                                                      or bool(cascade_owner)),
                                 status=result.status, outcome=outcome, **end_fields)
+            lineage_shadow.store(conn, task_id, lineage, now)
             reviewed_for_refresh = None
             if task_type == "review" and result.status == "completed":
                 reviewed_for_refresh = self._record_review_quality_on(
@@ -9973,6 +9987,7 @@ class TaskQueue:
                 # Own the outer transaction before any nested savepoint/write.
                 # RELEASE must never publish a nonce/receipt ahead of the task,
                 # context and dispatched event that authorize provider handoff.
+                lineage = lineage_shadow.prepare(conn, self.db_path, task_id, "dispatch", agent, patch=context_patch)
                 conn.execute("BEGIN IMMEDIATE")
                 dispatch_row = conn.execute(
                     "SELECT status, task_type, context, receipt_id, dispatch_attempt "
@@ -10083,6 +10098,7 @@ class TaskQueue:
                         task_context.update(context_patch)
                         conn.execute("UPDATE tasks SET context = ? WHERE task_id = ?",
                                      (json.dumps(task_context), task_id))
+                    lineage_shadow.store(conn, task_id, lineage, at, "dispatch")
                     attempt = conn.execute(
                         "SELECT dispatch_attempt FROM tasks WHERE task_id = ?", (task_id,)
                     ).fetchone()[0]
@@ -11096,6 +11112,7 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
+            lineage = lineage_shadow.prepare(conn, self.db_path, task_id)
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, receipt_id, dispatch_pane_id, last_activity_at, "
@@ -11153,6 +11170,7 @@ class TaskQueue:
                         note=f"cancel({reason}): active attempt authorization revoked")
             self._record_end_on(conn, task_id, time.time(), "cancelled", posted=False,
                                 prior_status=status, reason=reason, strict=True)
+            lineage_shadow.store(conn, task_id, lineage, time.time())
             if release is not None:
                 revoked = _cea_store.current_receipt(conn, release[1]["receipt_id"])
                 if revoked is None or revoked.get("state") != "REVOKED":
@@ -13549,6 +13567,7 @@ class TaskQueue:
         in_progress (e.g. result arrived just before the watchdog tick)."""
         conn = self._connect()
         try:
+            lineage = lineage_shadow.prepare(conn, self.db_path, task_id)
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT task_type, status FROM tasks WHERE task_id = ?",
@@ -13574,6 +13593,7 @@ class TaskQueue:
             self._record_end_on(
                 conn, task_id, now, "force_failed", posted=False,
                 from_status=row["status"], reason=reason)
+            lineage_shadow.store(conn, task_id, lineage, now)
             conn.execute("COMMIT")
             return row["task_type"]
         except Exception:
@@ -13593,6 +13613,7 @@ class TaskQueue:
         """
         conn = self._connect()
         try:
+            lineage = lineage_shadow.prepare(conn, self.db_path, task_id)
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT task_type, status FROM tasks WHERE task_id = ?",
@@ -13610,6 +13631,7 @@ class TaskQueue:
                 conn, task_id, time.time(), "force_failed", posted=False,
                 from_status=row["status"],
                 reason=error_info.get("reason") if isinstance(error_info, dict) else None)
+            lineage_shadow.store(conn, task_id, lineage, time.time())
             conn.execute("COMMIT")
             return row["task_type"]
         except Exception:
