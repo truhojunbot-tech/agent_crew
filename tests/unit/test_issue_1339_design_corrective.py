@@ -85,7 +85,7 @@ def correction(name='corr', parent='review4', finding='c444', pr=OLD_PR):
     request = corrective(name, parent, finding, pr_number=pr,
                          rca={'evidence_ref': parent, 'triager_family': 'codex'},
                          model_escalation={'claude': 'claude-fable-5-1'})
-    request.context['technical_extra_round'].update(authorizer='alfred', task_id=name)
+    request.context['technical_extra_round'].update(authorizer='agent_crew', task_id=name)
     return request
 
 
@@ -135,13 +135,17 @@ def assert_no_admission(q, task_id):
             "WHERE r.task_id=? AND (r.state='QUEUED' OR n.nonce IS NOT NULL)", (task_id,)).fetchone()
 
 
-@pytest.mark.parametrize('authorizer', ['alfred', 'coordinator'])
-def test_missing_design_event_cannot_downgrade_to_legacy(design_queue, authorizer):
+@pytest.mark.parametrize('authorizer,reason', [
+    ('agent_crew', 'UNKNOWN_LINEAGE:cap_history'),
+    ('alfred', 'invalid_technical_extra_round:authorizer'),
+    ('coordinator', 'invalid_technical_extra_round:authorizer'),
+])
+def test_missing_design_event_cannot_downgrade_to_legacy(design_queue, authorizer, reason):
     q = design_queue
     event = remove_admission(q, 'third')
     request = correction()
     request.context['technical_extra_round']['authorizer'] = authorizer
-    denied(q, request, 'UNKNOWN_LINEAGE:cap_history')
+    denied(q, request, reason)
     assert_no_admission(q, 'corr')
     restore_admission(q, event)
     assert q.enqueue(correction('restored')) == 'restored'
@@ -344,12 +348,12 @@ def test_missing_history_allows_unmarked_claim(q):
 
 
 @pytest.mark.parametrize('field,value,reason', [
-    ('authorizer', 'coordinator', 'extra_rounds_exhausted'),
+    ('authorizer', 'coordinator', 'invalid_technical_extra_round:authorizer'),
     ('task_id', None, 'invalid_technical_extra_round:task_id'),
     ('task_id', 'other', 'invalid_technical_extra_round:task_id'),
     ('failure_rca', None, 'missing_failure_rca'),
 ])
-def test_named_alfred_grant_required(design_queue, field, value, reason):
+def test_named_coordinator_grant_required(design_queue, field, value, reason):
     request = correction()
     request.context['technical_extra_round'][field] = value
     denied(design_queue, request, reason)
@@ -391,7 +395,7 @@ def test_design_pr_can_differ_from_original_lineage_pr(q, tmp_path):
 def test_other_grant_kinds_stay_exhausted(design_queue):
     for request in (extra('plain', 'review4', 'c444'),
                     design('another', 'review4', comment=7671297930, finding='c444')):
-        request.context['technical_extra_round'].update(authorizer='alfred', task_id=request.task_id)
+        request.context['technical_extra_round'].update(authorizer='agent_crew', task_id=request.task_id)
         denied(design_queue, request, 'extra_rounds_exhausted')
 
 

@@ -306,6 +306,9 @@ def test_design_closes_original_lineage_but_replacement_gets_local_grants(q, tmp
     request.context['technical_extra_round']['failure_rca']['evidence_ref'] = parent
     if supersede and kind != 'design':
         assert q.enqueue(request) == request.task_id
+    elif kind == 'corrective':
+        # #1339 permits one correction after design only for a named task.
+        denied(q, request, 'invalid_technical_extra_round:task_id')
     else:
         denied(q, request, 'extra_rounds_exhausted')
 

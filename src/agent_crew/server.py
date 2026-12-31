@@ -320,6 +320,8 @@ COORDINATOR_NOTICE_CLASS: dict[str, str] = {
     "same_base_publication_blocked": "actionable",
     "merge_test_pass_missing": "actionable",
     "chatgpt_review_missing_pinned_pr_or_sha": "actionable",
+    _chatgpt_review.EVIDENCE_NOTICE: "actionable",
+    _chatgpt_review.NO_VERDICT_NOTICE: "actionable",
     "dispatcher_idle_timeout": "actionable",
     "dispatcher_timeout": "actionable",
     "cascade_enqueue_locked_review": "actionable",
@@ -521,9 +523,10 @@ def _coordinator_notice_once(queue: TaskQueue, task_id: str, kind: str,
         # Internal lease keys distinguish outcomes. The external kind is a
         # stable coordinator routing contract; keep reasons in the body.
         notice_kind = kind
-        if kind.startswith(_chatgpt_review.EDITED_REPLY_NOTICE + ":"):
-            # Each edited comment has its own lease, including on delivery retry.
-            notice_kind = _chatgpt_review.EDITED_REPLY_NOTICE
+        if kind.startswith((_chatgpt_review.EDITED_REPLY_NOTICE + ":",
+                            _chatgpt_review.EVIDENCE_NOTICE + ":")):
+            # Each comment has its own lease, including on delivery retry.
+            notice_kind = kind.partition(":")[0]
         elif kind.startswith(_notice_policy.MERGE_RECHECK_FAILED + ":"):
             notice_kind = _notice_policy.MERGE_RECHECK_FAILED
         elif config_notice:
@@ -2415,15 +2418,31 @@ def _write_dispatch_prompt_file(state_dir: str, task_id: str, data: bytes) -> st
     return path
 
 
-async def _wait_for_dispatch_activity(
-    proc, log_path: str, initial_offset: int, *, hard_timeout_s: float,
-    idle_timeout_s: float, on_progress, input_data: Optional[bytes] = None,
-) -> tuple[Optional[str], float]:
-    """Wait for a child while observing growth in its dedicated dispatch log.
+def _open_dispatch_log_handles(log_path: str):
+    """Open the child's append handle and a read handle on the same inode (#1524)."""
+    append_f = open(log_path, "ab")
+    try:
+        try:
+            return append_f, open(f"/proc/self/fd/{append_f.fileno()}", "rb")
+        except FileNotFoundError:
+            return append_f, open(log_path, "rb")
+    except Exception:
+        append_f.close()
+        raise
 
-    The caller wrote its task marker before ``initial_offset``. Only bytes
-    written by this child count as progress. Return the fired limit and the
-    age of the last output; a clean process exit returns no limit.
+
+async def _wait_for_dispatch_activity(
+    proc, log_handle, initial_offset: int, *, hard_timeout_s: float,
+    idle_timeout_s: float, on_progress, input_data: Optional[bytes] = None,
+    on_truncate=None,
+) -> tuple[Optional[str], float]:
+    """Wait for a child while observing growth on its dispatch log handle (#1524).
+
+    The caller wrote its task marker before ``initial_offset``. Progress is read
+    via ``os.fstat`` on the open file handle rather than the path; a size above
+    or below ``offset`` (in-place truncation) is progress and updates ``offset``.
+    Return the fired limit and the age of the last output; a clean exit returns
+    no limit.
     """
     started = last_output = time.monotonic()
     offset = initial_offset
@@ -2452,19 +2471,27 @@ async def _wait_for_dispatch_activity(
             with contextlib.suppress(BrokenPipeError, ConnectionResetError, RuntimeError):
                 await proc.stdin.wait_closed()
 
+    owned_handle = None
+    if isinstance(log_handle, (str, os.PathLike)):
+        with contextlib.suppress(OSError):
+            owned_handle = open(log_handle, "rb")
+        log_handle = owned_handle
     # Feed concurrently so backpressure cannot bypass the existing kill limits.
     input_task = (asyncio.create_task(feed_stdin())
                   if input_data is not None and getattr(proc, "stdin", None) is not None
                   else None)
     wait_task = asyncio.create_task(proc.wait())
     try:
+        fd = log_handle.fileno() if log_handle is not None else None
         while True:
             now = time.monotonic()
             try:
-                size = os.path.getsize(log_path)
+                size = os.fstat(fd).st_size if fd is not None else offset
             except OSError:
                 size = offset
-            if size > offset:
+            if size != offset:
+                if size < offset and on_truncate is not None:
+                    on_truncate(size)
                 offset = size
                 last_output = now
                 on_progress()
@@ -2483,6 +2510,9 @@ async def _wait_for_dispatch_activity(
                         idle_timeout_s - (now - last_output))
             await asyncio.wait({wait_task}, timeout=max(delay, 0.001))
     finally:
+        if owned_handle is not None:
+            with contextlib.suppress(OSError):
+                owned_handle.close()
         if input_task is not None:
             if not input_task.done():
                 input_task.cancel()
@@ -7575,6 +7605,7 @@ def create_app(
         _terminal = True
         _task_log_tail = ""
         _prompt_path = None
+        _task_log_f = None
         try:
             _oversized = _oversized_argv_element(cmd)
             if _oversized is not None:
@@ -7599,19 +7630,22 @@ def create_app(
                 )
                 return
             import datetime as _dt
-            with open(log_path, "a") as log_f:
+            _log_f, _task_log_f = _open_dispatch_log_handles(log_path)
+            with _log_f as log_f:
                 log_f.write(
-                    f"\n{'='*60}\n"
-                    f"TASK {task.task_id} | {role} | "
-                    f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
-                    f"{'='*60}\n"
+                    (
+                        f"\n{'='*60}\n"
+                        f"TASK {task.task_id} | {role} | "
+                        f"{_dt.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+                        f"{'='*60}\n"
+                    ).encode("utf-8")
                 )
-            # Captured after the marker so the transient-error scan below
-            # never reads into a prior task's leftover output (#200).
-            _task_log_start_offset = os.path.getsize(log_path)
-            # #236: window for correlating agy's own log with this task.
-            _task_started_wall = time.time()
-            with open(log_path, "ab") as log_f:
+                log_f.flush()
+                # Captured after the marker via fstat on the open read handle so
+                # the transient-error scan and progress wait follow this inode (#200, #1524).
+                _task_log_start_offset = os.fstat(_task_log_f.fileno()).st_size
+                # #236: window for correlating agy's own log with this task.
+                _task_started_wall = time.time()
                 # Override TELEGRAM_STATE_DIR to worktree's .telegram so the
                 # subagent doesn't inherit the crew server's state dir and steal
                 # the coordinator bot's Telegram connection.
@@ -7768,11 +7802,16 @@ def create_app(
                 await _claim_spawned_child(task.task_id, _slot, proc)
                 raise
             _idle_timeout_secs = _dispatch_idle_timeout()
+            def _on_log_truncate(new_size: int) -> None:
+                nonlocal _task_log_start_offset
+                if new_size < _task_log_start_offset:
+                    _task_log_start_offset = 0
             _timeout_reason, _last_output_age = await _wait_for_dispatch_activity(
-                proc, log_path, _task_log_start_offset,
+                proc, _task_log_f, _task_log_start_offset,
                 hard_timeout_s=timeout_secs, idle_timeout_s=_idle_timeout_secs,
                 on_progress=lambda: q().record_heartbeat(
                     task.task_id, source="output_progress"),
+                on_truncate=_on_log_truncate,
             )
             session_killed = []
             if _timeout_reason:
@@ -7800,7 +7839,7 @@ def create_app(
             _attempt_failed = (_exit_failed
                                or q().get_task_status(task.task_id) == "in_progress")
             _provider_failure = provider_failure_from_log(
-                log_path, since_offset=_task_log_start_offset, agent=agent,
+                _task_log_f, since_offset=_task_log_start_offset, agent=agent,
                 failed_at=_provider_failed_at) if _attempt_failed else None
             if _provider_failure:
                 # A clean exit failed only for want of a result, and one may
@@ -7820,9 +7859,10 @@ def create_app(
             # doesn't mean anything went wrong, just that nothing reliable
             # was observed on stdout for this provider.
             try:
-                with open(log_path, "r", errors="replace") as _lf:
-                    _lf.seek(_task_log_start_offset)
-                    _task_log_tail = _lf.read()
+                _task_log_f.seek(
+                    0 if os.fstat(_task_log_f.fileno()).st_size < _task_log_start_offset
+                    else _task_log_start_offset)
+                _task_log_tail = _task_log_f.read().decode("utf-8", errors="replace")
                 if agent == "claude":
                     _discovered_session_id = extract_claude_session_id(_task_log_tail)
                     if _discovered_session_id and _discovered_session_id != _ctx_info.get("provider_session_id"):
@@ -8033,6 +8073,9 @@ def create_app(
             logger.exception(f"dispatcher: error task={task.task_id}")
             _fail_if_active(task.task_id, "dispatcher_exception")
         finally:
+            if _task_log_f is not None:
+                with contextlib.suppress(OSError):
+                    _task_log_f.close()
             if _prompt_path:
                 with contextlib.suppress(OSError):
                     os.unlink(_prompt_path)
@@ -9623,41 +9666,56 @@ def create_app(
             return defer()
         from agent_crew.conformance_gate import (ConformancePersistenceFailure,
                                                  _conformance_gate_allows_merge,
+                                                 _review_design_conformance_allows_merge,
+                                                 resolve_merge_lineage,
                                                  test_pass_for_head)
 
         progress["stage"] = "lineage"
-        review_task = mq.get_eligible_task(review_task_id)
-        tasks_by_id = _ancestor_tasks_by_id(mq, review_task, eligible_only=True)
-        implement_task = (tasks_by_id.get(_lineage_root_task_id(tasks_by_id, review_task))
-                          if review_task else None)
-        # A nonempty predecessor at the stopping point means a missing,
-        # quarantined or cyclic edge, even if the last visible task is a fix.
-        if (not implement_task or implement_task.task_type != "implement"
-                or implement_task.context.get("prev_task_id")):
-            reason = f"conformance gate lineage unresolved for review {review_task_id}"
+        lineage = resolve_merge_lineage(mq, review_task_id, int(pr_number), head_sha)
+        if lineage.error or lineage.kind not in ("implement", "review"):
+            reason = lineage.error or f"conformance gate lineage unresolved for review {review_task_id}"
             fail(reason)
             logger.warning("_auto_merge_pr: PR #%s %s", pr_number, reason)
             return
-        progress["implement_task_id"] = implement_task.task_id
+        is_review_rooted = lineage.kind == "review"
+        implement_task = None if is_review_rooted else lineage.root_task
+        gate_task = lineage.review_task if is_review_rooted else lineage.root_task
+        if implement_task is not None:
+            progress["implement_task_id"] = implement_task.task_id
         progress["stage"] = "conformance_gate"
-        implement_ctx = (implement_task.context
-                         if isinstance(implement_task.context, dict) else {})
-        decision = _conformance_gate_allows_merge(
-            q(), implement_task.task_id, project=_server_identity()["project"],
-            pr_number=int(pr_number),
-            title=implement_task.description.splitlines()[0][:72],
-            task_desc=implement_task.description, issue=implement_ctx.get("issue"),
-            receipt_dir=os.path.join(os.path.dirname(os.path.abspath(db_path)),
-                                     "conformance_receipts"), repo=_merge_repo)
-        if isinstance(decision, ConformancePersistenceFailure):
-            # The leased crash handler needs the original SQLITE_BUSY/LOCKED.
-            raise decision.error
-        if not decision:
-            gate_record = mq.get_task_context(implement_task.task_id).get("conformance_gate", {})
-            reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
-            fail(reason)
-            logger.warning("_auto_merge_pr: %s", reason)
-            return
+        if is_review_rooted:
+            decision = _review_design_conformance_allows_merge(
+                q(), lineage, pr_number=int(pr_number), head_sha=head_sha)
+            if isinstance(decision, ConformancePersistenceFailure):
+                raise decision.error
+            if not decision:
+                gate_record = mq.get_task_context(gate_task.task_id).get("conformance_gate", {})
+                reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
+                fail(reason)
+                logger.warning("_auto_merge_pr: %s", reason)
+                return
+            if mq.get_task_context(gate_task.task_id).get("conformance") == "external_pr_no_implement":
+                logger.info("_auto_merge_pr: PR #%s conformance: external_pr_no_implement (review %s)",
+                            pr_number, gate_task.task_id)
+        else:
+            implement_ctx = (implement_task.context
+                             if isinstance(implement_task.context, dict) else {})
+            decision = _conformance_gate_allows_merge(
+                q(), implement_task.task_id, project=_server_identity()["project"],
+                pr_number=int(pr_number),
+                title=implement_task.description.splitlines()[0][:72],
+                task_desc=implement_task.description, issue=implement_ctx.get("issue"),
+                receipt_dir=os.path.join(os.path.dirname(os.path.abspath(db_path)),
+                                         "conformance_receipts"), repo=_merge_repo)
+            if isinstance(decision, ConformancePersistenceFailure):
+                # The leased crash handler needs the original SQLITE_BUSY/LOCKED.
+                raise decision.error
+            if not decision:
+                gate_record = mq.get_task_context(implement_task.task_id).get("conformance_gate", {})
+                reason = gate_record.get("error") or f"conformance gate BLOCK on PR #{pr_number}"
+                fail(reason)
+                logger.warning("_auto_merge_pr: %s", reason)
+                return
         # The HTTP cascade is allowed to run for every admitted task. Its
         # test result alone is not authority to merge: crew run and external
         # coordinators also submit test results and own their own merge policy.
@@ -9675,34 +9733,25 @@ def create_app(
             destination = receipt_destination(_merge_repo, int(pr_number))
             head_only = receipt_destination_head_only(destination)
             if destination["reason"] and not head_only:
-                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id,
                                      {"receipt_destination": destination})
                 fail(destination["reason"])
                 return
             if head_only:
                 # Proven outside-scope destination: pre-receipt path.
-                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id,
                                      {"receipt_destination": destination})
                 logger.info("_auto_merge_pr: PR #%s receipt path not used: %s",
                             pr_number, destination["reason"])
         if not head_only:
             try:
-                receipt_state = {}
-                if state_path:
-                    with open(state_path) as stream:
-                        receipt_state = json.load(stream)
-                base_branch = _script_tester.pr_base_branch(int(pr_number), _merge_repo)
-                if not base_branch:
-                    raise ValueError("base branch unavailable")
-                base_sha, current_head = _script_tester.resolve_refs(
-                    _any_worktree_path(), base_branch=base_branch, pr_number=int(pr_number))
-                if current_head != head:
-                    fail("head_changed")
-                    return
-                expected = _script_tester.expected_receipt(
-                    _any_worktree_path(), base_sha, head, receipt_state,
-                    os.path.join(os.path.dirname(db_path), "script_test_cache"),
-                    int(pr_number), _server_identity()["project"])
+                expected = _script_tester.expected_merge_receipt(
+                    repo=_any_worktree_path(), repo_slug=_merge_repo, pr_number=int(pr_number),
+                    head_sha=head, project=_server_identity()["project"], db_path=db_path,
+                    state_path=state_path)
+            except _script_tester.ReceiptHeadChanged:
+                fail("head_changed")
+                return
             except Exception:
                 logger.exception("suite receipt inputs unavailable")
                 fail("receipt_inputs_unavailable")
@@ -9716,14 +9765,18 @@ def create_app(
             if expected is not None:
                 from agent_crew.github import defer_receipt_publication
                 invalidation = defer_receipt_publication(_merge_repo, int(pr_number), expected)
-                retry_on_sqlite_lock(q().patch_context, implement_task.task_id,
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id,
                                      {"receipt_status_invalidation": invalidation})
             fail(reason, has_notice=True)
-            retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
-                                 {"merge_test_gate": {"error": reason,
-                                                       "pr_number": int(pr_number),
-                                                       "head_sha": head}})
-            coordinator_notice_once(mq, implement_task.task_id,
+            gate_extra = {"merge_test_gate": {"error": reason,
+                                              "pr_number": int(pr_number),
+                                              "head_sha": head}}
+            if implement_task is not None:
+                retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id, reason,
+                                     gate_extra)
+            else:
+                retry_on_sqlite_lock(q().patch_context, gate_task.task_id, gate_extra)
+            coordinator_notice_once(mq, gate_task.task_id,
                                     "merge_test_pass_missing", reason,
                                     coordinator_notify_fn)
             logger.warning("_auto_merge_pr: PR #%s has no test PASS for head %s",
@@ -9736,11 +9789,14 @@ def create_app(
                 from agent_crew.github import defer_receipt_publication
                 defer_receipt_publication(_merge_repo, int(pr_number), expected)
                 fail(boundary["reason"], has_notice=True)
-                retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
-                                     boundary["reason"],
-                                     {"merge_test_gate": {"error": boundary["reason"],
-                                                          "pr_number": int(pr_number), **boundary}})
-                coordinator_notice_once(mq, implement_task.task_id,
+                boundary_extra = {"merge_test_gate": {"error": boundary["reason"],
+                                                      "pr_number": int(pr_number), **boundary}}
+                if implement_task is not None:
+                    retry_on_sqlite_lock(q().mark_needs_human, implement_task.task_id,
+                                         boundary["reason"], boundary_extra)
+                else:
+                    retry_on_sqlite_lock(q().patch_context, gate_task.task_id, boundary_extra)
+                coordinator_notice_once(mq, gate_task.task_id,
                                         "same_base_publication_blocked", boundary["reason"],
                                         coordinator_notify_fn)
                 return
@@ -9784,9 +9840,9 @@ def create_app(
         if hold:
             retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped",
                                  last_error=f"head={head} {hold}")
-            if implement_task is not None:
+            if gate_task is not None:
                 coordinator_notice_once(
-                    mq, implement_task.task_id, "merge_left_to_coordinator",
+                    mq, gate_task.task_id, "merge_left_to_coordinator",
                     f"pr_number={pr_number} head={head} reason_code={hold} "
                     f"label={COORDINATOR_HOLD_LABEL}", coordinator_notify_fn)
             logger.warning("_auto_merge_pr: PR #%s %s — merge left to coordinator",

@@ -1002,7 +1002,17 @@ class SQLiteMemoryStorage:
                 db.execute("ALTER TABLE adr001_memory ADD COLUMN incarnation TEXT NULL")
             self._revision_columns = {"superseded_by", "invalidated_at"} <= {
                 row[1] for row in db.execute("PRAGMA table_info(adr001_memory)")}
+            if self._revision_columns:
+                self._ensure_project_layer_index(db)
             db.commit()
+
+    @staticmethod
+    def _ensure_project_layer_index(db: sqlite3.Connection) -> None:
+        db.execute("CREATE INDEX IF NOT EXISTS idx_adr001_project_layer_created "
+                   "ON adr001_memory(COALESCE(json_extract(scope,'$.project'),''), "
+                   "layer, created DESC, key, scope) "
+                   "WHERE superseded_by IS NULL AND invalidated_at IS NULL "
+                   "AND (key<'checkpoint:' OR key>='checkpoint;')")
 
     @classmethod
     def existing(cls, path: str, *, busy_timeout_seconds: float = 5.0) -> "SQLiteMemoryStorage":
