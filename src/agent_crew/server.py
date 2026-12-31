@@ -8233,13 +8233,32 @@ def create_app(
 
             task.add_done_callback(_report_refresh)
 
-        async def _recheck_merge_ci(number: int, repo: str, review_id: str) -> None:
+        def _check_merge_handoff(op: dict) -> None:
+            from agent_crew.github import pr_state
             try:
+                state = pr_state(op["pr_number"], repo=op["merge_repo"])
+            except Exception:
+                logger.exception("cannot read PR #%s for merge reminder", op["pr_number"])
+                state = "unknown"
+            notice = q().finish_merge_handoff(op, state)
+            if notice:
+                coordinator_notice_once(q(), *notice, coordinator_notify_fn)
+
+        async def _recheck_merge(op: dict) -> None:
+            number = op["pr_number"]
+            try:
+                if op["state"] == "skipped":
+                    await asyncio.to_thread(_check_merge_handoff, op)
+                    return
+                review = await asyncio.to_thread(q().latest_completed_review_for_pr, number)
+                if not review:
+                    return
+                repo = (review.context or {}).get("repo") or ""
                 await asyncio.to_thread(_auto_merge_pr, number, repo=repo,
                                         repo_cwd=_any_worktree_path(),
-                                        review_task_id=review_id)
+                                        review_task_id=review.task_id)
             except Exception:
-                logger.exception("CI merge recheck failed for PR #%s — continuing dispatch", number)
+                logger.exception("merge recheck failed for PR #%s — continuing dispatch", number)
             finally:
                 ci_rechecks.discard(number)
 
@@ -8314,17 +8333,12 @@ def create_app(
                         for op in await asyncio.to_thread(q().pending_ci_merge_ops):
                             number = op.get("pr_number")
                             detail = op.get("last_error") or ""
-                            checked = re.search(r" checked=([0-9.]+)", detail)
+                            checked = op["state"] == "reserved" and re.search(r" checked=([0-9.]+)", detail)
                             if (not number or number in ci_rechecks or
                                     (checked and time.time() - float(checked.group(1)) < 10)):
                                 continue
-                            review = await asyncio.to_thread(
-                                q().latest_completed_review_for_pr, int(number))
-                            if not review:
-                                continue
-                            repo = (review.context or {}).get("repo") or ""
                             ci_rechecks.add(int(number))
-                            asyncio.create_task(_recheck_merge_ci(int(number), repo, review.task_id))
+                            asyncio.create_task(_recheck_merge(op))
                     except Exception:
                         logger.exception("CI merge recheck scan failed — continuing dispatch")
                     if time.monotonic() >= merge_replay_after:
@@ -9813,7 +9827,12 @@ def create_app(
         progress["outcome"] = "published"
         progress["stage"] = "after_publish"
         if leave_to_coordinator:
-            retry_on_sqlite_lock(q().external_op_mark, op_key, "skipped")
+            # Replaying the same publication must neither postpone nor rearm its reminder.
+            marker = f"head={head} auto_merge_disabled "
+            if not (resv["state"] == "skipped" and resv.get("merge_repo") == _merge_repo
+                    and (resv.get("last_error") or "").startswith(marker)):
+                mq.external_op_mark(op_key, "skipped", merge_repo=_merge_repo,
+                                    last_error=f"{marker}since={time.time()} review={approved_review_id}")
             logger.info("_auto_merge_pr: PR #%s merge left to coordinator", pr_number)
             return
         ci_state, ci_detail = head_checks_state(_merge_repo, head)
