@@ -21,8 +21,7 @@ CHECKER = Path("/home/truhojun/alfred/tools/contract_registry.py")
 REGISTRY = Path("/home/truhojun/alfred/governance/capability_registry.json")
 
 
-@pytest.fixture
-def real_gate(tmp_path, monkeypatch):
+def _setup_real_gate(tmp_path, monkeypatch):
     if not CHECKER.exists() or not REGISTRY.exists():
         pytest.skip("Alfred checker or registry unavailable")
     registry = tmp_path / "registry.json"
@@ -34,9 +33,15 @@ def real_gate(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_CREW_CAPABILITY_REGISTRY", raising=False)
     monkeypatch.delenv("AGENT_CREW_CEA_REGISTRY_PATH", raising=False)
     monkeypatch.delenv("AGENT_CREW_CEA_CAPABILITY_REGISTRY", raising=False)
+    monkeypatch.setattr(wiring, "DEFAULT_REGISTRY_PATH", str(registry))
     monkeypatch.setattr(github, "post_pr_comment", lambda *a, **k: True)
     monkeypatch.setattr(github, "pr_head_sha", lambda *a, **k: "a" * 40)
     return wrapper
+
+
+@pytest.fixture
+def real_gate(tmp_path, monkeypatch):
+    return _setup_real_gate(tmp_path, monkeypatch)
 
 
 def _gate(tmp_path, monkeypatch, *, context=None, text="add widget", diff="",
