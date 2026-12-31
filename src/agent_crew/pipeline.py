@@ -3519,6 +3519,22 @@ def auto_enqueue_test(
         existing_test = queue.get_task(test_id)
         if existing_test:
             return test_id
+        # #1329: the one place that decides whether this review gets a row.
+        from agent_crew import post_review, testing_policy, union_tests
+        head = union_tests._head(review_ctx).lower()
+        pr = normalize_pr_number(pr_number)
+        project = _successor_project(queue, review_task, server_project)
+        if pr and testing_policy.post_review_test(project) == "batch":
+            queue.record_post_review_outcome(
+                review_task_id, post_review.AWAITING, pr=pr, head=head, repo=_test_repo)
+            return None
+        union_id = union_tests.covering(
+            queue, project=project, repo=_test_repo, pr=pr, sha=head)
+        if union_id:
+            queue.record_post_review_outcome(
+                review_task_id, post_review.COVERED, pr=pr, head=head, repo=_test_repo,
+                union_task_id=union_id)
+            return None
         tester_agent = tester_agent or baseline_agent_for_role("tester")
         test_context: dict = {"prev_task_id": review_task_id}
         inherited_tier = review_ctx.get("risk_tier")

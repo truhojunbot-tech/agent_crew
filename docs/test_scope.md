@@ -45,6 +45,19 @@ Resolution order, most authoritative first:
 - **`full_suite`** — set `true` for a project whose CI does *not* cover the
   suite, or where the tester's run is the only one.
 
+### `post_review_test` — operator file only (#1329)
+
+`"post_review_test": "batch"` in `~/.agent_crew/<project>/test_scope.json` stops
+the automatic test row after an approved review, for projects that test a whole
+batch before landing. The review gets an `awaiting_batch` event instead. That
+event never means tested. PRs still open at that head after 24 h are listed in
+one notice. Rows already pending are listed once and not cancelled; a test row
+enqueued by hand is admitted as always.
+
+The default is `"row"`. The key is ignored in the repo's own file, and a missing,
+unreadable or invalid value means `"row"`. It is not part of the scope: it never
+changes which tests run.
+
 A malformed file is logged and ignored rather than fatal — a tester that cannot
 start is worse than one running slightly the wrong commands — but the warning
 names the file, so an override that is not in effect does not look like one

@@ -139,6 +139,29 @@ def load_scope(worktree: str = "", project: str = "", *, base: str | None = None
     return dict(DEFAULT_SCOPE)
 
 
+def post_review_test(project: str, *, base: str | None = None) -> str:
+    """``"batch"`` if the operator turned automatic post-review test rows off (#1329).
+
+    Read from ``<base>/<project>/test_scope.json`` only: a repo must not be
+    able to switch its own tests off. It is not part of the scope, so a bad
+    value here never changes which tests run. Anything but ``"batch"`` is
+    ``"row"``: a row per approved review.
+    """
+    if not project:
+        return "row"
+    path = os.path.join(base or _base(), project, STATE_SCOPE_FILE)
+    try:
+        raw = _read(path)
+    except ValueError:
+        logger.warning("post_review_test: %s is unreadable; using 'row'", path)
+        return "row"
+    value = raw.get("post_review_test", "row") if isinstance(raw, dict) else "row"
+    if value not in ("row", "batch"):
+        logger.warning("post_review_test: invalid value %r in %s; using 'row'", value, path)
+        return "row"
+    return value
+
+
 def effective_scope(scope: dict) -> str:
     """``"targeted"`` or ``"full_suite"`` — the treatment actually applied.
 

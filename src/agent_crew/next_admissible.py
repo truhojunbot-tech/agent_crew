@@ -19,7 +19,8 @@ import json
 from typing import Callable, Optional
 
 from agent_crew.lineage_human_gate import (
-    LineageHumanGateError, design_only_root, durable_cap_refusals, lineage_authorizers, released_admissions,
+    LineageAuthorityError, LineageHumanGateError, design_only_root, durable_cap_refusals,
+    lineage_authorizers, released_admissions,
 )
 
 LADDER_AUTHORITY_REF = "truhojunbot-tech/alfred#405 c8094649816"
@@ -130,15 +131,15 @@ def _refused_unused(conn, rows: _Rows, root):
 
 
 def _rung_patch(project, rung, state, review_id):
-    grant = {}
+    try:
+        signer, = lineage_authorizers(project)
+    except LineageAuthorityError as exc:
+        # A blocked rung is diagnostic only. Never dry-run an unsigned repost.
+        return {"rung": rung, "reason": str(exc)}
+    grant = {"grant_kind": "technical_extra_round", "authorizer": signer}
     patch = {"context.prev_task_id": review_id}
-    if rung == "technical_extra_round":
-        grant["grant_kind"] = "technical_extra_round"
-        authorizers = sorted(lineage_authorizers(project) - {"alfred"}) or ["alfred"]
-        grant["authorizer"] = authorizers[0]
-    elif rung == "design_round":
-        grant.update(grant_kind="technical_extra_round",
-                     design_reconciliation=state["designs"] + 1, authorizer="alfred")
+    if rung == "design_round":
+        grant["design_reconciliation"] = state["designs"] + 1
         patch["context.capability_id"] = "lineage_design_round"
     for key, value in grant.items():
         patch[f"context.technical_extra_round.{key}"] = value
@@ -226,8 +227,10 @@ def next_admissible_for_refusal(conn, *, project, reason, task_id, context,
         # (replacement allowances, voided admissions). Design rounds need a
         # signed decision the read-only path does not verify; corrective
         # rounds need a judged model. Neither is proposed.
-        return _repost(_rung_patch(project, "technical_extra_round", state, prev),
-                       context=context, dry_run=dry_run, rung="technical_extra_round")
+        patch = _rung_patch(project, "technical_extra_round", state, prev)
+        if "reason" in patch:
+            return patch
+        return _repost(patch, context=context, dry_run=dry_run, rung="technical_extra_round")
     return None
 
 

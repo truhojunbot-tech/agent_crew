@@ -165,7 +165,7 @@ def test_http_admission_rejects_client_spoofed_admission_head_sha(q):
 
 
 def named(**context):
-    grant = dict(GRANT, authorizer="alfred", replaces_task_id="xr1")
+    grant = dict(GRANT, authorizer="agent_crew", replaces_task_id="xr1")
     return task("rep", prev_task_id="review", technical_extra_round=grant,
                 capability_id="lineage_design_round", replaces_task_id="xr1", **context)
 
@@ -185,7 +185,7 @@ def failed_child(q, monkeypatch, dispatched=True):
                                   "unknown_pr", "conflict", "incoming_conflict"])
 def test_identity(q, monkeypatch, tmp_path, dispatched, case):
     failed_child(q, monkeypatch, dispatched)
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     pr = 2222 if case in ("other_pr", "moved") else 1090
     if case == "moved":
         monkeypatch.setattr(TaskQueue, "_resolve_review_head",
@@ -215,7 +215,7 @@ def test_wrong_signed_binding(q, monkeypatch, tmp_path, index):
     failed_child(q, monkeypatch)
     binding = list(BINDING)
     binding[index] = "other"
-    queue = signed_queue(q, tmp_path, binding=binding, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=binding)
     with pytest.raises(gate.LineageHumanGateError, match="design_authority"):
         queue.enqueue(named())
 
@@ -229,7 +229,7 @@ def test_wrong_principal(q, monkeypatch, tmp_path):
 
 def test_malformed_context_blocks_replacement_without_spending_grant(q, tmp_path, monkeypatch):
     failed_child(q, monkeypatch)
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     with q._connect() as conn:
         conn.execute(
             "INSERT INTO tasks (task_id, task_type, description, context, status, created_at, "
@@ -250,7 +250,7 @@ def test_malformed_context_blocks_replacement_without_spending_grant(q, tmp_path
 
 def test_signed_once(q, tmp_path, monkeypatch):
     failed_child(q, monkeypatch)
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
 
     # Race the grant after all four queues have committed their receipts.
     # Otherwise setup writes can exhaust the admission snapshot retries.
@@ -286,7 +286,7 @@ def test_http_authority(q, monkeypatch, tmp_path, verified):
                      "WHERE task_id='xr1'")
     providers = {}
     if verified:
-        providers = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])._cea_providers
+        providers = signed_queue(q, tmp_path, binding=BINDING)._cea_providers
     monkeypatch.setattr(wiring, "install_from_env", lambda **kw: wiring.Wiring(providers=providers))
     with TestClient(create_app(str(q.db_path), project="agent_crew")) as client:
         def post(req):
@@ -309,7 +309,7 @@ def test_http_authority(q, monkeypatch, tmp_path, verified):
 
 def test_named_moved_head(q, monkeypatch, tmp_path):
     failed_child(q, monkeypatch)
-    queue = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    queue = signed_queue(q, tmp_path, binding=BINDING)
     monkeypatch.setattr(TaskQueue, "_resolve_review_head", lambda *a: HEAD_B)
     with pytest.raises(gate.LineageHumanGateError, match="unknown_or_moved_pr_head"):
         queue.enqueue(named())
@@ -317,7 +317,7 @@ def test_named_moved_head(q, monkeypatch, tmp_path):
 
 def test_wrong_target(q, monkeypatch, tmp_path):
     failed_child(q, monkeypatch)
-    signed = signed_queue(q, tmp_path, binding=BINDING, principals=["alfred"])
+    signed = signed_queue(q, tmp_path, binding=BINDING)
     queue = TaskQueue(q.db_path, cea_providers=signed._cea_providers)
     req = named()
     req.context["technical_extra_round"]["replaces_task_id"] = "other"

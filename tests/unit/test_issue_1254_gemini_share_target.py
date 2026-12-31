@@ -378,7 +378,13 @@ def test_distinct_window_neon_high_hydrogen_low_holds_every_gate(tmp_path, monke
         resp = _post_task(client, "alpha_engine", "impl-hydro-low", ctx)
         assert resp.status_code == 201, resp.text
         assert queue.get_task_status("impl-hydro-low") == "waiting_pool"
-        event = queue.get_exec_state("impl-hydro-low")["events"][-1]
+        parked_events = [
+            e
+            for e in queue.get_exec_state("impl-hydro-low")["events"]
+            if e["event"] == "pool_hold_parked"
+        ]
+        assert parked_events
+        event = parked_events[-1]
         assert event["code"] == pool_signal.GEMINI_HOLD
         assert HYDROGEN in event["reason"]
         assert app.state.apply_pool_signal()["resumed"] == []
