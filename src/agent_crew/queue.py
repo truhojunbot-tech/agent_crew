@@ -3934,6 +3934,7 @@ class TaskQueue:
         unbind is never overridden by an older copy (#1509).
         """
         context = dict(self._enqueue_context(task) if context is None else context)
+        lineage_shadow.bind_receipt(receipt)
         # #1249: also covers internal fix successors and direct receipt writes.
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
         enforce_agy_claude_role(role, context.get("agent_override"))

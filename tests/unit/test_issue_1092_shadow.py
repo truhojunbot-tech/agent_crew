@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_crew import lineage_reader as reader
 from agent_crew import lineage_shadow as shadow
 from agent_crew.lineage_human_gate import LineageSiblingActiveError
 from agent_crew.protocol import TaskResult
@@ -191,7 +192,7 @@ def test_two_projects(pending):
 
 
 def test_legacy_branch_ownership(tmp_path):
-    git = shadow.Git(tmp_path)
+    git = reader.Git(tmp_path)
     r = record("old", 3, status="failed", result_commit=None)
     at = int(r["created_at"])
     r["status_changed_at"] = at + 5
@@ -256,7 +257,7 @@ def test_git_and_report(pending, tmp_path, monkeypatch, capsys):
     )
     head = git("rev-parse", "HEAD")
     git("update-ref", "refs/remotes/origin/agent/1081cr-test", head)
-    assert shadow.Git(repo).design_only(head, base) is True
+    assert reader.Git(repo).design_only(head, base) is True
     pending.cancel("git")
     _, start, end, _ = facts(pending, "git")
     assert start["head"] == base and end["head"] == head
@@ -320,15 +321,158 @@ def test_http_shadow_after_send(client, tmp_path, monkeypatch):
         release.set()
 
 
-def test_automatic_receipt(pending):
+@pytest.mark.parametrize(
+    "route,pane,automatic,coordinator",
+    [
+        pytest.param("cascade.integration", None, True, False, id="integration"),
+        pytest.param("cascade.fallback", None, True, False, id="fallback"),
+        pytest.param("cascade.fix", None, True, False, id="fix"),
+        pytest.param("cascade.review", None, True, False, id="review"),
+        pytest.param("cascade.test", None, True, False, id="test"),
+        pytest.param("explicit", None, True, False, id="explicit"),
+        pytest.param("receipt", None, True, False, id="receipt"),
+        pytest.param("refused", None, True, False, id="refused"),
+        pytest.param("stale", None, True, False, id="stored-history"),
+        pytest.param("http.tasks", "project:0.1", False, False, id="27-worker"),
+        pytest.param("http.tasks", "alfred:0.0", False, False, id="27-other"),
+        pytest.param("http.tasks", "", False, False, id="27-no-pane"),
+        pytest.param("http.tasks", "project:0.0", False, True, id="29-parent"),
+        pytest.param("http.tasks", None, False, None, id="ss-failure"),
+        pytest.param("http.tasks", "missing-map", False, None, id="map-failure"),
+        pytest.param("retry.failed_task", None, False, None, id="retry"),
+        pytest.param("saved", None, False, None, id="saved-refusal"),
+    ],
+)
+def test_caller_evidence(
+    pending, tmp_path, monkeypatch, route, pane, automatic, coordinator
+):
+    """One server origin must yield the same evidence in admission, history and the rule."""
+    from agent_crew.cea.intent import CallerProvenance
     from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE
 
-    pending.enqueue(
-        task("automatic", fix_round=1),
-        ingress="cascade.fix",
-        _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+    inventory = tmp_path / "bot_inventory.json"
+    bots = json.loads(inventory.read_text())
+    bots["bots"][0]["session"] = "project"
+    bots["bots"][-1]["session"] = "alfred"
+    inventory.write_text(json.dumps(bots))
+    if pane == "missing-map":
+        (tmp_path / "project_coordinators.json").unlink()
+    original = subprocess.check_output
+    read_text = Path.read_text
+
+    def observe(command, **kwargs):
+        if command[0] == "ss":
+            if pane is None:
+                raise OSError("unavailable")
+            return b"pid=4321"
+        if command[0] == "tmux":
+            return f"4320 {pane}\n" if pane else ""
+        return original(command, **kwargs)
+
+    def ancestry(path, *args, **kwargs):
+        if str(path) == "/proc/4321/stat":
+            return "4321 (script) S 4320"
+        if str(path) == "/proc/4320/stat":
+            return "4320 (shell) S 1"
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", observe)
+    monkeypatch.setattr(Path, "read_text", ancestry)
+    item = task(
+        "origin",
+        fix_round=1,
+        authorizer="agent_crew",
+        coordinator=True,
+        failure_rca={"observed": "broken", "root_cause": "cause"},
     )
-    assert facts(pending, "automatic")[0]["automatic"] is True
+    q = pending
+    h = history(tmp_path)
+    for i in range(3):
+        h.add(record(f"prior-{i}", 2 * i, pr=1090))
+    at = record("now", 10)["created_at"]
+    if route == "saved":
+        from dataclasses import asdict
+
+        from scripts.replay_lineage_rule import saved_request
+
+        payload = dict(
+            asdict(item), old="admitted", automatic=True, proof={"coordinator": True}
+        )
+        saved = saved_request({"command": json.dumps(payload)})
+        answer = h.ask(dict(saved, created_at=at), stored=False)
+        assert (
+            answer.code == "not_authorized"
+            and answer.missing == "origin: coordinator proof"
+        )
+        return
+    if route == "http.tasks":
+        pid = shadow.peer(
+            {"client": ("127.0.0.1", 1234), "server": ("127.0.0.1", 8105)}
+        )
+        token = shadow.wire.set({"pid": pid})
+        try:
+            q.enqueue(item, ingress=route)
+        finally:
+            shadow.wire.reset(token)
+    elif route == "explicit":
+        q.enqueue(item, provenance=CallerProvenance.CASCADE)
+    elif route == "receipt":
+        auth = q.authorize_task(item, provenance=CallerProvenance.CASCADE)
+        q.enqueue_with_receipt(item, auth.receipt)
+    elif route == "refused":
+        q.enqueue(task("other"))
+        with pytest.raises(LineageSiblingActiveError):
+            q.enqueue(
+                item,
+                ingress="cascade.integration",
+                _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+            )
+    else:
+        ingress = "cascade.integration" if route == "stale" else route
+        if ingress == "retry.failed_task":
+            item.context["retry_of"] = "prior"
+        q.enqueue(
+            item,
+            ingress=ingress,
+            _successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+        )
+
+    path = Path(q.db_path)
+    if route == "refused":
+        (spool,) = path.parent.glob(path.name + ".lineage-*")
+        data = json.loads(spool.read_text())
+    else:
+        data = facts(q, "origin")[0]
+        with sqlite3.connect(path) as db:
+            (replay,) = reader.read_rows(db, time.time() + 1, ["origin"])
+            assert replay["automatic"] is automatic
+            if route == "stale":
+                db.execute(
+                    "UPDATE lineage_facts SET admission=json_set(admission,'$.automatic',json('false'))"
+                )
+                db.commit()
+            later = dict(data, created_at=time.time() + 1, task_id="later")
+            rows, _ = shadow.relevant(path, db, later)
+            assert rows[0]["automatic"] is automatic
+    assert data["automatic"] is automatic
+    proof = data["proof"]
+    assert proof["coordinator"] is coordinator
+    assert proof["poster"] == (
+        "crew" if automatic else pane if pane and coordinator is not None else "unknown"
+    )
+    if route != "refused":
+        assert ("coordinator" in data["missing"]) == (coordinator is None)
+
+    answer = h.ask(dict(data, created_at=at), stored=route != "refused")
+    if automatic:
+        assert answer.code == "round_needs:coordinator"
+    elif coordinator:
+        assert answer.step == 3
+    else:
+        assert answer.code == "not_authorized"
+    assert answer.missing == (
+        "origin: coordinator proof" if coordinator is None else ""
+    )
 
 
 def test_review_as_of(pending):
@@ -400,7 +544,7 @@ def test_legacy_saved_once(pending, monkeypatch):
     )
     assert shadow.backfill(path, "agent_crew") == (0, 0)
     with sqlite3.connect(path) as db:
-        (row,) = shadow.read_rows(db, time.time(), ["old"])
+        (row,) = reader.read_rows(db, time.time(), ["old"])
     assert row["result_commit"] == row["derived"] == "a" * 40
 
 
@@ -480,7 +624,7 @@ def test_explicit_existing_branch_start(tmp_path, monkeypatch):
             return f"{'a' * 40} main\n{'b' * 40} feature\n".encode()
         return b""
 
-    monkeypatch.setattr(shadow.Git, "read", read)
+    monkeypatch.setattr(reader.Git, "read", read)
     monkeypatch.setattr(shadow, "checkout", lambda *args: tmp_path)
     proof = shadow.envelope(tmp_path / "tasks.db", {"branch": "feature"}, "test")[
         "proof"

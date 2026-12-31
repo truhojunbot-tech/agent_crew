@@ -259,6 +259,11 @@ def hold_at(r, at, done):
     return ""
 
 
+def server_receipt(v):
+    return (v["issuer"] == "agent_crew.cea.engine"
+            and v["caller_identity"] == "agent_crew.in_process:" + str(v["caller_provenance"]))
+
+
 def read_rows(path, end, ids=None):
     from contextlib import nullcontext
     selected = "" if ids is None else " AND task_id IN (SELECT value FROM json_each(:ids))"
@@ -345,9 +350,7 @@ def read_rows(path, end, ids=None):
         origins = {
             v["caller_provenance"]
             for v in r["receipts"]
-            if v["recorded_at"] <= r["created_at"]
-            and v["issuer"] == "agent_crew.cea.engine"
-            and v["caller_identity"] == "agent_crew.in_process:" + str(v["caller_provenance"])
+            if v["recorded_at"] <= r["created_at"] and server_receipt(v)
         }
         legacy = earliest is None or r["created_at"] < earliest
         r["inferred"] = bool(

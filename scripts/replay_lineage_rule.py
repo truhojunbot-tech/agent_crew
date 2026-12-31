@@ -98,7 +98,9 @@ def saved_request(record):
                         except (TypeError, ValueError, RecursionError):
                             continue
     if len(candidates) == 1:
-        return next(iter(candidates.values()))
+        # A saved command carries no server proof or admission metadata.
+        payload = next(iter(candidates.values()))
+        return {k: v for k, v in payload.items() if k not in ("old", "proof", "automatic")}
 
 
 def replay(path, clone, saved, end, landings=(), posters=(), evidence=None):

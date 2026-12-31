@@ -15,16 +15,8 @@ import uuid
 from dataclasses import asdict
 from pathlib import Path
 
+from agent_crew import lineage_reader as reader
 from agent_crew.lineage import Landing
-from agent_crew.lineage_reader import (
-    SHA,
-    Git,
-    History,
-    ended,
-    read_rows,
-    request,
-    started,
-)
 from agent_crew.role_mapping import provider_family
 
 log = logging.getLogger(__name__)
@@ -85,8 +77,9 @@ def poster(project, pid):
             name = targets[str(pid)]
             return {"poster": name, "coordinator": name == f"{session}:0.0"}
         if pid <= 1:
-            return
+            break
         pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+    return {"poster": "unknown", "coordinator": False}
 
 
 def checkout(path, project):
@@ -104,7 +97,7 @@ def default_base(project):
 
 @safe
 def observe(path, project, branch, x, moment, pinned=None, agent=None, pr=None):
-    git = Git(checkout(path, project))
+    git = reader.Git(checkout(path, project))
     base = x.get("base_branch") or default_base(project)
     refs = {}
     if git.clone.is_dir():
@@ -115,7 +108,7 @@ def observe(path, project, branch, x, moment, pinned=None, agent=None, pr=None):
     head = pinned or refs.get(branch)
     if not head and moment != "end" and not pr:
         head = tip
-    head = head if SHA.fullmatch(head or "") and git.read("cat-file", "-e", head + "^{commit}") == b"" else None
+    head = head if reader.SHA.fullmatch(head or "") and git.read("cat-file", "-e", head + "^{commit}") == b"" else None
     values = {"repo": git.repository() if git.clone.is_dir() else None, "base": base, "tip": tip, "head": head}
     if moment != "admission":
         values["digest"] = git.delta_at(head, tip)
@@ -166,7 +159,7 @@ def store(db, tid, values, at, moment="finish"):
                 ON CONFLICT(task_id) DO UPDATE SET {moment}=excluded.{moment}""", (tid, json.dumps(data)))
 
 
-def envelope(path, payload, project, automatic=False):
+def envelope(path, payload, project):
     http = wire.get() or {}
     x = payload["context"] if isinstance(payload.get("context"), dict) else {}
     pr = payload.get("pr_number") or x.get("pr_number")
@@ -175,19 +168,27 @@ def envelope(path, payload, project, automatic=False):
     if not pr:
         proof.pop("head", None)
     proof.update(poster(project, http.get("pid")) or {"poster": "unknown", "coordinator": None})
-    if automatic:
-        proof.update(poster="crew", coordinator=False)
-    return dict(payload, project=project, proof=proof, automatic=automatic, id=uuid.uuid4().hex,
+    return dict(payload, project=project, proof=proof, automatic=False, id=uuid.uuid4().hex,
                 shadow=enabled(), created_at=time.time())
 
 
 @safe
-def begin(queue, task, automatic):
-    data = envelope(queue.db_path, asdict(task), queue.declared_project or task.project or queue.queue_project, automatic)
+def begin(queue, task):
+    data = envelope(queue.db_path, asdict(task), queue.declared_project or task.project or queue.queue_project)
     attempt.set(data)
     if wire.get() is not None:
         wire.get()["data"] = data
     return data
+
+
+@safe
+def bind_receipt(receipt):
+    data = attempt.get()
+    if not data or receipt["task_id"] != data["task_id"]:
+        return
+    if reader.server_receipt(receipt) and receipt["caller_provenance"] == "cascade":
+        data["automatic"] = True
+        data["proof"].update(poster="crew", coordinator=False)
 
 
 @safe
@@ -249,7 +250,7 @@ def watch(fn):
         if task.task_type == "discuss" or attempt.get() is not None:
             return fn(queue, task, *args, **kw)
         token = attempt.set(None)
-        data = begin(queue, task, kw.get("ingress") == "cascade.fix")
+        data = begin(queue, task)
         try:
             return fn(queue, task, *args, **kw)
         except Exception as exc:
@@ -277,7 +278,7 @@ def legacy(path, inode, project):
                 ctx = json.loads(x)
                 if kind == "implement":
                     ownership[tid] = (created, branch, finished, ctx.get("result_commit"))
-                q = request({"task_id": tid, "context": ctx})
+                q = reader.request({"task_id": tid, "context": ctx})
                 links[tid] = (created, branch, pr, q)
     return links, ownership
 
@@ -296,10 +297,10 @@ def relevant(path, db, data):
                            (adm, moments.get((tid, "dispatch")), moments.get((tid, "finish")), decision))
         if a and a["project"] == project and a["created_at"] < at:
             with contextlib.suppress(ValueError, TypeError, AttributeError):
-                links[tid] = (a["created_at"], a["branch"], (e or {}).get("pr"), request(a))
+                links[tid] = (a["created_at"], a["branch"], (e or {}).get("pr"), reader.request(a))
         if tid in links:
             facts[tid] = (a, d, e, answer)
-    q = request(data)
+    q = reader.request(data)
     names = {q.root, q.prev, q.pr, q.other_pr, *q.names} - {None}
     issue = q.issue if not (q.automatic or q.root or q.names or any(
         created < at and (q.pr or q.other_pr) in (other.pr, other.other_pr) and (q.pr or q.other_pr)
@@ -317,13 +318,13 @@ def relevant(path, db, data):
                 names.update(refs)
         if count == len(selected):
             break
-    rows = read_rows(db, at, list(selected))
+    rows = reader.read_rows(db, at, list(selected))
     for r in rows:
         a, d, e, decision = facts.get(r["task_id"], (None,) * 4)
         if not a and not d and not e:
             continue
         if a:
-            r.update(context=dict(a["context"]), automatic=a["automatic"], proof=a["proof"],
+            r.update(context=dict(a["context"]), proof=a["proof"],
                      pr_number=None, status="pending", status_changed_at=None, result_posted_at=None,
                      verdict=None, dispatch_agent=None, dispatched_at=None, decision=decision)
             if a.get("pr_number"):
@@ -340,7 +341,7 @@ def relevant(path, db, data):
 
 def derive(git, r, links):
     """Only a unique first-parent advance from the recorded start in an exclusive interval."""
-    x, branch, end = r["context"], r["branch"], ended(r)
+    x, branch, end = r["context"], r["branch"], reader.ended(r)
     before = x.get("worktree_base_sha") or x.get("admission_head_sha")
     since = r.get("dispatched_at") or r.get("claimed_at")
     if not (branch and before and since and since < end and (x.get("pr_number") or r["pr_number"])):
@@ -367,7 +368,7 @@ def derive(git, r, links):
 
 @functools.lru_cache(maxsize=8)
 def historical_git(clone):
-    git = Git(clone)
+    git = reader.Git(clone)
     for name in ("independent", "conflict", "design_only"):
         setattr(git, name, functools.lru_cache(maxsize=2048)(getattr(git, name)))
     return git
@@ -376,10 +377,10 @@ def historical_git(clone):
 def recover_heads(git, rows, links, at):
     derived = {}
     for r in rows:
-        end = ended(r)
+        end = reader.ended(r)
         if (r["task_type"] == "implement" and r["status"] in ("cancelled", "failed", "timed_out")
                 and end and end < at and not r.get("finish") and not r["context"].get("result_commit")
-                and not r.get("result_commit") and "derived" not in r and started(r, at)):
+                and not r.get("result_commit") and "derived" not in r and reader.started(r, at)):
             head = derive(git, r, links)
             r["result_commit"] = head
             derived[r["task_id"]] = head
@@ -398,7 +399,7 @@ def backfill(path, project):
             return 0, 0
         at = time.time()
         _, links = legacy(path, path.stat().st_ino, project)
-        values = recover_heads(Git(checkout(path, project)), read_rows(db, at, ids), links, at)
+        values = recover_heads(reader.Git(checkout(path, project)), reader.read_rows(db, at, ids), links, at)
         with db:
             db.executemany("INSERT OR IGNORE INTO lineage_derived VALUES (?,?)", values.items())
         return len(values), sum(bool(v) for v in values.values())
@@ -410,8 +411,8 @@ def evaluate(path, data):
         db.execute("BEGIN")
         rows, links = relevant(path, db, data)
     events = tuple(Landing(n, t) for n, t in data.get("landings", ()))
-    h = History(checkout(path, project), default_base(project), at, repo=data["proof"].get("repo"),
-                landings=events or None)
+    h = reader.History(checkout(path, project), default_base(project), at, repo=data["proof"].get("repo"),
+                       landings=events or None)
     h.known_merges = False  # A partial set of verified landings never proves absence.
     h.git = historical_git(h.git.clone)
     derived = recover_heads(h.git, rows, links, at)
