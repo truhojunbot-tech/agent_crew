@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from itertools import combinations
 from dataclasses import dataclass, replace
 
 
@@ -297,8 +298,9 @@ def decide(q, rows, f):
             return unknown(r.id, "start head")
     events = landings(f.landings, f.now)
     cleared, replaced, reset = counted(mine, events)
+    open_ids = []
     for r in reversed(work):
-        if r.id in cleared and not r.takeover:
+        if r.changed is not None or r.end is None or (r.id in cleared and not r.takeover):
             continue
         if (
             r.id in reset
@@ -308,20 +310,29 @@ def decide(q, rows, f):
             and not (q.design and r.design == q.design.id)
         ):
             continue
-        if r.changed is None and r.end is not None:
-
-            def trial(value, r=r):
-                return decide(q, [replace(x, changed=value) if x is r else x for x in rows], f)
-
-            yes = trial(True)
-            if yes.missing:
-                return yes
-            unchanged = trial(False)
-
-            def result(a):
-                return a.code, a.step, a.block, a.free, a.rebuild, a.takeover, a.covered
-
-            return yes if result(yes) == result(unchanged) else unknown(r.id, "digest")
+        open_ids.append(r.id)
+    if open_ids:
+        # Exact for few unknown digests. Beyond that: both ends, each single
+        # exception, and the end that counts the most rounds, in linear time.
+        everyone = set(open_ids)
+        if len(open_ids) <= 6:
+            sets = [set(c) for n in range(len(open_ids), -1, -1) for c in combinations(open_ids, n)]
+        else:
+            most = everyone - {r.id for r in work if r.takeover}
+            ones = [{i} for i in open_ids]
+            sets = [everyone, most, set(), *ones, *(everyone - one for one in ones)]
+        first = None
+        for yes in sets:
+            a = decide(q, [replace(x, changed=x.id in yes) if x.id in everyone else x for x in rows], f)
+            if a.missing:
+                return a
+            answer = (a.code, a.step, a.block, a.free, a.rebuild, a.takeover, a.covered)
+            if first is None:
+                first, result = answer, a
+            elif answer != first:
+                blamed = next(i for i in open_ids if (i in yes) != (i in sets[0]))
+                return unknown(blamed, "digest")
+        return result
 
     changed = [r for r in work if r.changed or r.end is None]
     counts = [r for r in changed if r.id not in cleared | reset]

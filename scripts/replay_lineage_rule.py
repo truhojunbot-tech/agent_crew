@@ -528,7 +528,7 @@ class History:
             head=head,
             start=x.get("admission_head_sha"),
             prohibited=q.prohibited,
-            hold=q.hold,
+            hold="",
             finding=q.finding,
             design=design_ref(x),
             automatic=q.automatic,
