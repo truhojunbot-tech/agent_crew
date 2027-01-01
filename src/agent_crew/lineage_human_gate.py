@@ -5992,20 +5992,24 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     record_lineage_extra_round(conn, admission, verified_snapshot=verified_snapshot)
 
 
+_ROOT_KEYS = {"lineage_root_id", "lineage_root_task_id", "root_task_id"}
+
+
 def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds, landed_other_pr,
                           tier3=False):
     """The per-row issue, repo, age and technical checks every grant passes."""
     for row, ctx in shared_rows:
         row_issue = ctx.get("issue", ctx.get("issue_number"))
-        if row_issue is not None and row_issue != issue:
+        if row["task_id"] not in by_id and row_issue is not None and row_issue != issue:
             return "conflicting_lineage_issue"
     old = set()
+    foreign = set()
     for node, (row, ctx) in by_id.items():
         if ctx.get("repo") != repo:
             return "unknown_capability:repo"
         row_issue = ctx.get("issue", ctx.get("issue_number"))
         if row_issue is not None and row_issue != issue:
-            return "conflicting_lineage_issue"
+            foreign.add(node)
         created = row["created_at"]
         if not isinstance(created, (int, float)) or not math.isfinite(created):
             return "nonretroactive_lineage"
@@ -6015,6 +6019,26 @@ def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds
             if pr is not None and pr in (row["pr_number"], ctx.get("pr_number")):
                 return "nonretroactive_lineage"
             old.add(node)
+    # A landed row's stored root may name another chain than its own parent does.
+    # The parent is the fact: behind a landed other PR, the root of a row
+    # that no longer runs joins nothing. Rows on the request's own PR count whatever links them.
+    if foreign:
+        near = {node: set() for node in by_id}
+        for node, (row, ctx) in by_id.items():
+            links = _lineage_links(ctx)[0]
+            parents = _lineage_links({k: v for k, v in ctx.items() if k not in _ROOT_KEYS})[0]
+            number, _ = _checked_row_pr(row, ctx)
+            if (parents and links != parents and number is not None
+                    and row["status"] not in _ACTIVE_TASK_STATUSES
+                    and landed_other_pr(number, row["created_at"])):
+                links = parents
+            for link in links & by_id.keys():
+                near[node].add(link)
+                near[link].add(node)
+        own = {node for node, (row, ctx) in by_id.items()
+               if pr is not None and pr in (row["pr_number"], ctx.get("pr_number"))}
+        if foreign & _reachable_nodes(own.union(seeds), near):
+            return "conflicting_lineage_issue"
     # _resolved_chain also contains siblings and descendants. Only walk
     # parent links from the request. A landing cuts just that path, so a
     # shared ancestor reached on an uncovered path still needs checking.
