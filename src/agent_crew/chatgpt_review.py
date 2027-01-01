@@ -642,7 +642,7 @@ def _lineage_evidence(conn, task, parsed=None):
 
 
 def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now,
-                  history_event=None, file_seconds=0, fallback_client=None):
+                  history_event=None, file_seconds=0, fallback_client=None, lookup_seconds=None):
     with closing(queue._connect()) as conn:
         conn.execute("BEGIN")
         live = TaskQueue._task_from_row(conn.execute(
@@ -651,7 +651,7 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         evidence = _lineage_evidence(conn, live)
         block, history = review_history.review_findings(
             queue, live, task_repo, conn=conn, before=now, pull=pull, files=files,
-            file_seconds=file_seconds)
+            file_seconds=file_seconds, lookup_seconds=lookup_seconds)
         first = "same_file" in history
         if history_event is not None:
             history_event.update(history)
@@ -779,8 +779,9 @@ def dispatch_chatgpt_review(
     if request:
         thread = request["thread"]["repo"], request["thread"]["number"]
     pull = None if request else gh.pull(task_repo, pr_number)
+    lookup_seconds = review_history.same_file_limit(queue) if pull else None
     if file_client is None:
-        file_client = GhClient(timeout=2) if review_history.same_file_enabled() else gh
+        file_client = GhClient(timeout=lookup_seconds) if lookup_seconds is not None else gh
     started = review_history.monotonic()
     try:
         files = file_client.pull_files(task_repo, pr_number) if pull else None
@@ -899,7 +900,7 @@ def dispatch_chatgpt_review(
         history_event = {}
         request = _request_body(queue, task, task_repo, pr_number, sha, pull, files,
                                 carrier, producer, now, history_event, file_seconds,
-                                gh if file_client is not gh else None)
+                                gh if file_client is not gh else None, lookup_seconds)
         if request is None:
             queue.patch_context(task.task_id, {"push_not_before": now + 60})
             queue.requeue(task.task_id)
