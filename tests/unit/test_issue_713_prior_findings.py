@@ -75,4 +75,5 @@ def test_round_zero_review_instructions_are_unchanged(tmp_db, send_pane):
     message, receipt = send_pane(queue, review_id)
     assert "PRIOR REVIEW FINDINGS" not in message
     assert '"instructions": "3-layer review:' in message
-    assert receipt == {"prior_review_task_id": None, "reason": "no_prior_review"}
+    assert receipt == {"prior_review_task_id": None, "reason": "no_prior_review",
+                       "same_file": {"reason": "no_match", "review_task_ids": []}}

@@ -642,7 +642,7 @@ def _lineage_evidence(conn, task, parsed=None):
 
 
 def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now,
-                  history_event=None, file_seconds=0):
+                  history_event=None, file_seconds=0, fallback_client=None):
     with closing(queue._connect()) as conn:
         conn.execute("BEGIN")
         live = TaskQueue._task_from_row(conn.execute(
@@ -655,6 +655,14 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
         first = "same_file" in history
         if history_event is not None:
             history_event.update(history)
+
+    # Only a first review can proceed without files. Once history identifies
+    # a repeat, retry a short read with the normal client outside the snapshot.
+    if files is None and not first:
+        if fallback_client is not None:
+            files = fallback_client.pull_files(task_repo, pr_number)
+        if files is None:
+            return None
 
     acceptance = (lineage.root.description if lineage.root else "")[:_TEXT_CAP]
     correction = _correction_lines(queue, lineage, sha)
@@ -890,8 +898,9 @@ def dispatch_chatgpt_review(
     try:
         history_event = {}
         request = _request_body(queue, task, task_repo, pr_number, sha, pull, files,
-                                carrier, producer, now, history_event, file_seconds)
-        if files is None and "same_file" not in history_event:
+                                carrier, producer, now, history_event, file_seconds,
+                                gh if file_client is not gh else None)
+        if request is None:
             queue.patch_context(task.task_id, {"push_not_before": now + 60})
             queue.requeue(task.task_id)
             return ChatGPTOutcome(task.task_id, "github_unavailable", "PR files read failed")

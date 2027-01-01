@@ -235,3 +235,75 @@ def test_tree_lookup_does_not_hold_write_lock(queue, gh, send_pane, lookup, monk
     monkeypatch.setattr(review_history, "_same_file", check)
     send(queue, gh, send_pane)
     assert len(set(checked)) == 2
+
+
+@pytest.mark.parametrize("sender,previous,enabled,seconds,reason", [
+    pytest.param("pane", None, True, 0, "no_match", id="pane-round-zero"),
+    pytest.param("pane", "request_changes", True, 0, "shown", id="pane-repeat"),
+    pytest.param("pane", "approve", True, 0, "approved", id="pane-approved"),
+    pytest.param("chatgpt", None, True, 0, "no_match", id="chatgpt-round-zero"),
+    pytest.param("chatgpt", None, True, 3, "timeout", id="chatgpt-first-slow"),
+    pytest.param("chatgpt", None, False, 3, "disabled", id="chatgpt-disabled"),
+    pytest.param("chatgpt", "request_changes", False, 3, "shown", id="chatgpt-repeat-disabled"),
+    pytest.param("chatgpt", "request_changes", True, 1, "shown", id="chatgpt-repeat-fast"),
+    pytest.param("chatgpt", "request_changes", True, 3, "shown", id="chatgpt-repeat"),
+    pytest.param("chatgpt", "approve", True, 3, "approved", id="chatgpt-approved"),
+    pytest.param("chatgpt", "counter", True, 3, "no_prior_review", id="chatgpt-counter"),
+    pytest.param("chatgpt", "request_changes", True, 31, None, id="chatgpt-unavailable"),
+])
+def test_review_round_dispatch(queue, gh, send_pane, monkeypatch, sender, previous, enabled,
+                               seconds, reason):
+    """The optional first-review lookup must not limit a required file list."""
+    if not enabled:
+        monkeypatch.setenv("AGENT_CREW_SAME_FILE_FINDINGS", "off")
+    if previous in ("approve", "request_changes"):
+        prior(queue, verdict=previous)
+    if seconds:
+        past(queue)
+    hand(queue)
+    if previous == "counter":
+        queue.patch_context("manual", {"fix_round": 1})
+
+    if sender == "pane":
+        message, receipt = send_pane(queue, "manual")
+    else:
+        # Use the production client constructor and paginated pull_files with a
+        # deterministic transport. Simulate elapsed time without a real wait.
+        budgets = []
+        for name in ("pull", "comments", "viewer_login", "post_comment"):
+            monkeypatch.setattr(chatgpt.GhClient, name, staticmethod(getattr(gh, name)))
+
+        def api(client, args):
+            assert args[:2] == ["--paginate", f"repos/{REPO}/pulls/{PR}/files"]
+            budgets.append(client.timeout)
+            return PATH if seconds <= client.timeout else None
+
+        monkeypatch.setattr(chatgpt.GhClient, "_api", api)
+        monkeypatch.setattr(review_history, "monotonic",
+                            lambda: time.monotonic() + sum(min(seconds, t) for t in budgets))
+        result = chatgpt.dispatch_chatgpt_review(queue, gh=None)
+        if reason is None:
+            assert result.action == "github_unavailable" and not gh.posted
+            assert budgets == [2, 30] and queue.get_task("manual").status == "pending"
+            return
+        assert result.action == "dispatched", (result, budgets)
+        assert len(gh.posted) == 1
+        message = gh.posted[0][2]
+        frozen, = [e for e in queue.get_exec_state("manual")["events"]
+                   if e["event"] == chatgpt.REVIEW_REQUEST_FROZEN_EVENT]
+        receipt = frozen["review_history"]
+        expected_reads = [2] if enabled else [30]
+        if enabled and previous and seconds > 2:
+            expected_reads.append(30)
+        assert budgets == expected_reads
+        assert ("## Changed files (unavailable)" in message) == (reason == "timeout")
+        if reason != "timeout":
+            assert f"- {PATH}" in message
+
+    expected = {"prior_review_task_id": "prior" if previous == "request_changes" else None,
+                "reason": reason if previous else "no_prior_review"}
+    if not previous:
+        expected["same_file"] = {"reason": reason, "review_task_ids": []}
+    assert receipt == expected
+    assert HEADER not in message
+    assert ("finding from prior" in message) == (previous == "request_changes")
