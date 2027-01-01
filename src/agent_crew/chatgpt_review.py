@@ -49,6 +49,7 @@ from typing import Callable, List, Optional
 from agent_crew import github as _github
 from agent_crew import lineage_human_gate as gate
 from agent_crew.protocol import TaskRequest, TaskResult
+from agent_crew.review_history import prior_review_findings
 from agent_crew.queue import (
     TERMINAL_TASK_STATUSES,
     AdmissionRefused,
@@ -241,7 +242,7 @@ def reply_header(task_id: str, sha: str, rid=None) -> str:
 def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: int, pr_url: str,
                           head_sha: str, base_sha: str, issue_link: str, acceptance: str,
                           files: list[str], suite_counts: list[str], root_task_id: str = "",
-                          deadline_at: float | None = None,
+                          deadline_at: float | None = None, prior_findings: Optional[str] = None,
                           correction: Optional[list[str]] = None,
                           coordinator_scope: Optional[tuple[str, str]] = None) -> str:
     """``correction`` is the body of "This correction" (#1008 / alfred#405
@@ -269,6 +270,7 @@ def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: in
         f"## Root acceptance (lineage root {root_task_id or 'unknown'})",
         acceptance.strip() or "(none recorded)",
         "",
+        *(["## Prior review findings", prior_findings, ""] if prior_findings else []),
         f"## Changed files ({len(files)})",
         *([f"- {name}" for name in files] or ["(none reported)"]),
         "",
@@ -455,7 +457,7 @@ def _lineage(conn, task: TaskRequest) -> _Lineage:
                            (current, task.project)).fetchone()
         if not row:
             break
-        parent = TaskQueue._task_from_row(row)
+        parent = TaskQueue._task_from_row(row, include_findings=False)
         parent_context = parent.context if isinstance(parent.context, dict) else {}
         if parent.task_type == "implement":
             root = parent
@@ -637,13 +639,17 @@ def _lineage_evidence(conn, task, parsed=None):
     return dict(root=root, edges=edges, intents=intents)
 
 
-def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now):
+def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now,
+                  history_event=None):
     with closing(queue._connect()) as conn:
         conn.execute("BEGIN")
         live = TaskQueue._task_from_row(conn.execute(
             "SELECT * FROM tasks WHERE task_id=?", (task.task_id,)).fetchone())
         lineage = _lineage(conn, live)
         evidence = _lineage_evidence(conn, live)
+        prior, history = prior_review_findings(queue, live, task_repo, conn=conn, before=now)
+        if history_event is not None:
+            history_event.update(history)
 
     acceptance = (lineage.root.description if lineage.root else "")[:_TEXT_CAP]
     correction = _correction_lines(queue, lineage, sha)
@@ -653,7 +659,7 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     deadline_at = now + timeout_seconds()
     template = build_request_comment(
         rid=_SLOT, project=task.project or "", task_id=task.task_id, pr_number=pr_number,
-        deadline_at=deadline_at,
+        deadline_at=deadline_at, prior_findings=prior,
         pr_url=pull.get("html_url") or f"https://github.com/{task_repo}/pull/{pr_number}",
         head_sha=sha, base_sha=base, issue_link=issue, acceptance=acceptance,
         root_task_id=lineage.root.task_id if lineage.root else "", correction=correction,
@@ -867,11 +873,12 @@ def dispatch_chatgpt_review(
     # recorded, nothing posted.
     # The transaction elects the only initial poster for this task and sha.
     try:
+        history_event = {}
         request = _request_body(queue, task, task_repo, pr_number, sha, pull, files,
-                                carrier, producer, now)
+                                carrier, producer, now, history_event)
         outcome, request = retry_on_sqlite_lock(
             queue.freeze_review_request, task.task_id, request=request, attempt=attempt,
-            event=REVIEW_REQUEST_FROZEN_EVENT,
+            event=REVIEW_REQUEST_FROZEN_EVENT, review_history=history_event,
             sha=sha, artifact=_artifact_snapshot(task, sha), at=now, extra={
                 "chatgpt_request_pending_at": now,
                 "chatgpt_request_pending_sha": sha,

@@ -8,7 +8,8 @@ import pytest
 
 from agent_crew import context_pack, pipeline
 from agent_crew.protocol import GateRequest, TaskRequest, TaskResult
-from agent_crew.queue import TaskQueue, _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+from agent_crew.queue import _CEA_SYSTEM_SUCCESSOR_PROVENANCE, TaskQueue
+from tests.review_dispatch import capture_review  # noqa: F401
 
 
 def test_context_pack_uses_fix_round_field_not_id():
@@ -31,23 +32,23 @@ def test_opaque_tier3_gate_resumes_its_declared_target(tmp_path, monkeypatch):
     assert pipeline.resume_tier3_gate(queue, "opaque-gate") == "review-opaque"
 
 
-def test_opaque_fix_round_carries_prior_review_findings(tmp_path):
+def test_opaque_fix_round_carries_prior_review_findings(tmp_path, send_pane):
     queue = TaskQueue(str(tmp_path / "tasks.db"))
     queue.enqueue(TaskRequest(task_id="review-before", task_type="review",
                               description="review", branch="feat/x",
-                              context={"risk_tier": 1, "pr_number": 1}))
+                              context={"repo": "owner/repo", "risk_tier": 1, "pr_number": 1}))
     queue.submit_result("review-before", TaskResult(
         task_id="review-before", status="completed", summary="changes needed",
         verdict="request_changes", findings=["HIGH src/x.py:1 - fix the edge case"],
     ))
     queue.enqueue(TaskRequest(task_id="opaque-fix", task_type="implement",
                               description="fix", branch="feat/x",
-                              context={"risk_tier": 1, "fix_round": 2,
+                              context={"repo": "owner/repo", "risk_tier": 1, "fix_round": 2,
                                        "prev_task_id": "review-before", "pr_number": 1}))
     review_id = pipeline.auto_enqueue_review(queue, "opaque-fix", pr_number=1,
                                              pr_state_fn=lambda *_: "open")
     assert review_id is not None
-    instructions = queue.get_task(review_id).context["instructions"]
+    instructions, _ = send_pane(queue, review_id)
     assert "PRIOR REVIEW FINDINGS" in instructions
     assert "fix the edge case" in instructions
 

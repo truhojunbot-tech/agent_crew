@@ -2,10 +2,15 @@
 
 import pytest
 
-from agent_crew.pipeline import (ReviewRoundCapReached, auto_enqueue_fix, auto_enqueue_review,
-                                 requeue_review_at_head)
+from agent_crew.pipeline import (
+    ReviewRoundCapReached,
+    auto_enqueue_fix,
+    auto_enqueue_review,
+    requeue_review_at_head,
+)
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import TaskQueue
+from tests.review_dispatch import capture_review  # noqa: F401
 
 
 def _queue(tmp_path, providers=("claude", "claude"), *, cancelled=False):
@@ -111,7 +116,7 @@ def test_count_excludes_cancelled_and_other_provider_and_unset_is_unlimited(
 
 
 def test_post_approval_test_fix_gets_one_delta_review_with_bounded_fix_rounds(
-        tmp_path, monkeypatch):
+        tmp_path, monkeypatch, send_pane):
     approved_sha, new_head = "a" * 40, "b" * 40
     monkeypatch.setenv("AGENT_CREW_REVIEW_MAX_ROUNDS_CLAUDE", "2")
     monkeypatch.setenv("AGENT_CREW_REVIEW_FIX_MAX_ROUNDS", "2")
@@ -159,11 +164,13 @@ def test_post_approval_test_fix_gets_one_delta_review_with_bounded_fix_rounds(
     assert delta.context["delta_review"] is True
     assert delta.context["approved_sha"] == approved_sha
     assert delta.context["reviewed_sha"] == new_head
-    assert approved_sha in delta.context["instructions"]
-    assert new_head in delta.context["instructions"]
-    assert "3-layer review" in delta.context["instructions"]
-    assert "FRESHNESS:" in delta.context["instructions"]
-    assert "PRIOR REVIEW FINDINGS" in delta.context["instructions"]
+    message, receipt = send_pane(queue, outcome)
+    assert f"Review only the delta {approved_sha}..{new_head}." in message
+    assert "3-layer review" in message
+    assert "FRESHNESS:" in message
+    # The latest completed review approved. The earlier refusal is superseded.
+    assert "PRIOR REVIEW FINDINGS" not in message and "HIGH x.py:1 - fix" not in message
+    assert receipt == {"prior_review_task_id": None, "reason": "approved"}
     assert auto_enqueue_review(queue, "fix2", 7, reviewer_provider="claude",
         pr_state_fn=lambda _: "open", result=TaskResult(
             task_id="fix2", status="completed", summary="fixed", commit=new_head)) == outcome
