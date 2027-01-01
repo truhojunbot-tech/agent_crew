@@ -32,12 +32,24 @@ TARGET = dict(repo=ATHENA_REPO, issue=578, pr_number=1899)
     ('live-row', CONFLICT),
     ('same-pr', CONFLICT),
     ('second-path', CONFLICT),
+    ('on-own-pr', CONFLICT),
+    ('sibling-on-own-pr', CONFLICT),
+    ('pending', CONFLICT),
+    ('in_progress', CONFLICT),
+    ('waiting_pool', CONFLICT),
+    ('queued', CONFLICT),
+    ('claimed', CONFLICT),
+    ('needs_human', None),
 ])
 def test_foreign_root_joins_nothing_only_behind_a_landing(
         q, monkeypatch, gh, case, refusal, marker):  # noqa: F811
     landed = datetime(2026, 12, 24, 12, tzinfo=timezone.utc).timestamp()
-    q.enqueue(_athena_task('movers-256', issue=256, pr_number=257))
-    _complete(q, 'movers-256', pr_number=257)
+    foreign_pr = 1899 if case == 'on-own-pr' else 257
+    q.enqueue(_athena_task('movers-256', issue=256, pr_number=foreign_pr))
+    _complete(q, 'movers-256', pr_number=foreign_pr)
+    if case == 'sibling-on-own-pr':
+        q.enqueue(_athena_task('sibling', prev_task_id='movers-256', **TARGET))
+        _complete(q, 'sibling', pr_number=1899)
     old_pr = 1899 if case == 'same-pr' else 592
     root, approval = _live_lineage(q, issue=578, pr_number=old_pr, rounds=0)
     q.enqueue(_athena_task('build', prev_task_id=approval, **TARGET))
@@ -51,6 +63,8 @@ def test_foreign_root_joins_nothing_only_behind_a_landing(
             (landed - 90, 'movers-256'), (landed - 60, root),
             (landed + 60 if case == 'after-landing' else landed - 40, approval),
             (landed + 3600, 'build'), (landed + 7200, 'review')])
+        if case in ('pending', 'in_progress', 'waiting_pool', 'queued', 'claimed', 'needs_human'):
+            conn.execute("UPDATE tasks SET status=? WHERE task_id=?", (case, approval))
     q.patch_context('build' if case == 'live-row' else approval, {marker: 'movers-256'})
     if case == 'no-parent':
         with q._connect() as conn:
@@ -77,3 +91,18 @@ def test_foreign_root_joins_nothing_only_behind_a_landing(
         denied(q, request, refusal)
     else:
         assert q.enqueue(request) == 'x1'
+
+
+def test_foreign_row_on_the_own_pr_conflicts_without_the_marker_too(q, gh):  # noqa: F811
+    """The stored root changes nothing here: the destination PR is its own connection."""
+    q.enqueue(_athena_task('movers-256', issue=256, pr_number=1899))
+    _complete(q, 'movers-256', pr_number=1899)
+    q.enqueue(_athena_task('build', **TARGET))
+    _complete(q, 'build', pr_number=1899)
+    q.enqueue(_athena_task('review', 'review', prev_task_id='build', **TARGET))
+    _complete(q, 'review', pr_number=1899, verdict='request_changes')
+    refuse(q, 'review')
+    request = extra('x1')
+    request.context.update(TARGET)
+    request.context['technical_extra_round']['issue'] = f'{ATHENA_REPO}#578'
+    denied(q, request, CONFLICT)

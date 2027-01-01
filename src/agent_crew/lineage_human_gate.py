@@ -6020,7 +6020,8 @@ def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds
                 return "nonretroactive_lineage"
             old.add(node)
     # A landed row's stored root may name another chain than its own parent does.
-    # The parent is the fact: behind a landed other PR, such a root joins nothing.
+    # The parent is the fact: behind a landed other PR, the root of a row
+    # that no longer runs joins nothing. Rows on the request's own PR count whatever links them.
     if foreign:
         near = {node: set() for node in by_id}
         for node, (row, ctx) in by_id.items():
@@ -6028,12 +6029,15 @@ def _lineage_rows_refusal(context, shared_rows, by_id, *, repo, issue, pr, seeds
             parents = _lineage_links({k: v for k, v in ctx.items() if k not in _ROOT_KEYS})[0]
             number, _ = _checked_row_pr(row, ctx)
             if (parents and links != parents and number is not None
+                    and row["status"] not in _ACTIVE_TASK_STATUSES
                     and landed_other_pr(number, row["created_at"])):
                 links = parents
             for link in links & by_id.keys():
                 near[node].add(link)
                 near[link].add(node)
-        if foreign & _reachable_nodes(set(seeds), near):
+        own = {node for node, (row, ctx) in by_id.items()
+               if pr is not None and pr in (row["pr_number"], ctx.get("pr_number"))}
+        if foreign & _reachable_nodes(own.union(seeds), near):
             return "conflicting_lineage_issue"
     # _resolved_chain also contains siblings and descendants. Only walk
     # parent links from the request. A landing cuts just that path, so a
