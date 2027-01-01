@@ -3254,25 +3254,6 @@ def auto_enqueue_review(
         prior_fix_round = impl_ctx.get("fix_round", 0)
         if type(prior_fix_round) is not int or prior_fix_round < 0:
             raise MalformedStoredRow(f"malformed fix_round for task {impl_task_id}")
-        if prior_fix_round > 0:
-            prior_review = next((
-                task for candidate in (impl_ctx.get("prev_task_id"),
-                                       impl_ctx.get("review_task_id"))
-                if isinstance(candidate, str) and candidate
-                if (task := queue.get_task(candidate)) is not None
-                and task.task_type == "review"
-            ), None)
-            if prior_review is not None:
-                prior_result = queue.get_result(prior_review.task_id)
-                if prior_result is not None:
-                    round_no = max(1, prior_fix_round)
-                    review_context["prior_review_task_id"] = prior_review.task_id
-                    review_context["instructions"] += (
-                        f"\n\nPRIOR REVIEW FINDINGS (round {round_no}, from "
-                        f"{prior_review.task_id}) - verify each is resolved at the "
-                        "current head; state per finding resolved/unresolved:\n"
-                        + _findings_block(prior_result.findings or [])
-                    )
         if enforce_risk_tier:
             review_context.update(risk)
         # The duplicate-review survivor needs the parent's declared tier even

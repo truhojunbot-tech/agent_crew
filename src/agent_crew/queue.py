@@ -7167,7 +7167,7 @@ class TaskQueue:
         return task
 
     def freeze_review_request(self, task_id: str, *, event: str, sha: str, artifact: dict,
-                              extra: dict, at=None, request=None, attempt=None):
+                              extra: dict, at=None, request=None, attempt=None, review_history=None):
         """Elect the initial poster and persist the exact request and old artifact together."""
         from agent_crew import chatgpt_review as cr
         with self._review_write() as conn:
@@ -7213,7 +7213,8 @@ class TaskQueue:
                               chatgpt_request_pending_base=request["base_sha"],
                               chatgpt_request_pending_producer=request["producer"])
             self._append_exec_event_on(conn, task_id, event, time.time() if at is None else at,
-                                       artifact=artifact, sha=sha, request=request, attempt=attempt)
+                                       artifact=artifact, sha=sha, request=request, attempt=attempt,
+                                       review_history=review_history)
             conn.execute("UPDATE tasks SET context=? WHERE task_id=?", (json.dumps(merged), task_id))
             return "newly_created", self._frozen_review_request_on(conn, task_id, sha)
 
@@ -11716,7 +11717,7 @@ class TaskQueue:
             conn.close()
 
     @staticmethod
-    def _task_from_row(r: sqlite3.Row) -> TaskRequest:
+    def _task_from_row(r: sqlite3.Row, *, include_findings: bool = True) -> TaskRequest:
         """Use one mapping for list and primary-key task reads."""
         if r["quarantine_field"]:
             raise MalformedStoredRow(
@@ -11733,14 +11734,15 @@ class TaskQueue:
             # #213: result fields are part of both list and single-task reads.
             summary=r["summary"] or "",
             verdict=r["verdict"],
-            findings=_stored_findings(r["findings"], r["task_id"]),
+            findings=_stored_findings(r["findings"], r["task_id"]) if include_findings else [],
             pr_number=r["pr_number"],
             error_info=json.loads(r["error_info"]) if r["error_info"] else None,
             status_changed_at=(r["status_changed_at"]
                                if "status_changed_at" in r.keys() else 0.0),
         )
 
-    def get_task(self, task_id: str, *, compact: bool = False) -> Optional[TaskRequest]:
+    def get_task(self, task_id: str, *, compact: bool = False,
+                 include_findings: bool = True) -> Optional[TaskRequest]:
         """Exact diagnostics preserve all stored evidence and quarantine errors."""
         conn = self._connect()
         try:
@@ -11748,7 +11750,7 @@ class TaskQueue:
                 row = self._task_rows(conn, "WHERE task_id = ?", (task_id,)).fetchone()
             else:
                 row = conn.execute("SELECT * FROM tasks WHERE task_id = ?", (task_id,)).fetchone()
-            return self._task_from_row(row) if row is not None else None
+            return self._task_from_row(row, include_findings=include_findings) if row is not None else None
         finally:
             conn.close()
 

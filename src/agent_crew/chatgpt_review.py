@@ -48,6 +48,7 @@ from typing import Callable, List, Optional
 
 from agent_crew import github as _github
 from agent_crew import lineage_human_gate as gate
+from agent_crew import review_history
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import (
     TERMINAL_TASK_STATUSES,
@@ -240,8 +241,9 @@ def reply_header(task_id: str, sha: str, rid=None) -> str:
 
 def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: int, pr_url: str,
                           head_sha: str, base_sha: str, issue_link: str, acceptance: str,
-                          files: list[str], suite_counts: list[str], root_task_id: str = "",
-                          deadline_at: float | None = None,
+                          files: list[str] | None, suite_counts: list[str], root_task_id: str = "",
+                          deadline_at: float | None = None, prior_findings: Optional[str] = None,
+                          past_findings: str | None = None,
                           correction: Optional[list[str]] = None,
                           coordinator_scope: Optional[tuple[str, str]] = None) -> str:
     """``correction`` is the body of "This correction" (#1008 / alfred#405
@@ -269,8 +271,10 @@ def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: in
         f"## Root acceptance (lineage root {root_task_id or 'unknown'})",
         acceptance.strip() or "(none recorded)",
         "",
-        f"## Changed files ({len(files)})",
-        *([f"- {name}" for name in files] or ["(none reported)"]),
+        *(["## Prior review findings", prior_findings, ""] if prior_findings else []),
+        *([past_findings, ""] if past_findings else []),
+        f"## Changed files ({len(files)})" if files is not None else "## Changed files (unavailable)",
+        *([f"- {name}" for name in files or []] or ["(none reported)"]),
         "",
         ("## Full-suite counts from the PR body (may predate this head)" if correction
          else "## Full-suite counts (from the PR body)"),
@@ -455,7 +459,7 @@ def _lineage(conn, task: TaskRequest) -> _Lineage:
                            (current, task.project)).fetchone()
         if not row:
             break
-        parent = TaskQueue._task_from_row(row)
+        parent = TaskQueue._task_from_row(row, include_findings=False)
         parent_context = parent.context if isinstance(parent.context, dict) else {}
         if parent.task_type == "implement":
             root = parent
@@ -637,13 +641,28 @@ def _lineage_evidence(conn, task, parsed=None):
     return dict(root=root, edges=edges, intents=intents)
 
 
-def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now):
+def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, producer, now,
+                  history_event=None, file_seconds=0, fallback_client=None):
     with closing(queue._connect()) as conn:
         conn.execute("BEGIN")
         live = TaskQueue._task_from_row(conn.execute(
             "SELECT * FROM tasks WHERE task_id=?", (task.task_id,)).fetchone())
         lineage = _lineage(conn, live)
         evidence = _lineage_evidence(conn, live)
+        block, history = review_history.review_findings(
+            queue, live, task_repo, conn=conn, before=now, pull=pull, files=files,
+            file_seconds=file_seconds)
+        first = "same_file" in history
+        if history_event is not None:
+            history_event.update(history)
+
+    # Only a first review can proceed without files. Once history identifies
+    # a repeat, retry a short read with the normal client outside the snapshot.
+    if files is None and not first:
+        if fallback_client is not None:
+            files = fallback_client.pull_files(task_repo, pr_number)
+        if files is None:
+            return None
 
     acceptance = (lineage.root.description if lineage.root else "")[:_TEXT_CAP]
     correction = _correction_lines(queue, lineage, sha)
@@ -653,7 +672,8 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     deadline_at = now + timeout_seconds()
     template = build_request_comment(
         rid=_SLOT, project=task.project or "", task_id=task.task_id, pr_number=pr_number,
-        deadline_at=deadline_at,
+        deadline_at=deadline_at, prior_findings=None if first else block,
+        past_findings=block if first else None,
         pr_url=pull.get("html_url") or f"https://github.com/{task_repo}/pull/{pr_number}",
         head_sha=sha, base_sha=base, issue_link=issue, acceptance=acceptance,
         root_task_id=lineage.root.task_id if lineage.root else "", correction=correction,
@@ -719,6 +739,7 @@ def dispatch_chatgpt_review(
 ) -> ChatGPTOutcome:
     """Hand at most one pending review to ChatGPT by posting its request."""
     from agent_crew.claude_cloud import _resolve_task_repo
+    file_client = gh
     gh = gh or GhClient()
     now = time.time() if now is None else now
     role_to_agent = role_to_agent if role_to_agent is not None else {"reviewer": PROVIDER_NAME}
@@ -758,9 +779,17 @@ def dispatch_chatgpt_review(
     if request:
         thread = request["thread"]["repo"], request["thread"]["number"]
     pull = None if request else gh.pull(task_repo, pr_number)
-    files = gh.pull_files(task_repo, pr_number) if pull else None
+    if file_client is None:
+        file_client = GhClient(timeout=2) if review_history.same_file_enabled() else gh
+    started = review_history.monotonic()
+    try:
+        files = file_client.pull_files(task_repo, pr_number) if pull else None
+    except (OSError, subprocess.TimeoutExpired):
+        files = None
+    file_seconds = review_history.monotonic() - started
     base_sha = ((pull or {}).get("base") or {}).get("sha") or ""
-    if not request and (pull is None or files is None or not _SHA_RE.fullmatch(str(base_sha))):
+    if not request and (pull is None or not _SHA_RE.fullmatch(str(base_sha))
+                        or (files is None and not review_history.same_file_enabled())):
         # Nothing was posted yet; GitHub being unreadable is not a verdict.
         queue.patch_context(task.task_id, {"push_not_before": now + 60})
         queue.requeue(task.task_id)
@@ -867,11 +896,17 @@ def dispatch_chatgpt_review(
     # recorded, nothing posted.
     # The transaction elects the only initial poster for this task and sha.
     try:
+        history_event = {}
         request = _request_body(queue, task, task_repo, pr_number, sha, pull, files,
-                                carrier, producer, now)
+                                carrier, producer, now, history_event, file_seconds,
+                                gh if file_client is not gh else None)
+        if request is None:
+            queue.patch_context(task.task_id, {"push_not_before": now + 60})
+            queue.requeue(task.task_id)
+            return ChatGPTOutcome(task.task_id, "github_unavailable", "PR files read failed")
         outcome, request = retry_on_sqlite_lock(
             queue.freeze_review_request, task.task_id, request=request, attempt=attempt,
-            event=REVIEW_REQUEST_FROZEN_EVENT,
+            event=REVIEW_REQUEST_FROZEN_EVENT, review_history=history_event,
             sha=sha, artifact=_artifact_snapshot(task, sha), at=now, extra={
                 "chatgpt_request_pending_at": now,
                 "chatgpt_request_pending_sha": sha,

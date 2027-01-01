@@ -585,9 +585,13 @@ def replaced_integration_at(repo, number, meta, branch, tip, *, deadline, timeou
     return min(landed, default=None)
 
 
-def _pull_file_pages(slug, number, timeout):
+def _pull_file_pages(slug, number, timeout, *, deadline=None):
     """Yield pages, including a final None if the list may be incomplete."""
     for page in range(1, 31):  # GitHub lists at most 3000 files
+        if deadline is not None:
+            timeout = deadline - time.monotonic()
+            if timeout <= 0:
+                break
         files = _landing_api(
             f"repos/{slug}/pulls/{number}/files?per_page=100&page={page}", timeout)
         if (not isinstance(files, list) or len(files) > 100

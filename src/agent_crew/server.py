@@ -63,6 +63,7 @@ from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MIS
 from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_from_log
 from agent_crew import tokenomics_canary as _canary
 from agent_crew.github import get_repo, _repo_slug
+from agent_crew.review_history import review_findings
 from agent_crew.task_context import TASK_CONTEXT_KEYS
 from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
@@ -3403,7 +3404,8 @@ def _adr001_project(crew_project: str) -> str:
 
 
 def _format_task_message(task: TaskRequest, port: int,
-                         nonce: Optional[str] = None, *, project: str = "") -> str:
+                         nonce: Optional[str] = None, *, project: str = "",
+                         prior_findings: Optional[str] = None) -> str:
     """The block a worker receives — and, when one was minted, its dispatch nonce.
 
     ADR P4/§2.2: the nonce is single-use, presented once at ``/start`` for a
@@ -3422,6 +3424,8 @@ def _format_task_message(task: TaskRequest, port: int,
     ctx = json.dumps(task.context, ensure_ascii=False)
     identity_header = f"-H 'X-Agent-Crew-Project: {project}' " if project else ""
     description = _guard_description(task)
+    if prior_findings:
+        description += "\n\n" + prior_findings
     commit_contract = (
         task.task_type == "implement"
         and (task.context or {}).get("artifact_kind") in (None, "", "commit")
@@ -4478,7 +4482,7 @@ def create_app(
         seen = {task.task_id}
         while not implementer and isinstance(parent_id, str) and parent_id not in seen:
             seen.add(parent_id)
-            parent = q().get_task(parent_id)
+            parent = q().get_task(parent_id, include_findings=False)
             if parent is None:
                 break
             parent_context = parent.context if isinstance(parent.context, dict) else {}
@@ -6983,8 +6987,13 @@ def create_app(
             _release_dispatch_slot(task.task_id, _slot)
             _lock_stack.close()
             raise
+        _prior_findings = _review_history = None
+        if task.task_type == "review":
+            _prior_findings, _review_history = await asyncio.to_thread(
+                review_findings, q(), task, _ctx.get("repo") or _repo_url)
         message = _format_task_message(
-            task, port, nonce=_dispatch_nonce, project=_server_identity()["project"])
+            task, port, nonce=_dispatch_nonce, project=_server_identity()["project"],
+            prior_findings=_prior_findings)
         if _renew_previous_session:
             _summary = codex_latest_compaction_summary(_renew_previous_session)
             _seed = "summary_and_checkpoint" if _summary else "checkpoint_only"
@@ -7096,6 +7105,7 @@ def create_app(
                 _context_events_path, "memory_served_live",
                 task_id=task.task_id, project=_project,
                 memory_served=_served,
+                **({"review_history": _review_history} if _review_history else {}),
             )
         except Exception:
             logger.exception("dispatcher: ADR-001 receipt failed for %s", task.task_id)
