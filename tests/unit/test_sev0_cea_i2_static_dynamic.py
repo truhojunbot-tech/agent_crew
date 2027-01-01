@@ -450,9 +450,11 @@ def test_static_requeue_callers_are_inventoried():
     #     server.py:8842 (HTTP GET /tasks/next record_dispatch_locked)
     # #1010 adds two pre-post requeues, both before any request is posted:
     #   - chatgpt_review.py request_thread_unreadable, request_intent_locked
+    # #1573 adds one pre-post requeue in chatgpt_review.py: PR files unreadable after the claim,
+    # before any request is posted.
     # #1229: publish_review returns a mismatched builder claim. at_acquire
     # requeues the owner to reconcile, join or begin an integration review wait.
-    assert calls == {"auto_batch.py": 4, "chatgpt_review.py": 5, "claude_cloud.py": 6,
+    assert calls == {"auto_batch.py": 4, "chatgpt_review.py": 6, "claude_cloud.py": 6,
                      "cli.py": 1, "mcp_server.py": 1, "server.py": 13}, calls
 
 
