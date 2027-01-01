@@ -49,7 +49,7 @@ from typing import Callable, List, Optional
 from agent_crew import github as _github
 from agent_crew import lineage_human_gate as gate
 from agent_crew import review_history
-from agent_crew.protocol import TaskRequest, TaskResult
+from agent_crew.protocol import TaskRequest, TaskResult, normalize_pr_number
 from agent_crew.queue import (
     TERMINAL_TASK_STATUSES,
     AdmissionRefused,
@@ -437,7 +437,7 @@ _TEXT_CAP = 6000
 
 @dataclass(frozen=True)
 class _Lineage:
-    #: the oldest implement ancestor: its description is the spec
+    #: the oldest implement ancestor of this item, up to an approval of another item
     root: Optional[TaskRequest] = None
     #: the newest implement ancestor: the change under review
     nearest: Optional[TaskRequest] = None
@@ -461,6 +461,12 @@ def _lineage(conn, task: TaskRequest) -> _Lineage:
             break
         parent = TaskQueue._task_from_row(row, include_findings=False)
         parent_context = parent.context if isinstance(parent.context, dict) else {}
+        if (root is not None and parent.task_type == "review"
+                and parent.status == "completed" and parent.verdict == "approve"):
+            review_pr = normalize_pr_number(parent.pr_number or parent_context.get("pr_number"))
+            item_pr = normalize_pr_number(root.pr_number or root.context.get("pr_number"))
+            if parent.branch != root.branch or (review_pr and item_pr and review_pr != item_pr):
+                break
         if parent.task_type == "implement":
             root = parent
             nearest = nearest or parent
@@ -684,7 +690,7 @@ def _request_body(queue, task, task_repo, pr_number, sha, pull, files, thread, p
     scope = dict(sha=sha, pr_number=pr_number, repo=task_repo, base_sha=base,
                  kind=artifact["kind"], scope=artifact["scope"], issue_link=issue,
                  root_known=bool(evidence and lineage.root and acceptance.strip()
-                                 and lineage.root.task_id == evidence["root"]),
+                                 and lineage.root.task_id in evidence["edges"]),
                  coordinator=explicit,
                  acceptance_digest=_digest(_canonical([acceptance.strip(), correction[1:], explicit])))
     return _seal(dict(task_id=task.task_id, sha=sha, pr_number=pr_number, repo=task_repo,
