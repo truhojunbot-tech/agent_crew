@@ -900,7 +900,7 @@ def dispatch_chatgpt_review(
         history_event = {}
         request = _request_body(queue, task, task_repo, pr_number, sha, pull, files,
                                 carrier, producer, now, history_event, file_seconds,
-                                gh if file_client is not gh else None, lookup_seconds=lookup_seconds)
+                                gh if file_client is not gh else None, lookup_seconds)
         if request is None:
             queue.patch_context(task.task_id, {"push_not_before": now + 60})
             queue.requeue(task.task_id)

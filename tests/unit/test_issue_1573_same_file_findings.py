@@ -113,6 +113,31 @@ def test_lookup_budget(queue, gh, send_pane, monkeypatch, tmp_path, config, budg
     assert reads == [(budget, budget)]
 
 
+@pytest.mark.parametrize("module,name,keyword_only", [
+    pytest.param(chatgpt, "_request_body", False, id="request-body"),
+    pytest.param(review_history, "review_findings", True, id="review-findings"),
+    pytest.param(review_history, "_same_file", False, id="same-file"),
+])
+def test_lookup_argument_forwarding(queue, gh, monkeypatch, tmp_path, module, name, keyword_only):
+    """Keep positional wrappers working and respect review_findings' keyword-only options."""
+    (tmp_path / "limits.json").write_text('{"same_file_lookup_seconds": 7}')
+    hand(queue)
+    original = getattr(module, name)
+    seen = []
+
+    def positional(*args):
+        seen.append(args[-1])
+        return original(*args)
+
+    def keyword(*args, lookup_seconds, **kwargs):
+        seen.append(lookup_seconds)
+        return original(*args, lookup_seconds=lookup_seconds, **kwargs)
+
+    monkeypatch.setattr(module, name, keyword if keyword_only else positional)
+    assert chatgpt.dispatch_chatgpt_review(queue, gh=gh).action == "dispatched"
+    assert seen == [7]
+
+
 def test_edit_during_chatgpt_read_applies_to_next_dispatch(queue, gh, monkeypatch, tmp_path):
     past(queue)
     path = tmp_path / "limits.json"
