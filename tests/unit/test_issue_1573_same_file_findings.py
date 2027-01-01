@@ -3,11 +3,13 @@
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from agent_crew import chatgpt_review as chatgpt
 from agent_crew import github, review_history
+from agent_crew.protocol import TaskRequest
 from tests.review_dispatch import capture_review  # noqa: F401
 from tests.unit.test_issue_1000_chatgpt_reviewer import (  # noqa: F401
     PR,
@@ -34,7 +36,7 @@ def lookup(monkeypatch, gh):
     gh.pull_files = lambda *_: paths
 
     def api(path, timeout):
-        assert 0 < timeout <= 2
+        assert 0 < timeout <= 30
         if path == f"repos/{REPO}/pulls/{PR}":
             return pull
         if path == f"repos/{REPO}/pulls/{PR}/files?per_page=100&page=1":
@@ -73,18 +75,68 @@ def test_files_unavailable(queue, gh, send_pane, lookup):
     assert "## Changed files (unavailable)" in body
 
 
-def test_two_second_budget(queue, gh, send_pane, monkeypatch):
+@pytest.mark.parametrize("config,budget,elapsed", [
+    (None, 10, 3), (None, 10, 10.01), ("{", 10, 3),
+    ('{"same_file_lookup_seconds": 31}', 10, 3), ('{"round_cap": 1}', 10, 3),
+    ('{"same_file_lookup_seconds": 1}', 1, 1.01),
+    ('{"same_file_lookup_seconds": 12}', 12, 11),
+])
+def test_lookup_budget(queue, gh, send_pane, monkeypatch, tmp_path, config, budget, elapsed):
     past(queue)
-    clock = [0.]
-    monkeypatch.setattr(review_history, "monotonic", lambda: time.monotonic() + clock[0])
+    # send_pane uses a separate copy of the queue in reviewer/.
+    if config is not None:
+        for project in (tmp_path, tmp_path / "reviewer"):
+            (project / "limits.json").write_text(config)
+    clock = SimpleNamespace(now=0)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(review_history, "monotonic", clock.monotonic)
+    monkeypatch.setattr(github, "time", clock)
+    pages = github._pull_file_pages
+    reads = []
+
+    def record(repo, pr, timeout, *, deadline):
+        reads.append((timeout, deadline - clock.now))
+        return pages(repo, pr, timeout, deadline=deadline)
+
+    monkeypatch.setattr(github, "_pull_file_pages", record)
     files = gh.pull_files
 
-    def late(*args):
-        clock[0] += 2.01
+    def delayed(*args):
+        clock.now += elapsed
         return files(*args)
 
-    gh.pull_files = late
-    send(queue, gh, send_pane, "timeout", ())
+    gh.pull_files = delayed
+    if elapsed >= budget:
+        send(queue, gh, send_pane, "timeout", ())
+    else:
+        send(queue, gh, send_pane)
+    assert reads == [(budget, budget)]
+
+
+def test_edit_during_chatgpt_read_applies_to_next_dispatch(queue, gh, monkeypatch, tmp_path):
+    past(queue)
+    path = tmp_path / "limits.json"
+    path.write_text('{"same_file_lookup_seconds": 4}')
+    budgets = []
+    for name in ("pull", "comments", "viewer_login", "post_comment"):
+        monkeypatch.setattr(chatgpt.GhClient, name, staticmethod(getattr(gh, name)))
+
+    def api(client, args):
+        budgets.append(client.timeout)
+        path.write_text('{"same_file_lookup_seconds": 1}')
+        return PATH if client.timeout >= 3 else None
+
+    monkeypatch.setattr(chatgpt.GhClient, "_api", api)
+    monkeypatch.setattr(review_history, "monotonic", lambda: sum(min(3, t) for t in budgets))
+    for task_id, pr, reason in (("first", PR, "shown"), ("second", PR + 1, "timeout")):
+        queue.enqueue(TaskRequest(task_id, "review", "Check the PR", project="agent_crew",
+                                  context={"pr_number": pr, "repo": REPO, "reviewed_sha": SHA}))
+        assert chatgpt.dispatch_chatgpt_review(queue).action == "dispatched"
+        frozen, = [e for e in queue.get_exec_state(task_id)["events"]
+                   if e["event"] == chatgpt.REVIEW_REQUEST_FROZEN_EVENT]
+        assert frozen["review_history"]["same_file"]["reason"] == reason
+        assert (HEADER in gh.posted[-1][2]) == (reason == "shown")
+    assert budgets == [4, 1]
 
 
 def test_bad_rows_do_not_hide_lists_and_strings(queue, gh, send_pane):
@@ -242,13 +294,13 @@ def test_tree_lookup_does_not_hold_write_lock(queue, gh, send_pane, lookup, monk
     pytest.param("pane", "request_changes", True, 0, "shown", id="pane-repeat"),
     pytest.param("pane", "approve", True, 0, "approved", id="pane-approved"),
     pytest.param("chatgpt", None, True, 0, "no_match", id="chatgpt-round-zero"),
-    pytest.param("chatgpt", None, True, 3, "timeout", id="chatgpt-first-slow"),
+    pytest.param("chatgpt", None, True, 11, "timeout", id="chatgpt-first-slow"),
     pytest.param("chatgpt", None, False, 3, "disabled", id="chatgpt-disabled"),
     pytest.param("chatgpt", "request_changes", False, 3, "shown", id="chatgpt-repeat-disabled"),
     pytest.param("chatgpt", "request_changes", True, 1, "shown", id="chatgpt-repeat-fast"),
-    pytest.param("chatgpt", "request_changes", True, 3, "shown", id="chatgpt-repeat"),
-    pytest.param("chatgpt", "approve", True, 3, "approved", id="chatgpt-approved"),
-    pytest.param("chatgpt", "counter", True, 3, "no_prior_review", id="chatgpt-counter"),
+    pytest.param("chatgpt", "request_changes", True, 11, "shown", id="chatgpt-repeat"),
+    pytest.param("chatgpt", "approve", True, 11, "approved", id="chatgpt-approved"),
+    pytest.param("chatgpt", "counter", True, 11, "no_prior_review", id="chatgpt-counter"),
     pytest.param("chatgpt", "request_changes", True, 31, None, id="chatgpt-unavailable"),
 ])
 def test_review_round_dispatch(queue, gh, send_pane, monkeypatch, sender, previous, enabled,
@@ -284,7 +336,7 @@ def test_review_round_dispatch(queue, gh, send_pane, monkeypatch, sender, previo
         result = chatgpt.dispatch_chatgpt_review(queue, gh=None)
         if reason is None:
             assert result.action == "github_unavailable" and not gh.posted
-            assert budgets == [2, 30] and queue.get_task("manual").status == "pending"
+            assert budgets == [10, 30] and queue.get_task("manual").status == "pending"
             return
         assert result.action == "dispatched", (result, budgets)
         assert len(gh.posted) == 1
@@ -292,8 +344,8 @@ def test_review_round_dispatch(queue, gh, send_pane, monkeypatch, sender, previo
         frozen, = [e for e in queue.get_exec_state("manual")["events"]
                    if e["event"] == chatgpt.REVIEW_REQUEST_FROZEN_EVENT]
         receipt = frozen["review_history"]
-        expected_reads = [2] if enabled else [30]
-        if enabled and previous and seconds > 2:
+        expected_reads = [10] if enabled else [30]
+        if enabled and previous and seconds > 10:
             expected_reads.append(30)
         assert budgets == expected_reads
         assert ("## Changed files (unavailable)" in message) == (reason == "timeout")

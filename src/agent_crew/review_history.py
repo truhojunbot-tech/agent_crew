@@ -7,7 +7,7 @@ from collections import Counter
 from contextlib import closing, nullcontext
 from time import monotonic
 
-from agent_crew import github
+from agent_crew import github, limits
 from agent_crew.github import _repo_slug
 from agent_crew.memory_capture import _redact
 from agent_crew.protocol import normalize_pr_number
@@ -18,7 +18,7 @@ _CUT = "\n> [truncated]"
 
 
 def review_findings(queue, task, repo, *, conn=None, before=None, pull=None, files=None,
-                    file_seconds=0):
+                    file_seconds=0, lookup_seconds=None):
     """Return (optional prompt block, event fields). Never require history to dispatch."""
     absent = {"prior_review_task_id": None}
     try:
@@ -53,7 +53,8 @@ def review_findings(queue, task, repo, *, conn=None, before=None, pull=None, fil
                 if task.context.get("fix_round"):
                     return None, event
                 block, event["same_file"] = _same_file(
-                    db, task, repo, pr, before, pull, files, file_seconds)
+                    db, task, repo, pr, before, pull, files, file_seconds,
+                    lookup_seconds or same_file_limit(queue))
                 return block, event
 
         if verdict != "request_changes":
@@ -87,6 +88,11 @@ def review_findings(queue, task, repo, *, conn=None, before=None, pull=None, fil
 def same_file_enabled():
     return os.getenv("AGENT_CREW_SAME_FILE_FINDINGS", "on").strip().lower() not in {
         "0", "no", "off", "false"}
+
+
+def same_file_limit(queue):
+    return (limits.get_limit(os.path.dirname(queue.db_path), "same_file_lookup_seconds")
+            if same_file_enabled() else None)
 
 
 def _candidates(db, task, repo, pr, before):
@@ -135,13 +141,15 @@ def _unique_names(repo, sha, files, deadline):
             if counts[name := path.rsplit("/", 1)[-1]] == 1}
 
 
-def _same_file(db, task, repo, pr, before, pull, files, file_seconds):
+def _same_file(db, task, repo, pr, before, pull, files, file_seconds, lookup_seconds):
     def skip(reason):
         return None, {"reason": reason, "review_task_ids": []}
 
-    if not same_file_enabled():
+    if lookup_seconds is None:
         return skip("disabled")
-    deadline = monotonic() + 2 - file_seconds
+    if file_seconds >= lookup_seconds:
+        return skip("timeout")
+    deadline = monotonic() + lookup_seconds - file_seconds
     try:
         candidates = list(_candidates(db, task, repo, pr, before))
         if monotonic() >= deadline:
@@ -151,7 +159,7 @@ def _same_file(db, task, repo, pr, before, pull, files, file_seconds):
         if pull is None:  # Pane. ChatGPT already read both for the request.
             pull = github._landing_api(f"repos/{repo}/pulls/{pr}", deadline - monotonic())
             files = []
-            for page in github._pull_file_pages(repo, pr, 2, deadline=deadline):
+            for page in github._pull_file_pages(repo, pr, lookup_seconds, deadline=deadline):
                 if page is None:
                     files = None
                     break
