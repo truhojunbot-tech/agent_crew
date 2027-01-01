@@ -201,7 +201,8 @@ def test_first_review_unchanged(queue, gh, send_pane):
     hand(queue)
     now = time.time()
     (pane, body), event = both(queue, "manual", send_pane, gh, now)
-    assert event == {"prior_review_task_id": None, "reason": "no_prior_review"}
+    assert event == {"prior_review_task_id": None, "reason": "no_prior_review",
+                     "same_file": {"reason": "no_match", "review_task_ids": []}}
     assert "\n\nCheck the PR\n=== END TASK ===" in pane
     pull = gh.pull(REPO, PR)
     request = queue.review_request_state("manual", SHA)[1]

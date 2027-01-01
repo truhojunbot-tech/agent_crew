@@ -1,7 +1,13 @@
-"""Render the most recent completed review of this repository and PR at dispatch."""
+"""Select and quote review history at dispatch."""
 import json
+import os
+import re
+import sqlite3
+from collections import Counter
 from contextlib import closing, nullcontext
+from time import monotonic
 
+from agent_crew import github
 from agent_crew.github import _repo_slug
 from agent_crew.memory_capture import _redact
 from agent_crew.protocol import normalize_pr_number
@@ -11,7 +17,8 @@ _LIMIT = 12_000
 _CUT = "\n> [truncated]"
 
 
-def prior_review_findings(queue, task, repo, *, conn=None, before=None):
+def review_findings(queue, task, repo, *, conn=None, before=None, pull=None, files=None,
+                    file_seconds=0):
     """Return (optional prompt block, event fields). Never require history to dispatch."""
     absent = {"prior_review_task_id": None}
     try:
@@ -42,7 +49,12 @@ def prior_review_findings(queue, task, repo, *, conn=None, before=None):
                 if _repo_slug(str(declared or remote or "")).lower() == repo:
                     break
             else:
-                return None, dict(absent, reason="no_prior_review")
+                event = dict(absent, reason="no_prior_review")
+                if task.context.get("fix_round"):
+                    return None, event
+                block, event["same_file"] = _same_file(
+                    db, task, repo, pr, before, pull, files, file_seconds)
+                return block, event
 
         if verdict != "request_changes":
             return None, dict(absent, reason="approved" if verdict == "approve" else "no_verdict")
@@ -70,3 +82,131 @@ def prior_review_findings(queue, task, repo, *, conn=None, before=None):
         return None, dict(absent, reason="malformed")
     except Exception as exc:  # noqa: BLE001 - optional history must never abort dispatch
         return None, dict(absent, reason="locked" if is_sqlite_locked_error(exc) else "read_error")
+
+
+def same_file_enabled():
+    return os.getenv("AGENT_CREW_SAME_FILE_FINDINGS", "on").strip().lower() not in {
+        "0", "no", "off", "false"}
+
+
+def _candidates(db, task, repo, pr, before):
+    rows = db.execute("""
+        SELECT t.task_id, coalesce(json_extract(t.context, '$.pr_number'), t.pr_number),
+               t.findings, json_extract(t.context, '$.repo'), a.repo_url,
+               max(coalesce(t.result_posted_at, 0), coalesce(t.status_changed_at, 0)) AS ended
+        FROM tasks t LEFT JOIN task_attribution a USING (task_id)
+        WHERE t.task_type='review' AND t.status='completed' AND t.verdict='request_changes'
+          AND json_valid(t.context) AND t.task_id != :id AND ended > 0
+          AND ended < coalesce(:before, (SELECT dispatched_at FROM tasks WHERE task_id=:id))
+        ORDER BY ended DESC, t.rowid DESC
+    """, {"id": task.task_id, "before": before})
+    for source, number, raw, declared, remote, _ in rows:
+        if _repo_slug(str(declared or remote or "")).lower() != repo:
+            continue
+        try:
+            other = normalize_pr_number(number)
+            if not other or other == pr:
+                continue
+            items = json.loads(raw)
+            if isinstance(items, str):
+                items = [items]
+            if isinstance(items, list) and all(isinstance(f, str) for f in items):
+                "".join(items).encode()  # Reject malformed Unicode before ranking the row.
+                for finding in items:
+                    yield other, source, finding
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            continue
+
+
+def _terms(text):
+    return set(re.findall(r"\w{3,}", text.lower()))
+
+
+def _unique_names(repo, sha, files, deadline):
+    """Only a complete tree at this head can establish basename uniqueness."""
+    if not sha or monotonic() >= deadline:
+        return set()
+    tree = github._landing_api(f"repos/{repo}/git/trees/{sha}?recursive=1", deadline - monotonic())
+    if not tree or tree.get("truncated") is not False:
+        return set()
+    blobs = {item["path"] for item in tree["tree"] if item["type"] == "blob"}
+    counts = Counter(path.rsplit("/", 1)[-1] for path in blobs)
+    return {name for path in blobs.intersection(files)
+            if counts[name := path.rsplit("/", 1)[-1]] == 1}
+
+
+def _same_file(db, task, repo, pr, before, pull, files, file_seconds):
+    def skip(reason):
+        return None, {"reason": reason, "review_task_ids": []}
+
+    if not same_file_enabled():
+        return skip("disabled")
+    deadline = monotonic() + 2 - file_seconds
+    try:
+        candidates = list(_candidates(db, task, repo, pr, before))
+        if monotonic() >= deadline:
+            return skip("timeout")
+        if not candidates:
+            return skip("no_match")
+        if pull is None:  # Pane. ChatGPT already read both for the request.
+            pull = github._landing_api(f"repos/{repo}/pulls/{pr}", deadline - monotonic())
+            files = []
+            for page in github._pull_file_pages(repo, pr, 2, deadline=deadline):
+                if page is None:
+                    files = None
+                    break
+                files.extend(entry["filename"] for entry in page)
+        if monotonic() >= deadline:
+            return skip("timeout")
+        if not files or not pull or pull.get("changed_files", len(files)) != len(files):
+            return skip("files_unavailable")
+        sha = (pull.get("head") or {}).get("sha")
+        if task.context.get("reviewed_sha") and task.context["reviewed_sha"] != sha:
+            return skip("head_mismatch")
+
+        paths = {path for path in files if "/" in path}
+        names = {path.rsplit("/", 1)[-1] for path in files}
+        names -= {"__init__.py", "README.md", "conftest.py"}
+        if not paths and not names:
+            return skip("no_match")
+        pattern = re.compile(r"(?<![\w./\\-])(?:\./)?(" +
+                             "|".join(map(re.escape, sorted(paths | names))) +
+                             r")(?![\w/\\-]|\.[\w.])")
+        queries = [_terms(text or "") for text in (pull.get("title"), pull.get("body"), " ".join(files))]
+        unique = None
+        best = {}
+        for other, source, finding in candidates:
+            if monotonic() >= deadline:
+                return skip("timeout")
+            matches = set(pattern.findall(finding))
+            if not matches & paths:
+                if not matches & names:
+                    continue
+                if unique is None:
+                    unique = _unique_names(repo, sha, files, deadline)
+                if not matches & unique:
+                    continue
+            # Score each field separately so a long PR body cannot drown out the title.
+            words = _terms(finding)
+            score = sum(len(q & words) / max(1, len(q) * len(words)) ** 0.5 for q in queries)
+            if other not in best or score > best[other][0]:
+                best[other] = score, source, finding
+
+        if monotonic() >= deadline:
+            return skip("timeout")
+        if not best:
+            return skip("no_match")
+        lines = ["PAST FINDINGS ON THESE FILES (other PRs, check whether the same defect exists here)"]
+        ids = []
+        for other in sorted(best, key=lambda n: -best[n][0])[:3]:
+            _, source, finding = best[other]
+            ids.append(source)
+            text = _redact(finding)
+            lines.extend("> " + line for line in f"PR #{other} ({source})\n{text[:4000]}".splitlines())
+            if len(text) > 4000:
+                lines.append("> [truncated]")
+        return "\n".join(lines), {"reason": "shown", "review_task_ids": ids}
+    except sqlite3.Error:
+        return skip("read_error")
+    except Exception:  # noqa: BLE001 - optional history cannot prevent dispatch
+        return skip("timeout" if monotonic() >= deadline else "files_unavailable")
