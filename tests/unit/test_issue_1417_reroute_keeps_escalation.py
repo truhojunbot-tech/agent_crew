@@ -93,6 +93,7 @@ def _setup_crew_with_roles(
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     base = tmp_path / PROJECT
     base.mkdir(exist_ok=True)
+    (base / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     worktree = tmp_path / "wt"
     worktree.mkdir(exist_ok=True)
     state = base / "state.json"

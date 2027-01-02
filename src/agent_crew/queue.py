@@ -3528,6 +3528,21 @@ class TaskQueue:
             conn.close()
         return auth
 
+    def _verify_crew_delegation_in_txn(self, conn, fields: dict) -> None:
+        from agent_crew import limits as _limits
+        from agent_crew import lineage_human_gate as _lhg
+
+        path = str(self._db_path or "")
+        project_dir = os.path.dirname(os.path.abspath(path)) if path and path != ":memory:" else ""
+        authorizer = fields.get("authorizer")
+        try:
+            signer, = _lhg.lineage_authorizers(fields["project"])
+        except _lhg.LineageAuthorityError:
+            signer = None
+        if not authorizer or signer != authorizer or _limits.get_string_limit(project_dir, "auto_first_extra_round") != authorizer:
+            conn.rollback()
+            raise LineageHumanGateError(fields["review_task_id"], "auto_extra_round_delegation_changed")
+
     def _round_policy_version(self):
         """Detect snapshot replacement or a high-water mark advance while waiting."""
         reader = self._cea_providers.get("snapshots")
@@ -4005,6 +4020,13 @@ class TaskQueue:
                           and receipt.get("binding", {}).get("matched_capability"))
         if not gate.proceed and not owner_conflict:
             raise AdmissionRefused(gate)
+        extra_grant = context.get("technical_extra_round")
+        if (task.task_type == "implement"
+                and isinstance(extra_grant, dict) and extra_grant.get("issued_by") == "crew"
+                and receipt.get("decision") == "BLOCK"
+                and isinstance(reason, dict) and reason.get("code") == self.IMPLEMENT_SLOT_BUSY):
+            raise LineageHumanGateError(
+                context.get("prev_task_id") or task.task_id, self.IMPLEMENT_SLOT_BUSY)
         if owner_conflict:
             context["owner_conflict"] = {
                 "intent_hash": receipt["intent_hash"],
@@ -4110,6 +4132,8 @@ class TaskQueue:
                 if parent_id := _cea_lineage_parent_from_ctx(context):
                     binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
+                    if grant[1].get("issued_by") == "crew":
+                        self._verify_crew_delegation_in_txn(conn, grant[1])
                     event_id = record_lineage_extra_round(conn, grant, verified_snapshot=policy)
                     fields = grant[1]
                     if fields["grant_kind"] == "design_rebuild_round":
@@ -5887,8 +5911,12 @@ class TaskQueue:
                         context["risk_declaration"] = root_context["risk_declaration"]
             if refusal is None and task.task_type == "implement":
                 cap = self._max_open_implement()
+                extra_grant = context.get("technical_extra_round")
+                crew_extra = (ingress == "cascade.fix" and isinstance(extra_grant, dict)
+                              and extra_grant.get("issued_by") == "crew")
                 is_system_successor = (
-                    _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE
+                    not crew_extra
+                    and _successor_provenance is _CEA_SYSTEM_SUCCESSOR_PROVENANCE
                     and (_cea_is_lineage_successor(task, context)
                          or (ingress == "cascade.fix" and context.get("fix_round") is not None
                              and context.get("prev_task_id")))
@@ -10753,6 +10781,7 @@ class TaskQueue:
             return False
         model = pool_signal.resolve_gemini_task_model(context, agent=gemini_agents[0])
         signal = pool_signal.read_pool_signal(
+            state_dir=os.path.dirname(os.path.abspath(self.db_path)),
             pool=pool_signal.GEMINI_POOL, gemini_model=model)
         if signal["rule"] == pool_signal.OPEN:
             return False

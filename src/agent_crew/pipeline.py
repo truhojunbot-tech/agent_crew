@@ -35,10 +35,15 @@ from agent_crew.fallback import (
     default_agent_for_role,
 )
 from agent_crew.failure_kind import FailureKind, exception_failure_kind
+from agent_crew import limits as _limits
 from agent_crew.lineage_human_gate import (
     DESIGN_ARTIFACT_KIND,
+    LineageAuthorityError,
     LineageHumanGateError,
+    _comment_id,
+    _reply_comment_id,
     design_rebuild_stamp,
+    lineage_authorizers,
 )
 from agent_crew.loop import _resolve_verdict, handle_test_result
 from agent_crew.role_mapping import default_agent_for_role as baseline_agent_for_role
@@ -2055,6 +2060,197 @@ def _findings_block(findings: list) -> str:
     return "\n".join(f"- {finding}" for finding in findings if str(finding).strip())
 
 
+_SUPERSEDE_PHRASE_RE = re.compile(
+    r"\b(supersed)(e|es|ed|ing)\b(?=[^#\n]{0,48}?(?:#|pull/)\s?[1-9][0-9]*)", re.IGNORECASE)
+
+
+def _build_fix_task(queue: TaskQueue, review_task: TaskRequest, review_result: TaskResult,
+                    tasks_by_id: dict, *, cascade_branch: str, pr_number, fix_round: int,
+                    max_rounds: int, failed_test: bool, fix_round_grant: int | None,
+                    pane_map: dict | None, extra_round: bool = False):
+    """Build description and context shared by automatic and crew x1 fix rows."""
+    review_task_id = review_task.task_id
+    review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+    findings = list(review_result.findings or [])
+    if failed_test:
+        script = (review_result.error_info or {}).get("script_test") if isinstance(
+            review_result.error_info, dict) else None
+        if isinstance(script, dict):
+            for node_id in script.get("new_failures") or []:
+                finding = f"new failure: {node_id}"
+                if finding not in findings:
+                    findings.append(finding)
+    findings_text = _findings_block(findings)
+    summary = (review_result.summary or "").strip()
+
+    where = f"PR #{pr_number}" if pr_number else f"branch {cascade_branch!r}"
+    round_label = (f"automated first extra round x1, round {fix_round}"
+                   if extra_round else f"automated fix round {fix_round}/{max_rounds}")
+    parts = [
+        (f"Fix {where} per {review_task_id} "
+         f"{'test failure' if failed_test else 'request_changes'} ({round_label})."),
+    ]
+    for label, key in (("Source request", "chatgpt_request"),
+                       ("Review reply", "chatgpt_reply")):
+        source = review_ctx.get(f"{key}_url") or review_ctx.get(f"{key}_comment_id")
+        if source:
+            parts.append(f"{label}: {source}")
+    if review_ctx.get("reviewed_sha"):
+        parts.append(f"Reviewed head: {review_ctx['reviewed_sha']}")
+    if summary:
+        parts.append(f"\nReviewer summary: {summary}")
+    if findings_text:
+        parts.append(f"\nFindings to address:\n{findings_text}")
+    parts.append(
+        f"\nCommit to the SAME branch {cascade_branch!r} — do not open a "
+        f"new PR. Reproduce each finding before fixing it, and say so if one "
+        f"does not reproduce."
+    )
+    # #1518: fix the cause, not only the listed lines.
+    parts.append(
+        "\nFix the shared cause, not only the listed lines:\n"
+        "1. Name the shared cause behind the findings in one line.\n"
+        "2. List EVERY place in the changed code (the PR diff) with the same "
+        "cause, and mark each one safe (with why) or fixed.\n"
+        "3. Cover the list with ONE table-driven test, one row per place, "
+        "instead of one test per finding.\n"
+        "4. Put that list (place / safe or fixed / test row) in the PR body."
+    )
+    # #1040: the root's acceptance and test gate ride along verbatim and
+    # untruncated. Every round reads the ROOT, so r2+ do not duplicate it.
+    root_task = _lineage_root_implement(queue, review_task, tasks_by_id)
+    if root_task is None:
+        logger.warning(
+            f"auto_enqueue_fix: no root implement task found for "
+            f"{review_task_id} — fix description carries findings only (#1040)")
+    elif (root_task.description or "").strip():
+        parts.append(
+            f"\nParent acceptance and test gate (verbatim from "
+            f"{root_task.task_id}):\n"
+            f"{extract_acceptance_sections(root_task.description)}")
+
+    description = "\n".join(parts)
+    if extra_round:
+        description = _SUPERSEDE_PHRASE_RE.sub(r"\1-\2", description)
+    fix_context: dict = {
+        "prev_task_id": review_task_id, "fix_round": fix_round, "review_findings": findings,
+    }
+    root_ctx = (root_task.context if root_task is not None
+                and isinstance(root_task.context, dict) else {})
+    for key in ROOT_ACCEPTANCE_CONTEXT_KEYS:
+        if key in root_ctx:
+            fix_context[key] = root_ctx[key]
+    if failed_test:
+        fix_context["feedback"] = findings_text
+    if fix_round_grant is not None:
+        fix_context[FIX_ROUND_GRANT_KEY] = fix_round_grant
+    inherited_tier = review_ctx.get("risk_tier")
+    if type(inherited_tier) is int and 0 <= inherited_tier <= 3:
+        fix_context["risk_tier"] = inherited_tier
+    if pr_number is not None:
+        fix_context["pr_number"] = pr_number
+    copy_keys = (("no_tester", "issue", "issue_url", "repo") if extra_round
+                 else ("no_tester", "issue", "issue_title", "issue_body", "issue_url", "repo"))
+    for key in copy_keys:
+        if review_ctx.get(key) is not None:
+            fix_context[key] = review_ctx[key]
+    inherited = _fix_implementer_binding(queue, review_task, tasks_by_id,
+                                         review_ctx.get("implementer_agent"))
+    implementer_agent = inherited or (default_agent_for_role("implementer", pane_map) if pane_map else None)
+    if implementer_agent:
+        fix_context["implementer_agent"] = implementer_agent
+    _carry_lineage_intent(fix_context, review_task, "implementer")
+    if extra_round:
+        fix_context.pop("issue_title", None)
+        fix_context.pop("issue_body", None)
+    if not fix_context.get("agent_override") and inherited:
+        fix_context["agent_override"] = inherited
+    return description, fix_context, findings_text, summary, root_task
+
+
+def _try_auto_first_extra_round(queue: TaskQueue, review_task: TaskRequest,
+                                tasks_by_id: dict, build_fix, *,
+                                cascade_branch: str, pr_number, fix_round: int,
+                                server_project: str | None, stop_reason: str,
+                                coordinator_notify_fn=None) -> tuple[str | None, bool, str | None]:
+    """Write the one crew-issued x1 row after fix_rounds_exhausted (#1586)."""
+    review_task_id = review_task.task_id
+    x1_id = f"{fix_task_id(review_task_id, fix_round)}-x1"
+    if queue.get_task(x1_id) is not None:
+        return None, True, None
+    db_path = str(getattr(queue, "_db_path", "") or "")
+    project_dir = os.path.dirname(os.path.abspath(db_path)) if db_path and db_path != ":memory:" else ""
+    configured = _limits.get_string_limit(project_dir, "auto_first_extra_round")
+    if not configured:
+        return None, False, None
+    project = _successor_project(queue, review_task, server_project)
+    try:
+        signer, = lineage_authorizers(project)
+    except LineageAuthorityError as exc:
+        return None, False, f"invalid_technical_extra_round:authorizer:{exc}"
+    if configured != signer:
+        return None, False, "invalid_technical_extra_round:authorizer"
+    review_ctx = review_task.context if isinstance(review_task.context, dict) else {}
+    finding_id = _reply_comment_id(review_ctx.get("chatgpt_reply_comment_id"))
+    if finding_id is None:
+        return None, False, None
+    description, fix_context, findings_text, _summary, root_task = build_fix(extra_round=True)
+    inherited_risk: dict = {}
+    _inherit_root_risk(tasks_by_id, review_task, inherited_risk)
+    if "risk_declaration" not in inherited_risk:
+        return None, False, "unknown_capability"
+    repo_slug, issue_num = str(fix_context.get("repo") or "").strip(), fix_context.get("issue", fix_context.get("issue_number"))
+    pr_num, reviewed_sha = normalize_pr_number(pr_number), str(review_ctx.get("reviewed_sha") or "").strip()
+    reply_url, findings_trimmed = str(review_ctx.get("chatgpt_reply_url") or "").strip(), findings_text.strip()
+    if (not findings_trimmed or not reviewed_sha or not repo_slug or type(issue_num) is not int or issue_num <= 0
+            or pr_num is None or root_task is None or not reply_url
+            or not reply_url.endswith(f"issuecomment-{finding_id}") or _comment_id(reply_url) != finding_id):
+        return None, False, "auto_x1_incomplete_row"
+    retry_on_sqlite_lock(queue.record_successor_refusal, review_task_id, stop_reason)
+    fix_context["risk_declaration"] = inherited_risk["risk_declaration"]
+    fix_context["technical_extra_round"] = {
+        "grant_kind": "technical_extra_round", "authority_version": "405-v1.1",
+        "issue": f"{repo_slug}#{issue_num}", "source": "owner:17253", "authorizer": configured,
+        "issued_by": "crew", "finding": finding_id, "task_id": x1_id, "decision": reply_url,
+        "failure_rca": {
+            "finding": finding_id, "category": "UNKNOWN", "evidence_ref": review_task_id,
+            "observed": f"Review {review_task_id} refused head {reviewed_sha[:8]}. Findings:\n{findings_trimmed}",
+            "expected": f"Head of PR #{pr_num} meets the acceptance of root task {root_task.task_id}, and none of these findings occurs.",
+            "root_cause": "Unknown. The crew wrote this round and made no diagnosis.",
+            "corrective_strategy": "Reproduce each finding first. Then name the shared cause and fix every place with that cause.",
+            "next_proof": "A failing reproduction of each finding at the refused head, and one line that names the shared cause.",
+            "acceptance": "A review by another provider family approves the new head, and the crew test passes at that head.",
+        },
+    }
+    try:
+        _enqueue_with_inherited_risk(
+            queue, TaskRequest(task_id=x1_id, task_type="implement", description=description,
+                               branch=cascade_branch, context=fix_context, project=project),
+            tasks_by_id, review_task, ingress="cascade.fix",
+            successor_provenance=_CEA_SYSTEM_SUCCESSOR_PROVENANCE, coordinator_notify_fn=coordinator_notify_fn)
+    except (sqlite3.IntegrityError, TaskAlreadyExistsError):
+        if queue.get_task(x1_id) is None:
+            raise
+        return None, True, None
+    except LineageHumanGateError as exc:
+        return (None, True, None) if queue.get_task(x1_id) is not None else (None, False, exc.reason)
+    except AdmissionRefused as exc:
+        if queue.get_task(x1_id) is not None:
+            return None, True, None
+        code = None
+        if exc.receipt_id:
+            from agent_crew.cea import store as _cea_store
+            conn = queue._connect()
+            try:
+                rec = _cea_store.current_receipt(conn, exc.receipt_id)
+            finally:
+                conn.close()
+            code = ((rec or {}).get("reason") or {}).get("code") if isinstance(rec, dict) else None
+        return None, False, str(code or exc.gate.reason)
+    logger.info("auto_enqueue_fix: enqueued first extra round %s for %s", x1_id, review_task_id)
+    return x1_id, True, None
+
+
 #: Root-context keys that state how the work is accepted. A fix round is judged
 #: by the same contract as its root, so they are copied unchanged (#1040).
 ROOT_ACCEPTANCE_CONTEXT_KEYS = ("acceptance_verbatim", "verification_contract",
@@ -2518,6 +2714,13 @@ def auto_enqueue_fix(
                         else canary_reason), preserve_applied=True)
             except Exception:
                 logger.exception("auto_enqueue_fix: canary shadow receipt failed for %s", review_task_id)
+        def build_fix(*, extra_round: bool = False):
+            return _build_fix_task(
+                queue, review_task, review_result, tasks_by_id, cascade_branch=cascade_branch,
+                pr_number=pr_number, fix_round=fix_round, max_rounds=max_rounds,
+                failed_test=failed_test and not extra_round, fix_round_grant=fix_round_grant,
+                pane_map=pane_map, extra_round=extra_round)
+
         if max_rounds <= 0 or fix_round > max_rounds:
             if canary_fired:
                 counterfactual = {
@@ -2552,6 +2755,14 @@ def auto_enqueue_fix(
             # an extra round; only durable cap refusals can.
             grant_exhausted = (fix_round_grant is not None
                                and fix_round > fix_round_grant)
+            stop_reason = ("fix_grant_exhausted" if grant_exhausted
+                           else "fix_rounds_exhausted")
+            detail = (
+                f"round={fix_round} max={max_rounds}"
+                + (f" grant={fix_round_grant}" if fix_round_grant is not None else "")
+                + (f" inherited_rounds={inherited_rounds}" if inherited_rounds else "")
+            )
+            x1_id, x1_exists = None, False
             # Reviews and failed tests share the same durable refusal contract.
             if not canary_fired:
                 if grant_exhausted and not review_ctx.get("lineage_terminal_reason"):
@@ -2568,16 +2779,22 @@ def auto_enqueue_fix(
                         logger.exception(
                             "auto_enqueue_fix: fix_grant_exhausted event failed for %s",
                             review_task_id)
+                if not grant_exhausted and not failed_test:
+                    x1_id, x1_exists, x1_refusal = _try_auto_first_extra_round(
+                        queue, review_task, tasks_by_id, build_fix,
+                        cascade_branch=cascade_branch, pr_number=pr_number, fix_round=fix_round,
+                        server_project=server_project, stop_reason=stop_reason,
+                        coordinator_notify_fn=coordinator_notify_fn)
+                    if x1_refusal:
+                        detail = f"{detail} auto_x1_refused={x1_refusal}"
                 _record_successor_refused(
-                    queue, review_task_id,
-                    "fix_grant_exhausted" if grant_exhausted else "fix_rounds_exhausted",
-                    f"round={fix_round} max={max_rounds}"
-                    + (f" grant={fix_round_grant}" if fix_round_grant is not None else "")
-                    + (f" inherited_rounds={inherited_rounds}" if inherited_rounds else ""),
-                    coordinator_notify_fn)
+                    queue, review_task_id, stop_reason, detail, coordinator_notify_fn)
             if canary_fired:
                 _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
                                           "canary continuation held", coordinator_notify_fn)
+            if x1_exists or (not canary_fired and not grant_exhausted and not failed_test
+                             and queue.get_task(f"{fix_task_id(review_task_id, fix_round)}-x1") is not None):
+                return x1_id
             if failed_test:
                 # A failed test has no reviewer comment to publish.
                 return None
@@ -2609,17 +2826,7 @@ def auto_enqueue_fix(
                     logger.exception(f"auto_enqueue_fix: external_op_mark({_cop}) 실패")
             return None
 
-        findings = list(review_result.findings or [])
-        if failed_test:
-            script = (review_result.error_info or {}).get("script_test") if isinstance(
-                review_result.error_info, dict) else None
-            if isinstance(script, dict):
-                for node_id in script.get("new_failures") or []:
-                    finding = f"new failure: {node_id}"
-                    if finding not in findings:
-                        findings.append(finding)
-        findings_text = _findings_block(findings)
-        summary = (review_result.summary or "").strip()
+        description, fix_context, findings_text, summary, _root_task = build_fix()
         if not findings_text and not summary:
             logger.warning(
                 f"auto_enqueue_fix: review {review_task_id} requested changes with "
@@ -2628,93 +2835,6 @@ def auto_enqueue_fix(
             _record_successor_refused(queue, review_task_id, "no_actionable_findings",
                                       "fix successor stopped", coordinator_notify_fn)
             return None
-
-        where = (f"PR #{pr_number}" if pr_number
-                 else f"branch {cascade_branch!r}")
-        parts = [
-            f"Fix {where} per {review_task_id} "
-            f"{'test failure' if failed_test else 'request_changes'} "
-            f"(automated fix round {fix_round}/{max_rounds}).",
-        ]
-        for label, key in (("Source request", "chatgpt_request"),
-                           ("Review reply", "chatgpt_reply")):
-            source = review_ctx.get(f"{key}_url") or review_ctx.get(f"{key}_comment_id")
-            if source:
-                parts.append(f"{label}: {source}")
-        if review_ctx.get("reviewed_sha"):
-            parts.append(f"Reviewed head: {review_ctx['reviewed_sha']}")
-        if summary:
-            parts.append(f"\nReviewer summary: {summary}")
-        if findings_text:
-            parts.append(f"\nFindings to address:\n{findings_text}")
-        parts.append(
-            f"\nCommit to the SAME branch {cascade_branch!r} — do not open a "
-            f"new PR. Reproduce each finding before fixing it, and say so if one "
-            f"does not reproduce."
-        )
-        # #1518: fix the cause, not only the listed lines.
-        parts.append(
-            "\nFix the shared cause, not only the listed lines:\n"
-            "1. Name the shared cause behind the findings in one line.\n"
-            "2. List EVERY place in the changed code (the PR diff) with the same "
-            "cause, and mark each one safe (with why) or fixed.\n"
-            "3. Cover the list with ONE table-driven test, one row per place, "
-            "instead of one test per finding.\n"
-            "4. Put that list (place / safe or fixed / test row) in the PR body."
-        )
-        # #1040: the root's acceptance and test gate ride along verbatim and
-        # untruncated. Every round reads the ROOT, so r2+ do not duplicate it.
-        root_task = _lineage_root_implement(queue, review_task, tasks_by_id)
-        if root_task is None:
-            logger.warning(
-                f"auto_enqueue_fix: no root implement task found for "
-                f"{review_task_id} — fix description carries findings only (#1040)")
-        elif (root_task.description or "").strip():
-            parts.append(
-                f"\nParent acceptance and test gate (verbatim from "
-                f"{root_task.task_id}):\n"
-                f"{extract_acceptance_sections(root_task.description)}")
-
-        fix_context: dict = {
-            "prev_task_id": review_task_id,
-            "fix_round": fix_round,
-            "review_findings": findings,
-        }
-        root_ctx = (root_task.context if root_task is not None
-                    and isinstance(root_task.context, dict) else {})
-        for key in ROOT_ACCEPTANCE_CONTEXT_KEYS:
-            if key in root_ctx:
-                fix_context[key] = root_ctx[key]
-        if failed_test:
-            fix_context["feedback"] = findings_text
-        if fix_round_grant is not None:
-            # Carried as the lineage minimum, so a successor never widens it.
-            fix_context[FIX_ROUND_GRANT_KEY] = fix_round_grant
-        inherited_tier = review_ctx.get("risk_tier")
-        if type(inherited_tier) is int and 0 <= inherited_tier <= 3:
-            fix_context["risk_tier"] = inherited_tier
-        if pr_number is not None:
-            # #186: lets the dispatcher check out the PR head for this task.
-            fix_context["pr_number"] = pr_number
-        for key in ("no_tester", "issue", "issue_title", "issue_body",
-                    "issue_url", "repo"):
-            if review_ctx.get(key) is not None:
-                fix_context[key] = review_ctx[key]
-        # #1411 review: the lineage's own implementer (explicit, else the
-        # nearest implement row) is resolved before the pane_map default, and
-        # only it may pin the fix row -- a pane_map role holder is not a
-        # lineage fact and can name the reviewer.
-        inherited = _fix_implementer_binding(queue, review_task, tasks_by_id,
-                                             review_ctx.get("implementer_agent"))
-        implementer_agent = (
-            inherited
-            or (default_agent_for_role("implementer", pane_map) if pane_map else None)
-        )
-        if implementer_agent:
-            fix_context["implementer_agent"] = implementer_agent
-        _carry_lineage_intent(fix_context, review_task, "implementer")
-        if not fix_context.get("agent_override") and inherited:
-            fix_context["agent_override"] = inherited
 
         # EGD Step 2 (#51): carry the contract's recommended round budget next
         # to the cap actually in force, so the gap between them is measurable
@@ -2745,7 +2865,7 @@ def auto_enqueue_fix(
             _enqueue_with_inherited_risk(queue, TaskRequest(
                 task_id=fix_id,
                 task_type="implement",  # type: ignore[arg-type]
-                description="\n".join(parts),
+                description=description,
                 branch=cascade_branch,
                 context=fix_context,
                 project=_successor_project(queue, review_task, server_project),
