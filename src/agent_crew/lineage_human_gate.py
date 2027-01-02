@@ -2563,6 +2563,15 @@ _TERMINAL_MODELS = {
 }
 
 
+def _ranked_model(name, order):
+    """Return the listed id of a stored model name, or the name itself."""
+    base = re.sub(r" \([^()]*\)$", "", name)
+    for candidate in (name, base, re.sub(r"[ .]", "-", base.lower())):
+        if candidate in order:
+            return candidate
+    return name
+
+
 def _terminal_model_refusal(family, model, used):
     """Alfred's strongest-first order is the only source of model ranks."""
     raw = os.getenv("AGENT_CREW_TERMINAL_ESCALATION_MODELS")
@@ -2575,6 +2584,8 @@ def _terminal_model_refusal(family, model, used):
             or not all(isinstance(m, str) and m and m == m.strip() for m in order)
             or len(set(order)) != len(order)):
         return "terminal_cause_round:model_not_allowed"
+    # agy stores a display name: "Claude Opus 5.5 (High)" is claude-opus-5-5.
+    used = {(agent, _ranked_model(previous, order)) for agent, previous in used}
     if any(previous == model for _, previous in used):
         return "terminal_cause_round:model_reused"
     weaker = set(order[order.index(model) + 1:])
