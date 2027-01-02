@@ -2565,7 +2565,9 @@ _TERMINAL_MODELS = {
 
 def _ranked_model(name, order):
     """Return the listed id of a stored model name, or the name itself."""
-    base = re.sub(r" \([^()]*\)$", "", name)
+    if not isinstance(name, str):
+        return name
+    base = re.sub(r" \((?:minimal|low|medium|high|xhigh)\)$", "", name, flags=re.I)
     for candidate in (name, base, re.sub(r"[ .]", "-", base.lower())):
         if candidate in order:
             return candidate

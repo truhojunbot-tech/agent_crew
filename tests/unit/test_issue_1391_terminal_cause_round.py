@@ -189,6 +189,11 @@ def test_model_history_includes_reviews_and_earlier_grants(spent, monkeypatch):
     ('Claude Fable 5.1 (High)', 'claude-fable-5-1', 'model_reused'),
     ('Claude Fable 5.1 (High)', 'claude-opus-5-5', 'model_not_stronger'),
     ('Claude Opus 9 (High)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 ()', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (archived)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (High) (High)', 'claude-fable-5-1', 'model_not_stronger'),
+    (b'Claude Opus 5.5 (High)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (High)', 'Claude Fable 5.1 (High)', 'model_not_allowed'),
     ('gpt-6.3-astra (xhigh)', 'gpt-6.3-astra', 'model_reused'),
     ('Gemini Neon (XHigh)', 'Gemini Neon (High)', 'model_not_stronger'),
 ])
@@ -198,7 +203,7 @@ def test_display_name_has_the_rank_of_its_listed_model(monkeypatch, stored, requ
     order = {'claude': ['claude-fable-5-1', 'claude-opus-5-5'],
              'codex': ['gpt-6.3-astra'], 'gemini': ['Gemini Neon (High)']}
     monkeypatch.setenv(RANKING, json.dumps(order))
-    family = next(name for name, models in order.items() if requested in models)
+    family = {'c': 'claude', 'C': 'claude', 'g': 'codex', 'G': 'gemini'}[requested[0]]
     expected = reason and f'terminal_cause_round:{reason}'
     assert _terminal_model_refusal(family, requested, {(family, stored)}) == expected
 
@@ -206,9 +211,12 @@ def test_display_name_has_the_rank_of_its_listed_model(monkeypatch, stored, requ
 def test_terminal_round_after_a_review_stored_with_a_display_name(spent, monkeypatch):
     monkeypatch.setenv(RANKING, json.dumps(
         {'claude': ['new', 'claude-fable-5-1', 'claude-opus-5-5', 'old']}))
+    request = terminal(family='claude', model='new', triager_family='chatgpt')
+    for unknown in ('Claude Opus 5.5 ()', 'Claude Opus 5.5 (archived)', b'Claude Opus 5.5 (High)'):
+        spent.record_attribution('review4', agent='agy-claude', task_type='review', model=unknown)
+        denied(spent, request, 'model_not_stronger')
     spent.record_attribution('review4', agent='agy-claude', task_type='review',
                              model='Claude Opus 5.5 (High)')
-    request = terminal(family='claude', model='new', triager_family='chatgpt')
     assert spent.enqueue(request) == 'last'
 
 
