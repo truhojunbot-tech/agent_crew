@@ -25,7 +25,9 @@ from agent_crew.pipeline import auto_enqueue_fix, fix_task_id
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew.queue import (
     _CEA_SYSTEM_SUCCESSOR_PROVENANCE,
+    AdmissionRefused,
     PausedError,
+    TaskAlreadyExistsError,
     TaskQueue,
 )
 from tests.conftest import gemini_pace_signal
@@ -960,20 +962,32 @@ def test_case_13_1092_shadow_reads_x1_as_ordinary_automatic_step(env, monkeypatc
 # ── Case 14 ───────────────────────────────────────────────────────────────────
 
 
-def test_case_14_max_open_implement_slot_check(env):
-    _q_unused, project_dir, _ = env
-    _write_limits(project_dir, {"auto_first_extra_round": "agent_crew"})
+def _slot_queue(project_dir, cea_mode: str) -> TaskQueue:
     (project_dir / "state.json").write_text(json.dumps({
         "project": PROJECT, "max_open_implement": 1,
     }))
-    q = TaskQueue(
-        str(project_dir / "tasks.db"),
-        cea_config=EngineConfig(mode="test", enforce_codes=frozenset({"IMPLEMENT_SLOT_BUSY"})),
+    db = str(project_dir / "tasks.db")
+    if cea_mode == "off":
+        return TaskQueue(db)
+    codes = (frozenset({"IMPLEMENT_SLOT_BUSY"}) if cea_mode == "enforce"
+             else frozenset({"RUNTIME_STATE_FORBIDS"}))
+    return TaskQueue(
+        db,
+        cea_config=EngineConfig(mode="test", enforce_codes=codes),
         cea_providers=providers(LiveState(AuthorityState("active"))),
     )
 
+
+@pytest.mark.parametrize("cea_mode", ["off", "advisory", "enforce"])
+def test_case_14_max_open_implement_slot_check(env, cea_mode):
+    _q_unused, project_dir, _ = env
+    sub = project_dir / f"slot_{cea_mode}"
+    sub.mkdir()
+    _write_limits(sub, {"auto_first_extra_round": "agent_crew"})
+    q = _slot_queue(sub, cea_mode)
+
     # Drive root -> review-1 while another PR holds the single implement slot:
-    # the automatic fix round r1 must STILL be exempt.
+    # the automatic fix round r1 must STILL be exempt in every CEA mode.
     q.enqueue(TaskRequest(
         task_id="impl-1586", task_type="implement", description="Root build",
         project=PROJECT, branch=BRANCH,
@@ -1031,28 +1045,56 @@ def test_case_14_max_open_implement_slot_check(env):
         pr_number=PR, verdict="request_changes", findings=FINDINGS,
     ))
 
-    # Crew x1 is NOT exempt: refused with IMPLEMENT_SLOT_BUSY and notice sent.
+    # Crew x1 is NOT exempt in ANY CEA mode: zero rows, zero admission events,
+    # BLOCK/IMPLEMENT_SLOT_BUSY receipt kept, busy notice + exhaustion comment sent.
     sent, comments = [], []
     x1_id = f"{fix_task_id('review-2', 2)}-x1"
     assert _run_fix(q, "review-2", sent=sent, comments=comments) is None
     assert q.get_task(x1_id) is None
+    assert _admissions(q) == []
     assert len(sent) == 1 and "IMPLEMENT_SLOT_BUSY" in sent[0]
+    assert len(comments) == 1
     with sqlite3.connect(q.db_path) as conn:
         row = conn.execute(
             "SELECT receipt_id FROM authorization_receipts WHERE task_id=? ORDER BY row_id DESC LIMIT 1",
             (x1_id,),
         ).fetchone()
     assert row is not None
-    assert receipt_by_id(q, row[0])["reason"]["code"] == "IMPLEMENT_SLOT_BUSY"
+    stored_receipt = receipt_by_id(q, row[0])
+    assert stored_receipt["decision"] == "BLOCK"
+    assert stored_receipt["reason"]["code"] == "IMPLEMENT_SLOT_BUSY"
 
-    # Free the slot: crew x1 is admitted.
+    # Other ingress (ordinary http.tasks) preserves its existing CEA-mode behaviour.
+    other_http = TaskRequest(
+        task_id="other-http-impl", task_type="implement", description="Other HTTP PR",
+        project=PROJECT, branch="agent/other-http",
+        context={
+            "repo": REPO, "issue": 2002, "pr_number": 2002,
+            "risk_tier": 1, "risk_declaration": dict(EXPLICIT_RISK),
+        },
+    )
+    if cea_mode == "enforce":
+        with pytest.raises(AdmissionRefused):
+            q.enqueue(other_http, ingress="http.tasks")
+        assert q.get_task("other-http-impl") is None
+    else:
+        assert q.enqueue(other_http, ingress="http.tasks") == "other-http-impl"
+        q.submit_result("other-http-impl", TaskResult(
+            task_id="other-http-impl", status="completed", summary="other http done",
+            branch="agent/other-http", commit=SHA3, pr_number=2002,
+        ))
+
+    # Free the slot: crew x1 is admitted with zero new notices or comments.
     q.submit_result("other-pr-impl", TaskResult(
         task_id="other-pr-impl", status="completed", summary="other done",
         branch="agent/other-pr", commit=SHA3, pr_number=2000,
     ))
-    assert _run_fix(q, "review-2", sent=[], comments=[]) == x1_id
+    free_sent, free_comments = [], []
+    assert _run_fix(q, "review-2", sent=free_sent, comments=free_comments) == x1_id
     admitted = q.get_task(x1_id)
     assert admitted is not None and admitted.status == "pending"
+    assert len(_admissions(q)) == 1
+    assert free_sent == [] and free_comments == []
 
     # Retry of an admitted x1 row (ingress retry.failed_task) keeps its exemption
     # even when another PR occupies the single implement slot.
@@ -1153,3 +1195,219 @@ def test_case_15_wrong_finding_or_empty_text_field_refused(env, bad_case):
                 q.enqueue(req)
             assert q.get_task(f"crew-empty-{field}") is None
         assert _admissions(q) == []
+
+
+# ── Shared-cause audit table (#1518 / review-impl-1586-auto-first-extra-round-gm-r0) ──
+
+
+@pytest.mark.parametrize("place", [
+    "queue_slot_cap_local_enforcement",
+    "pipeline_admission_refused_winner_race",
+    "pipeline_pre_comment_winner_recheck",
+    "pipeline_integrity_collision_recheck",
+    "pipeline_gate_error_winner_race",
+    "queue_delegation_in_txn_off_mode",
+    "gate_crew_checks_off_mode",
+    "limits_live_string_read",
+])
+def test_shared_cause_crew_x1_local_invariants_and_winner_recheck(env, monkeypatch, place):
+    """One row per PR-diff place audited for the shared cause:
+    crew x1 admission must verify authoritative local/persisted state directly
+    instead of trusting the CEA receipt gate's allow/refuse outcome.
+    """
+    _q, project_dir, _gov_dir = env
+    sub = project_dir / f"audit_{place}"
+    sub.mkdir()
+    _write_limits(sub, {"auto_first_extra_round": "agent_crew"})
+    x1_id = f"{fix_task_id('review-2', 2)}-x1"
+
+    if place == "queue_slot_cap_local_enforcement":
+        for mode in ("off", "advisory", "enforce"):
+            mdir = sub / mode
+            mdir.mkdir()
+            _write_limits(mdir, {"auto_first_extra_round": "agent_crew"})
+            q = _slot_queue(mdir, mode)
+            _setup_second_refusal(q)
+            q.enqueue(TaskRequest(
+                task_id="other-pr", task_type="implement", description="Other PR",
+                project=PROJECT, branch="agent/other-pr",
+                context={"repo": REPO, "issue": 2000, "pr_number": 2000, "risk_tier": 1},
+            ))
+            sent, comments = [], []
+            assert _run_fix(q, "review-2", sent=sent, comments=comments) is None
+            assert q.get_task(x1_id) is None
+            assert _admissions(q) == []
+            assert len(sent) == 1 and "IMPLEMENT_SLOT_BUSY" in sent[0]
+            assert len(comments) == 1
+            with sqlite3.connect(q.db_path) as conn:
+                rid = conn.execute(
+                    "SELECT receipt_id FROM authorization_receipts WHERE task_id=? "
+                    "ORDER BY row_id DESC LIMIT 1", (x1_id,),
+                ).fetchone()[0]
+            assert receipt_by_id(q, rid)["reason"]["code"] == "IMPLEMENT_SLOT_BUSY"
+            # Free slot admits x1.
+            q.submit_result("other-pr", TaskResult(
+                task_id="other-pr", status="completed", summary="done",
+                branch="agent/other-pr", commit=SHA3, pr_number=2000,
+            ))
+            free_sent, free_comments = [], []
+            assert _run_fix(q, "review-2", sent=free_sent, comments=free_comments) == x1_id
+            assert len(_admissions(q)) == 1
+            assert free_sent == [] and free_comments == []
+        return
+
+    if place in ("pipeline_admission_refused_winner_race", "pipeline_gate_error_winner_race"):
+        mode = "enforce" if place == "pipeline_admission_refused_winner_race" else "off"
+        expected_exc = AdmissionRefused if mode == "enforce" else LineageHumanGateError
+
+        # 1) Race: 1 free slot, 2 concurrent deliveries synced after initial x1
+        # lookup and right before queue.enqueue.
+        race_dir = sub / "race"
+        race_dir.mkdir()
+        _write_limits(race_dir, {"auto_first_extra_round": "agent_crew"})
+        q_race = _slot_queue(race_dir, mode)
+        _setup_second_refusal(q_race)
+        barrier = Barrier(2)
+        seen_exc: list[Exception] = []
+        orig_enqueue = q_race.enqueue
+
+        def synced_enqueue(task, *args, **kwargs):
+            if task.task_id == x1_id:
+                barrier.wait()
+            try:
+                return orig_enqueue(task, *args, **kwargs)
+            except Exception as exc:
+                if task.task_id == x1_id:
+                    seen_exc.append(exc)
+                raise
+
+        q_race.enqueue = synced_enqueue
+        sent, comments = [], []
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(
+                lambda _: _run_fix(q_race, "review-2", sent=sent, comments=comments),
+                range(2),
+            ))
+        assert sorted(r or "" for r in results) == ["", x1_id]
+        assert len(seen_exc) == 1 and isinstance(seen_exc[0], expected_exc)
+        if isinstance(seen_exc[0], LineageHumanGateError):
+            assert seen_exc[0].reason == TaskQueue.IMPLEMENT_SLOT_BUSY
+        with sqlite3.connect(q_race.db_path) as conn:
+            x1_rows = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE task_id=?", (x1_id,)
+            ).fetchone()[0]
+        assert x1_rows == 1
+        assert len(_admissions(q_race)) == 1
+        assert sent == []
+        assert comments == []
+
+        # 2) Control: genuine other-PR busy slot still announces refusal + comment.
+        ctrl_dir = sub / "control"
+        ctrl_dir.mkdir()
+        _write_limits(ctrl_dir, {"auto_first_extra_round": "agent_crew"})
+        q_ctrl = _slot_queue(ctrl_dir, mode)
+        _setup_second_refusal(q_ctrl)
+        q_ctrl.enqueue(TaskRequest(
+            task_id="other-pr-control", task_type="implement", description="Other PR",
+            project=PROJECT, branch="agent/other-pr-ctrl",
+            context={"repo": REPO, "issue": 2003, "pr_number": 2003, "risk_tier": 1},
+        ))
+        c_sent, c_comments = [], []
+        assert _run_fix(q_ctrl, "review-2", sent=c_sent, comments=c_comments) is None
+        assert q_ctrl.get_task(x1_id) is None
+        assert _admissions(q_ctrl) == []
+        assert len(c_sent) == 1 and "IMPLEMENT_SLOT_BUSY" in c_sent[0]
+        assert len(c_comments) == 1
+        return
+
+    if place == "pipeline_pre_comment_winner_recheck":
+        q = TaskQueue(str(sub / "tasks.db"))
+        _setup_second_refusal(q)
+        orig_get_string = limits.get_string_limit
+        interleaved = []
+
+        def win_then_toggle_off(pdir, name):
+            if name == "auto_first_extra_round" and not interleaved:
+                interleaved.append(True)
+                # Another delivery wins and writes x1_id before limits.json toggles off.
+                assert _run_fix(q, "review-2", sent=[], comments=[]) == x1_id
+                _write_limits(sub, {"auto_first_extra_round": ""})
+            return orig_get_string(pdir, name)
+
+        monkeypatch.setattr(limits, "get_string_limit", win_then_toggle_off)
+        sent, comments = [], []
+        assert _run_fix(q, "review-2", sent=sent, comments=comments) is None
+        assert interleaved == [True]
+        assert q.get_task(x1_id) is not None
+        assert len(_admissions(q)) == 1
+        assert sent == []
+        assert comments == []
+        return
+
+    if place == "pipeline_integrity_collision_recheck":
+        q = TaskQueue(str(sub / "tasks.db"))
+        _setup_second_refusal(q)
+        # Winner commits x1; a racing delivery that passed initial lookup hits
+        # TaskAlreadyExistsError and rechecks persisted x1_id before announcing.
+        orig_enqueue = q.enqueue
+        collided = []
+
+        def commit_then_collide(task, *args, **kwargs):
+            if task.task_id == x1_id and not collided:
+                collided.append(True)
+                orig_enqueue(task, *args, **kwargs)
+                raise TaskAlreadyExistsError(task.task_id)
+            return orig_enqueue(task, *args, **kwargs)
+
+        q.enqueue = commit_then_collide
+        sent, comments = [], []
+        assert _run_fix(q, "review-2", sent=sent, comments=comments) is None
+        assert collided == [True]
+        assert q.get_task(x1_id) is not None
+        assert len(_admissions(q)) == 1
+        assert sent == []
+        assert comments == []
+        return
+
+    if place == "queue_delegation_in_txn_off_mode":
+        q = TaskQueue(str(sub / "tasks.db"))
+        _setup_second_refusal(q)
+        orig_precheck = TaskQueue._admission_precheck
+        mutated = []
+
+        def clear_limits_after_precheck(self, conn, task, context, **kwargs):
+            snap = orig_precheck(self, conn, task, context, **kwargs)
+            if task.task_id == x1_id and not mutated:
+                mutated.append(True)
+                _write_limits(sub, {"auto_first_extra_round": ""})
+            return snap
+
+        monkeypatch.setattr(TaskQueue, "_admission_precheck", clear_limits_after_precheck)
+        sent, comments = [], []
+        assert _run_fix(q, "review-2", sent=sent, comments=comments) is None
+        assert q.get_task(x1_id) is None
+        assert _admissions(q) == []
+        assert len(sent) == 1 and "auto_extra_round_delegation_changed" in sent[0]
+        assert len(comments) == 1
+        return
+
+    if place == "gate_crew_checks_off_mode":
+        q = TaskQueue(str(sub / "tasks.db"))
+        _setup_second_refusal(q)
+        q.record_successor_refusal("review-2", "fix_rounds_exhausted")
+        bad = _manual_x1(
+            "crew-off-wrong-finding", review_id="review-2", finding=str(REPLY1_ID),
+            extra_grant={"issued_by": "crew", "decision": _reply_url(REPLY1_ID)},
+        )
+        with pytest.raises(LineageHumanGateError, match="invalid_technical_extra_round:finding"):
+            q.enqueue(bad)
+        assert q.get_task("crew-off-wrong-finding") is None
+        assert _admissions(q) == []
+        return
+
+    assert place == "limits_live_string_read"
+    assert limits.get_string_limit(sub, "auto_first_extra_round") == "agent_crew"
+    _write_limits(sub, {"auto_first_extra_round": ""})
+    assert limits.get_string_limit(sub, "auto_first_extra_round") is None
+    _write_limits(sub, {"auto_first_extra_round": "agent_crew"})
+    assert limits.get_string_limit(sub, "auto_first_extra_round") == "agent_crew"

@@ -4020,6 +4020,13 @@ class TaskQueue:
                           and receipt.get("binding", {}).get("matched_capability"))
         if not gate.proceed and not owner_conflict:
             raise AdmissionRefused(gate)
+        extra_grant = context.get("technical_extra_round")
+        if (task.task_type == "implement"
+                and isinstance(extra_grant, dict) and extra_grant.get("issued_by") == "crew"
+                and receipt.get("decision") == "BLOCK"
+                and isinstance(reason, dict) and reason.get("code") == self.IMPLEMENT_SLOT_BUSY):
+            raise LineageHumanGateError(
+                context.get("prev_task_id") or task.task_id, self.IMPLEMENT_SLOT_BUSY)
         if owner_conflict:
             context["owner_conflict"] = {
                 "intent_hash": receipt["intent_hash"],

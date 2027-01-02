@@ -2235,6 +2235,8 @@ def _try_auto_first_extra_round(queue: TaskQueue, review_task: TaskRequest,
     except LineageHumanGateError as exc:
         return (None, True, None) if queue.get_task(x1_id) is not None else (None, False, exc.reason)
     except AdmissionRefused as exc:
+        if queue.get_task(x1_id) is not None:
+            return None, True, None
         code = None
         if exc.receipt_id:
             from agent_crew.cea import store as _cea_store
@@ -2790,7 +2792,8 @@ def auto_enqueue_fix(
             if canary_fired:
                 _record_successor_refused(queue, review_task_id, "owner_gate:canary_HELD",
                                           "canary continuation held", coordinator_notify_fn)
-            if x1_exists:
+            if x1_exists or (not canary_fired and not grant_exhausted and not failed_test
+                             and queue.get_task(f"{fix_task_id(review_task_id, fix_round)}-x1") is not None):
                 return x1_id
             if failed_test:
                 # A failed test has no reviewer comment to publish.
