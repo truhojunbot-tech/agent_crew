@@ -566,6 +566,15 @@ def _finding_id(value):
     return match[1] if match else None
 
 
+def _reply_comment_id(value):
+    return str(value) if type(value) is int and value > 0 else _finding_id(value)
+
+
+def _db_project_dir(conn):
+    row = next((f for _, n, f in conn.execute("PRAGMA database_list") if n == "main" and f), "")
+    return os.path.dirname(os.path.abspath(row)) if row else ""
+
+
 _RCA_CATEGORIES = frozenset({
     "DESIGN", "REQUIREMENT", "IMPLEMENTATION", "TEST_ENV",
     "INTEGRATION", "PROCESS", "RESOURCE", "UNKNOWN",
@@ -5455,6 +5464,12 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     if (not corrective and not terminal_round and not rebuild_round
             and grant.get("grant_kind") != "technical_extra_round"):
         return deny("invalid_technical_extra_round:grant_kind")
+    crew_issued = "issued_by" in grant
+    if crew_issued and (
+            grant.get("issued_by") != "crew" or grant.get("grant_kind") != "technical_extra_round"
+            or rebuild_round or tier3 or "replaces_task_id" in grant or "replaces_task_id" in context
+            or "design_reconciliation" in grant or context.get("capability_id") == "lineage_design_round"):
+        return deny("invalid_technical_extra_round:issued_by")
     if tier3:
         check_tier3_round(task_id, context)
         tier3_id = context["tier3_decision_id"]
@@ -5476,6 +5491,10 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
         return deny(f"invalid_technical_extra_round:authorizer:{exc}")
     if grant.get("authorizer") != signer:
         return deny("invalid_technical_extra_round:authorizer")
+    if crew_issued:
+        from agent_crew.limits import get_string_limit
+        if get_string_limit(_db_project_dir(conn), "auto_first_extra_round") != signer:
+            return deny("invalid_technical_extra_round:authorizer")
 
     # The landed index for independent roots deliberately excludes our own
     # chain and considers only its terminal PR. Age needs earlier PRs in that
@@ -5518,6 +5537,15 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     finding = _finding_id(grant.get("finding"))
     if finding is None:
         return deny("invalid_technical_extra_round:finding")
+    if crew_issued:
+        reply_id = _reply_comment_id(predecessor[1].get("chatgpt_reply_comment_id"))
+        if predecessor[0]["task_type"] != "review" or reply_id is None or finding != reply_id:
+            return deny("invalid_technical_extra_round:finding")
+        decision, reply_url = grant.get("decision"), predecessor[1].get("chatgpt_reply_url")
+        if (not isinstance(decision, str) or not decision.strip() or decision != decision.strip()
+                or not isinstance(reply_url, str) or decision != reply_url.strip()
+                or not decision.endswith(f"issuecomment-{reply_id}") or _comment_id(decision) != reply_id):
+            return deny("invalid_technical_extra_round:decision")
     # Extra attempts must not be authorized solely because a reviewer found a
     # defect: carry the first-failure causal diagnosis into the authorized fix.
     # A missing diagnosis is a typed hold, never an implicit cap reset.
@@ -5746,7 +5774,8 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
             elif own_round and fields.get("grant_kind") == "terminal_cause_round":
                 # An effective local terminal admission closes every grant
                 # kind, including a replacement's unused corrective slot.
-                return deny("terminal_rounds_exhausted")
+                return deny("auto_extra_round_not_first" if crew_issued
+                            else "terminal_rounds_exhausted")
             elif (named_replacement_target is not None
                   and survivor == named_replacement_target):
                 if fields.get("review_task_id") != review_id:
@@ -5796,6 +5825,9 @@ def admit_lineage_extra_round(conn, *, project, pr_number, issue_number,
     inherited = root_ctx.get("cap_inherited_from")
     if "cap_inherited_from" in root_ctx and not _valid_cap_history(inherited):
         return deny("UNKNOWN_LINEAGE:cap_history")
+    if crew_issued and (admissions or any((inherited or {}).get(k, 0)
+            for k in ("extra_rounds", "corrective_rounds", "terminal_rounds"))):
+        return deny("auto_extra_round_not_first")
     # Ignore usage only for this root's local ladder. superseded_cap_history
     # still carries the original stamp forward once to a later code root.
     if design_only_root(root_row, root_ctx, repo, design_prs, parsed=parsed, own=by_id,
