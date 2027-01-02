@@ -540,7 +540,7 @@ resend the result for the same task with those fields and the same executor
 binding/nonce.
 
 Before you POST the result, verify:
-- [ ] Tests pass locally
+- [ ] Each requirement and done criterion of the issue was run on recorded or realistic input, never by a live write; the PR body lists criterion, command, result; a new test fails without the change
 - [ ] `git commit` done — you have a real commit hash
 - [ ] `git push` done if the branch needs to be reviewed
 - [ ] `summary` includes `branch: <name>` and `commit: <hash>`
