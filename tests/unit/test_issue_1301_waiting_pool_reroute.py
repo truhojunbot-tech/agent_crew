@@ -33,6 +33,7 @@ def setup_crew(tmp_path, monkeypatch, *, loop=False):
     monkeypatch.setenv("AGENT_CREW_WORKTREE_SYNC_DISABLED", "1")
     monkeypatch.setenv("AGENT_CREW_CEA_MODE", "off")
     app, db = _app(tmp_path, PROJECT)
+    (tmp_path / PROJECT / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     return app, TaskQueue(db)
 
 

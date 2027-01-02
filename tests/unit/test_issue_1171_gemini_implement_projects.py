@@ -314,6 +314,7 @@ def test_unverified_window_holds(tmp_path, monkeypatch, case):
 @pytest.mark.parametrize("pin", ["Gemini 4 Neon (High)", "gemini-4-neon-high"])
 def test_exact_window_among_gemini_buckets(tmp_path, monkeypatch, fraction, expected, pin):
     path = tmp_path / "pace.json"
+    (tmp_path / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, str(path))
     monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", pin)
     data = gemini_pace_signal(fraction)
@@ -323,7 +324,7 @@ def test_exact_window_among_gemini_buckets(tmp_path, monkeypatch, fraction, expe
                        "display_name": name, "display_names": [name], "remaining_fraction": .95})
     data["pools"]["gemini"]["remaining_fraction"] = .95
     path.write_text(json.dumps(data))
-    assert pool_signal.read_pool_signal(pool="gemini")["rule"] == expected
+    assert pool_signal.read_pool_signal(state_dir=str(tmp_path), pool="gemini")["rule"] == expected
 
 
 @pytest.mark.parametrize("case", ["low", "missing", "stale", "bad", "absent", "invalid", "error"])
@@ -341,6 +342,7 @@ def test_window_admission_and_resume(tmp_path, monkeypatch, project, case):
                 state="ERROR" if case == "error" else "OK",
                 family="claude" if case == "absent" else "gemini")
     app, db = _app(tmp_path, project)
+    (tmp_path / project / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     with TestClient(app) as client:
         queue = TaskQueue(db)
         response = _post(client, project, "impl-window", "implement",
@@ -363,6 +365,7 @@ def test_window_rechecked_at_claim_and_spawn(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_CREW_DISPATCHER", "1")
     _signal(path, 0.80)
     app, db = _app(tmp_path, "alpha_engine")
+    (tmp_path / "alpha_engine" / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     with TestClient(app) as client:
         queue = TaskQueue(db)
         response = _post(client, "alpha_engine", "impl-window", "implement",
@@ -385,6 +388,7 @@ def test_aliased_fix_waits_for_gemini_even_when_other_pools_open(tmp_path, monke
     path = tmp_path / "pace.json"
     monkeypatch.setenv("AGENT_CREW_POOL_SIGNAL_PATH", str(path))
     app, db = _app(tmp_path, "alpha_engine")
+    (tmp_path / "alpha_engine" / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     with TestClient(app):
         queue = TaskQueue(db)
         _signal(path, 0.50)

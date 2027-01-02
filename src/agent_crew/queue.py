@@ -10753,6 +10753,7 @@ class TaskQueue:
             return False
         model = pool_signal.resolve_gemini_task_model(context, agent=gemini_agents[0])
         signal = pool_signal.read_pool_signal(
+            state_dir=os.path.dirname(os.path.abspath(self.db_path)),
             pool=pool_signal.GEMINI_POOL, gemini_model=model)
         if signal["rule"] == pool_signal.OPEN:
             return False
@@ -10760,16 +10761,17 @@ class TaskQueue:
                                 signal["code"], signal["reason"], signal["pool"])
         return True
 
-    def _park_pool_hold_on(self, conn, task_id, now, rule, code, reason, pool):
+    def _park_pool_hold_on(self, conn, task_id, now, rule, code, reason, pool, not_before=None):
         conn.execute(
             "UPDATE tasks SET status='waiting_pool', claim_source='' "
             "WHERE task_id=? AND status IN ('pending', 'in_progress')", (task_id,))
         self._append_exec_event_on(conn, task_id, "pool_hold_parked", now,
-                                   rule=rule, code=code, reason=reason, pool=pool)
+                                   rule=rule, code=code, reason=reason, pool=pool,
+                                   **({} if not_before is None else {"not_before": not_before}))
 
     def park_pool_hold(self, task_id: str, *, reason: str, rule: str = "hold",
                        code: str = "POOL_HOLD", pool: str = "claude",
-                       now: Optional[float] = None) -> bool:
+                       now: Optional[float] = None, not_before: Optional[float] = None) -> bool:
         """Park an implement/fix row as ``waiting_pool`` under a Quota
         pool hold or an UNKNOWN signal (#1033). Not needs_human, not failed:
         the row resumes on its own on a fresh valid open. A claimed row is returned through the
@@ -10805,7 +10807,7 @@ class TaskQueue:
                     if unspawned else {}
                 )
                 self._record_end_on(conn, task_id, now, "requeued", posted=False, **end_fields)
-            self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool)
+            self._park_pool_hold_on(conn, task_id, now, rule, code, reason, pool, not_before)
             conn.commit()
             if row["status"] == "pending" and rule == pool_signal.HOLD:
                 self.reroute_stale_provider_bindings(pool, (), parked_task_id=task_id)
@@ -10860,6 +10862,14 @@ class TaskQueue:
             return [self._task_from_row(r) for r in rows]
         finally:
             conn.close()
+
+    def waiting_pool_not_before(self) -> dict[str, float]:
+        with contextlib.closing(self._connect()) as conn:
+            rows = conn.execute(
+                "SELECT t.task_id, (SELECT json_extract(e.fields, '$.not_before') FROM task_exec_events e "
+                "WHERE e.task_id=t.task_id AND e.event='pool_hold_parked' ORDER BY e.event_id DESC LIMIT 1) "
+                "FROM tasks t WHERE t.status='waiting_pool' AND t.quarantine_field=''").fetchall()
+        return {tid: float(nb) for tid, nb in rows if type(nb) in (int, float) and math.isfinite(nb)}
 
     _POOL_GRANT_USES_SQL = (
         "SELECT COUNT(*) FROM task_exec_events WHERE event='pool_grant_used' "

@@ -4,7 +4,11 @@ import logging
 from pathlib import Path
 from threading import Lock
 
-_LIMITS = {"same_file_lookup_seconds": (10, 1, 30)}  # default, minimum, maximum
+_LIMITS = {
+    "same_file_lookup_seconds": (10, 1, 30),  # default, minimum, maximum
+    "gemini_reserve_fraction": (0, 0, 1),
+    "gemini_limit_wait_seconds": (1800, 60, 21600),
+}
 _reported = set()
 _lock = Lock()
 
@@ -22,6 +26,8 @@ def get_limit(project_dir, name):
     if name not in _LIMITS:
         return None
     default, low, high = _LIMITS[name]
+    if project_dir is None:
+        return default
     path = Path(project_dir) / "limits.json"
     try:
         if not path.is_file():

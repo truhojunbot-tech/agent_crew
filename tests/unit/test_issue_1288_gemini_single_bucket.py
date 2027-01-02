@@ -153,10 +153,11 @@ def test_neon_pin_resolves_to_single_gemini_bucket_and_enforces_fraction(
 ):
     """14:30Z shape (claude=1.0 + single gemini bucket without Neon): Neon pin uses gemini fraction."""
     path = _write(tmp_path, _make_signal(gemini_fraction=fraction, claude_fraction=1.0))
+    (tmp_path / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, path)
     monkeypatch.setenv("AGENT_CREW_GEMINI_MODEL", NEON_PIN)
 
-    sig = pool_signal.read_pool_signal(pool=pool_signal.GEMINI_POOL)
+    sig = pool_signal.read_pool_signal(state_dir=str(tmp_path), pool=pool_signal.GEMINI_POOL)
     assert sig["rule"] == expected_rule
     assert sig["model"] == NEON_PIN
     assert f"remaining_fraction={fraction}" in sig["reason"]
@@ -218,6 +219,7 @@ def test_neon_pin_does_not_park_task_with_single_bucket_open_signal(tmp_path, mo
 
     base = tmp_path / "alpha_engine"
     base.mkdir()
+    (base / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     (base / "state.json").write_text(json.dumps({"project": "alpha_engine"}), encoding="utf-8")
     queue = TaskQueue(str(base / "tasks.db"))
 
@@ -320,9 +322,11 @@ def test_exact_id_match_wins_when_multiple_gemini_buckets_exist(
     }
     base["pools"]["agy_buckets"]["buckets"] = [claude_bucket, hydro_bucket, argon_bucket]
     path = _write(tmp_path, base)
+    (tmp_path / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     monkeypatch.setenv(pool_signal.POOL_SIGNAL_ENV, path)
 
-    sig = pool_signal.read_pool_signal(pool=pool_signal.GEMINI_POOL, gemini_model=pin)
+    sig = pool_signal.read_pool_signal(
+        state_dir=str(tmp_path), pool=pool_signal.GEMINI_POOL, gemini_model=pin)
     assert sig["rule"] == expected_rule
     assert sig["model"] == pin
     assert pool_signal.UNKNOWN_REASON not in sig["reason"]
