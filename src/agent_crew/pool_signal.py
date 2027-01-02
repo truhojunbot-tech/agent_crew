@@ -33,6 +33,7 @@ import time
 from datetime import datetime
 from typing import Optional
 
+from agent_crew import limits
 from agent_crew.lineage_human_gate import model_escalation_refusal, task_failure_rca
 from agent_crew.role_mapping import is_agy_claude, is_gemini_family, provider_family
 
@@ -63,10 +64,9 @@ GATED_TASK_TYPES = frozenset({"implement", "fix"})
 #: future-dated file is UNKNOWN for every pool, Codex included.
 CLAUDE_POOL, CODEX_POOL = "claude", "codex"
 POOLS = (CLAUDE_POOL, CODEX_POOL)
-# #1171, owner 19324: reserve 60% of each 5h Gemini window for Athena.
+# #1171, #1584: Gemini window gate; reserve comes from project limits.json.
 # Separate from admissions_effective, persisted verdicts and pool grants.
 GEMINI_POOL = "gemini"
-GEMINI_RESERVE = 0.60
 GEMINI_FETCH_MAX_AGE = 30 * 60
 DEFAULT_GEMINI_MODEL = "Gemini 3.8 Flash (Medium)"
 GEMINI_MODEL_UNSET = object()
@@ -229,7 +229,7 @@ def _matches_gemini_model(bucket: dict, model: str) -> bool:
 
 
 def _gemini_window(data: dict, now: float, path: str,
-                   model: Optional[str] = None) -> dict:
+                   model: Optional[str] = None, state_dir: Optional[str] = None) -> dict:
     generated = _parse_ts(data["generated_at"])
     if generated is None or not -FUTURE_SKEW_SECONDS <= now - generated <= FRESHNESS_SECONDS:
         return _unknown("stale or invalid Gemini signal timestamp", path)
@@ -286,13 +286,14 @@ def _gemini_window(data: dict, now: float, path: str,
                and any(_GEMINI_4_ID.match(i) for i in row["model_ids"])
                for row in group["buckets"]):
         return _unknown("effective Gemini observation outside catalogue", path)
-    return {"rule": OPEN if fraction >= GEMINI_RESERVE else HOLD,
-            "reason": f"Gemini ({model}) remaining_fraction={fraction}, reserve={GEMINI_RESERVE}",
+    reserve = limits.get_limit(state_dir, "gemini_reserve_fraction")
+    return {"rule": OPEN if fraction > 0 and fraction >= reserve else HOLD,
+            "reason": f"Gemini ({model}) remaining_fraction={fraction}, reserve={reserve}",
             "path": path, "generated_at": data.get("generated_at"), "model": model}
 
 
 def _read_file(path: str, now: float, pool: str = CLAUDE_POOL, *,
-               gemini_model: object = GEMINI_MODEL_UNSET) -> dict:
+               gemini_model: object = GEMINI_MODEL_UNSET, state_dir: Optional[str] = None) -> dict:
     """One read of the file for ``pool``. ``rule`` is hold | open | unknown,
     or ``None`` for a fresh, valid legacy file whose rule is null (no change)."""
     try:
@@ -301,7 +302,7 @@ def _read_file(path: str, now: float, pool: str = CLAUDE_POOL, *,
         if pool == GEMINI_POOL:
             target = (resolve_gemini_task_model()
                       if gemini_model is GEMINI_MODEL_UNSET else gemini_model)
-            return _gemini_window(data, now, path, target)
+            return _gemini_window(data, now, path, target, state_dir)
         balance = data["balance"]
         numbers = balance["numbers"]
         generated_raw = data["generated_at"]
@@ -404,7 +405,7 @@ def read_pool_signal(*, state_dir: Optional[str] = None,
     now = time.time() if now is None else now
     # UNKNOWN stays UNKNOWN for every pool: only a fresh, valid legacy file
     # without ``admissions_effective`` leaves Codex ungated (review-impl-1033d-r0).
-    signal = _read_file(path, now, pool, gemini_model=gemini_model)
+    signal = _read_file(path, now, pool, gemini_model=gemini_model, state_dir=state_dir)
     if pool == GEMINI_POOL:
         signal["pool"] = pool
         if signal["rule"] != OPEN:

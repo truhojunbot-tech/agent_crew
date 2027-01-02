@@ -193,6 +193,7 @@ class _FakeExitZeroProc:
 def _make_app(tmp_path, monkeypatch, project: str = "alpha_engine"):
     base = tmp_path / project
     base.mkdir(exist_ok=True)
+    (base / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     wt = tmp_path / "wt"
     wt.mkdir(exist_ok=True)
     (wt / ".git").mkdir(exist_ok=True)
@@ -358,9 +359,11 @@ def test_distinct_window_neon_high_hydrogen_low_holds_every_gate(tmp_path, monke
         "failure_rca": _rca(HYDROGEN),
         "model_escalation": {"gemini": HYDROGEN},
     }
+    (tmp_path / "limits.json").write_text(json.dumps({"gemini_reserve_fraction": 0.6}))
     resolved = pool_signal.resolve_gemini_task_model(ctx, agent="gemini")
     assert resolved == HYDROGEN
-    direct = pool_signal.read_pool_signal(pool=pool_signal.GEMINI_POOL, gemini_model=resolved)
+    direct = pool_signal.read_pool_signal(
+        state_dir=str(tmp_path), pool=pool_signal.GEMINI_POOL, gemini_model=resolved)
     assert direct["rule"] == pool_signal.HOLD
     assert direct["code"] == pool_signal.GEMINI_HOLD
     assert direct["model"] == HYDROGEN

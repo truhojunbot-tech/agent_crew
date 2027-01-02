@@ -839,7 +839,7 @@ def test_case_12_pool_closed_waits_in_waiting_pool(env, monkeypatch):
 
     _setup_second_refusal(q, root_ctx={"implementer_agent": "gemini", "agent_override": "gemini"})
     # Close all pools right before the second refusal triggers x1.
-    closed = gemini_pace_signal(0.033)
+    closed = gemini_pace_signal(0.0)
     closed["balance"] = {"numbers": {"admissions_effective": {"codex": "hold", "claude": "hold"}}}
     signal_path.write_text(json.dumps(closed))
 

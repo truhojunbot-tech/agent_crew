@@ -10781,6 +10781,7 @@ class TaskQueue:
             return False
         model = pool_signal.resolve_gemini_task_model(context, agent=gemini_agents[0])
         signal = pool_signal.read_pool_signal(
+            state_dir=os.path.dirname(os.path.abspath(self.db_path)),
             pool=pool_signal.GEMINI_POOL, gemini_model=model)
         if signal["rule"] == pool_signal.OPEN:
             return False
