@@ -2572,6 +2572,17 @@ _TERMINAL_MODELS = {
 }
 
 
+#: agy stores this display form of a Claude model: "Claude Opus 5.5 (High)".
+_CLAUDE_DISPLAY = re.compile(
+    r"Claude ([A-Z][a-z]+) ([0-9]+)\.([0-9]+)(?: \((?:Low|Medium|High|XHigh)\))?")
+
+
+def _ranked_model(name, order):
+    """Return the model id of a Claude display name, or the name itself."""
+    match = _CLAUDE_DISPLAY.fullmatch(name) if isinstance(name, str) and name not in order else None
+    return f"claude-{match[1].lower()}-{match[2]}-{match[3]}" if match else name
+
+
 def _terminal_model_refusal(family, model, used):
     """Alfred's strongest-first order is the only source of model ranks."""
     raw = os.getenv("AGENT_CREW_TERMINAL_ESCALATION_MODELS")
@@ -2584,6 +2595,8 @@ def _terminal_model_refusal(family, model, used):
             or not all(isinstance(m, str) and m and m == m.strip() for m in order)
             or len(set(order)) != len(order)):
         return "terminal_cause_round:model_not_allowed"
+    # agy stores a display name: "Claude Opus 5.5 (High)" is claude-opus-5-5.
+    used = {(agent, _ranked_model(previous, order)) for agent, previous in used}
     if any(previous == model for _, previous in used):
         return "terminal_cause_round:model_reused"
     weaker = set(order[order.index(model) + 1:])
