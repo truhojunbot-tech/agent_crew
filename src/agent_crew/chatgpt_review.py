@@ -364,7 +364,7 @@ def review_result(parsed: ReplyParse, *, task_id: str, sha: str, pr_number: int)
     else:
         findings = [parsed.text]
     return TaskResult(task_id=task_id, status="completed", verdict=parsed.verdict,  # type: ignore[arg-type]
-                      summary=summary[:4000], findings=findings, pr_number=pr_number)
+                      summary=summary, findings=findings, pr_number=pr_number)
 
 
 # ---------------------------------------------------------------------------
