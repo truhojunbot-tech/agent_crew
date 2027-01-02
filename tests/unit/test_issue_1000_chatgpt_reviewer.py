@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from agent_crew import chatgpt_review as chatgpt
+from agent_crew import review_history
 from agent_crew.protocol import TaskRequest
 from agent_crew.queue import TaskQueue
 from agent_crew.role_mapping import (
@@ -157,17 +158,40 @@ def test_request_comment_format_on_each_carrier(queue, gh, notices, carrier):
     assert "5120 passed, 3 failed" in body
     assert f"[CHATGPT][CREW-REVIEW] task={task_id} sha={SHA}" in body
     assert "VERDICT: approve" in body and "VERDICT: request_changes" in body
-    assert (
-        "Review the whole PR against its issue/design and all prior findings on this PR, "
-        "not only the delta; report ALL remaining findings in one verdict with file:line "
-        "and expected fix; later rounds may raise only issues introduced by later commits "
-        "or state why they were not visible; on approve state no known findings remain."
-    ) in body.split("## Required reply format", 1)[1]
+    assert review_history.REVIEW_CONTRACT in body.split("## Required reply format", 1)[1]
     task = queue.get_task(task_id)
     assert task.status == "in_progress"
     assert task.context["chatgpt_thread"] == {"repo": _thread(carrier)[0],
                                               "number": _thread(carrier)[1]}
     assert queue.get_attribution(task_id)["agent"] == "chatgpt"
+    assert notices == []
+
+
+def test_request_first_line_and_reply_format_unchanged_around_review_contract(
+        queue, gh, notices, carrier):
+    task_id = _enqueue(queue)
+    outcome = _dispatch(queue, gh)
+    assert outcome.action == "dispatched", outcome
+    _, _, body = gh.posted[0]
+    rid = queue.review_request_state(task_id, SHA)[1]["rid"]
+    expected_first_line = (
+        f"[REVIEW REQUEST][crew:agent_crew] task={task_id} pr=#{PR} "
+        f"sha={SHA} base={BASE} req={rid}"
+    )
+    assert body.splitlines()[0] == expected_first_line
+    expected_reply_format = "\n".join([
+        "",
+        "Reply on this thread. The first line must be exactly:",
+        "```",
+        chatgpt.reply_header(task_id, SHA, rid),
+        "```",
+        "and exactly one line must be `VERDICT: approve` or `VERDICT: request_changes`.",
+        "Findings follow as free text. Review this sha only; a reply naming any other "
+        "sha, or with no/several VERDICT lines, is not accepted and goes to a human.",
+    ])
+    after_heading = body.split("## Required reply format\n", 1)[1]
+    assert after_heading == f"{review_history.REVIEW_CONTRACT}\n{expected_reply_format}"
+    assert chatgpt._valid_request(queue.review_request_state(task_id, SHA)[1])
     assert notices == []
 
 
@@ -216,6 +240,81 @@ def test_reply_feeds_the_same_server_fix_cascade(tmp_path, monkeypatch, gh, noti
     assert queue.get_task(task_id).status == "completed"
     assert queue.get_result(task_id).findings == [FINDING]
     assert fix_calls == [task_id]
+
+
+@pytest.mark.parametrize("finding", [
+    "src/agent_crew/queue.py:42 missing guard",
+    "src/agent_crew/queue.py:42 missing guard [origin: TYPO_ORIGIN]",
+    "src/agent_crew/queue.py:42 missing guard [origin: missed]",
+], ids=["no-label", "wrong-label", "lowercase-label"])
+def test_chatgpt_finding_without_or_wrong_origin_label_is_accepted_unchanged(
+        tmp_path, monkeypatch, gh, notices, finding):
+    import agent_crew.server as server
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
+    monkeypatch.setattr(server, "review_publication_decision",
+                        lambda *_a, **_kw: SimpleNamespace(publish=True))
+    monkeypatch.setattr(server, "_pipeline_auto_enqueue_fix", lambda *a, **kw: None)
+    monkeypatch.setattr("agent_crew.github.post_review_comment", lambda **kw: True)
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db_path))
+    task_id = _enqueue(queue)
+    assert _dispatch(queue, gh).action == "dispatched"
+    gh.reply(REPO, PR, _reply(verdict="VERDICT: request_changes", text=finding))
+    app = server.create_app(db_path=str(db_path), project="agent_crew",
+                            watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        def submit(tid, result, *, before_commit):
+            response = client.post(f"/tasks/{tid}/result", json=result.__dict__,
+                                   headers={"X-Agent-Crew-Project": "agent_crew"})
+            assert response.status_code == 200, response.text
+            return response.json()
+        outcomes = chatgpt.reconcile_chatgpt_reviews(
+            queue, gh=gh, submit_review_result_fn=submit)
+    assert [o.action for o in outcomes] == ["review_completed"]
+    stored = TaskQueue(str(db_path)).get_result(task_id)
+    assert stored is not None
+    assert stored.verdict == "request_changes"
+    assert stored.findings == [finding]
+    assert [kind for _, kind, _ in notices if kind != "lineage_end"] == []
+
+
+def test_chatgpt_origin_labels_survive_tasks_db_storage(tmp_path, monkeypatch, gh, notices):
+    import agent_crew.server as server
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
+    monkeypatch.setattr(server, "review_publication_decision",
+                        lambda *_a, **_kw: SimpleNamespace(publish=True))
+    monkeypatch.setattr(server, "_pipeline_auto_enqueue_fix", lambda *a, **kw: None)
+    monkeypatch.setattr("agent_crew.github.post_review_comment", lambda **kw: True)
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db_path))
+    task_id = _enqueue(queue)
+    assert _dispatch(queue, gh).action == "dispatched"
+    reply_text = "\n".join([
+        "src/agent_crew/a.py:10 fix regression [origin: INTRODUCED]",
+        "src/agent_crew/b.py:20 overlooked earlier [origin: MISSED]",
+        "src/agent_crew/c.py:30 shown by new trace [origin: NEW_EVIDENCE]",
+        "src/agent_crew/d.py:40 design changed [origin: SCOPE_CHANGE]",
+        "src/agent_crew/e.py:50 unclear history [origin: UNKNOWN]",
+    ])
+    gh.reply(REPO, PR, _reply(verdict="VERDICT: request_changes", text=reply_text))
+    app = server.create_app(db_path=str(db_path), project="agent_crew",
+                            watchdog_disabled=True, anomaly_disabled=True)
+    with TestClient(app) as client:
+        def submit(tid, result, *, before_commit):
+            response = client.post(f"/tasks/{tid}/result", json=result.__dict__,
+                                   headers={"X-Agent-Crew-Project": "agent_crew"})
+            assert response.status_code == 200, response.text
+            return response.json()
+        outcomes = chatgpt.reconcile_chatgpt_reviews(
+            queue, gh=gh, submit_review_result_fn=submit)
+    assert [o.action for o in outcomes] == ["review_completed"]
+    reloaded = TaskQueue(str(db_path))
+    stored = reloaded.get_result(task_id)
+    assert stored is not None
+    assert stored.verdict == "request_changes"
+    assert stored.findings == [reply_text]
+    assert reloaded.get_task(task_id).findings == [reply_text]
+    assert [kind for _, kind, _ in notices if kind != "lineage_end"] == []
 
 
 def test_long_approving_reply_stores_full_summary_in_tasks_db(

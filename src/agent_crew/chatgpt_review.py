@@ -281,10 +281,7 @@ def build_request_comment(*, rid=None, project: str, task_id: str, pr_number: in
         *(suite_counts or ["(not found in the PR body)"]),
         "",
         "## Required reply format",
-        "Review the whole PR against its issue/design and all prior findings on this PR, "
-        "not only the delta; report ALL remaining findings in one verdict with file:line "
-        "and expected fix; later rounds may raise only issues introduced by later commits "
-        "or state why they were not visible; on approve state no known findings remain.",
+        review_history.REVIEW_CONTRACT,
         "",
         "Reply on this thread. The first line must be exactly:",
         "```",

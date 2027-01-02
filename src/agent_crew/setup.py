@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 import time
 
 _logger = logging.getLogger(__name__)
@@ -425,25 +426,33 @@ def _mcp_python_invocation() -> tuple[str, list[str], str]:
     return interpreter, args, pythonpath
 
 
+_CLAUDE_WORKER_SETTINGS_PATH = os.path.join(
+    os.path.dirname(__file__), "claude_worker_settings.json"
+)
+_FORCED_DISABLED_CLAUDE_PLUGINS = (
+    "telegram@claude-plugins-official",
+    "discord@claude-plugins-official",
+)
+
+
 def _write_postcompact_hook_claude(
     worktree_path: str,
     *,
     agent: str,
     role: str,
 ) -> str:
-    """Drop a per-worktree PostCompact hook into ``.claude/settings.local.json``
-    so Claude Code reinjects the compact task-loop prompt after ``/compact``.
+    """Merge Claude worker defaults and a fresh PostCompact hook into
+    ``.claude/settings.local.json`` atomically (Issues #122, #1591).
 
-    Without this, the long task-loop system prompt — which tells the agent
-    to keep calling ``get_next_task`` — gets dropped at compaction and the
-    pull loop stalls until the operator manually re-prompts. The hook
-    runs ``build_task_loop_prompt_compact(agent, role)`` and emits the
-    Claude Code ``additionalContext`` payload that re-establishes the loop
-    in one turn (Issue #122).
-
-    Returns the absolute path to the settings file. Idempotent — overwrites
-    any prior version with fresh interpreter / PYTHONPATH values so the
-    hook keeps working across env changes.
+    Existing top-level keys (such as ``model``) and other hooks stay intact;
+    ``skillOverrides`` and ``enabledPlugins`` merge defaults with existing
+    per-name overrides winning (except telegram/discord which stay false);
+    ``deniedMcpServers`` and ``syncClaudeAiSkills`` take defaults only when
+    absent; ``permissions.deny`` preserves existing entries in order and
+    appends missing defaults without duplicates (keeping other ``permissions``
+    keys); ``hooks.PostCompact`` is always refreshed. Only missing, broken,
+    undecodable, or non-object existing files fall back to defaults — other
+    read errors propagate before any temporary file or replacement.
     """
     interpreter, _, pythonpath = _mcp_python_invocation()
 
@@ -467,35 +476,104 @@ def _write_postcompact_hook_claude(
         f'PYTHONPATH="{pythonpath}" "{interpreter}" -c "{snippet}"'
     )
 
-    settings = {
-        # Disable Telegram/Discord plugins for worktree subagents: these headless
-        # claude -p processes must not start bun servers that steal the coordinator
-        # session's bot connection. The worktree .telegram dir has a disabled token
-        # as a second layer, but disabling the plugin here is the primary guard.
-        "enabledPlugins": {
-            "telegram@claude-plugins-official": False,
-            "discord@claude-plugins-official": False,
-        },
-        "hooks": {
-            "PostCompact": [
-                {
-                    "matcher": "",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": command,
-                            "timeout": 10,
-                        }
-                    ],
-                }
-            ]
-        }
-    }
+    with open(_CLAUDE_WORKER_SETTINGS_PATH, encoding="utf-8") as f:
+        defaults = json.load(f)
+
     settings_dir = os.path.join(worktree_path, ".claude")
     os.makedirs(settings_dir, exist_ok=True)
     path = os.path.join(settings_dir, "settings.local.json")
-    with open(path, "w") as f:
-        json.dump(settings, f, indent=2)
+
+    settings: dict = {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            settings = loaded
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
+        settings = {}
+
+    for key in ("skillOverrides", "enabledPlugins"):
+        merged = dict(defaults.get(key) or {})
+        existing = settings.get(key)
+        if isinstance(existing, dict):
+            merged.update(existing)
+        settings[key] = merged
+
+    for key in ("deniedMcpServers", "syncClaudeAiSkills"):
+        if key not in settings and key in defaults:
+            settings[key] = defaults[key]
+
+    default_permissions = defaults.get("permissions")
+    default_deny = (
+        default_permissions.get("deny")
+        if isinstance(default_permissions, dict)
+        else None
+    )
+    if isinstance(default_deny, list):
+        existing_permissions = settings.get("permissions")
+        permissions = (
+            dict(existing_permissions)
+            if isinstance(existing_permissions, dict)
+            else {}
+        )
+        existing_deny = permissions.get("deny")
+        deny: list = []
+        if isinstance(existing_deny, list):
+            for entry in existing_deny:
+                if entry not in deny:
+                    deny.append(entry)
+        for name in default_deny:
+            if name not in deny:
+                deny.append(name)
+        permissions["deny"] = deny
+        settings["permissions"] = permissions
+
+    # Disable Telegram/Discord plugins for worktree subagents: these headless
+    # claude -p processes must not start bun servers that steal the coordinator
+    # session's bot connection. The worktree .telegram dir has a disabled token
+    # as a second layer, but disabling the plugin here is the primary guard.
+    for plugin in _FORCED_DISABLED_CLAUDE_PLUGINS:
+        settings["enabledPlugins"][plugin] = False
+
+    existing_hooks = settings.get("hooks")
+    hooks = dict(existing_hooks) if isinstance(existing_hooks, dict) else {}
+    hooks["PostCompact"] = [
+        {
+            "matcher": "",
+            "hooks": [
+                {
+                    "type": "command",
+                    "command": command,
+                    "timeout": 10,
+                }
+            ],
+        }
+    ]
+    settings["hooks"] = hooks
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=settings_dir,
+            prefix=".settings.local.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(settings, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
     return os.path.abspath(path)
 
 

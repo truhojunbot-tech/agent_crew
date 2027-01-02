@@ -63,7 +63,7 @@ from agent_crew.discuss_artifacts import MISSING_WARNING as DISCUSS_ARTIFACT_MIS
 from agent_crew.failure_kind import FailureKind, failure_kind, provider_failure_from_log
 from agent_crew import tokenomics_canary as _canary
 from agent_crew.github import get_repo, _repo_slug
-from agent_crew.review_history import review_findings
+from agent_crew.review_history import REVIEW_CONTRACT, review_findings
 from agent_crew.task_context import TASK_CONTEXT_KEYS
 from agent_crew.notify import DeliveryOutcome, conflict_telegram_outcome
 from agent_crew.loop import _resolve_verdict, handle_test_result
@@ -3426,6 +3426,8 @@ def _format_task_message(task: TaskRequest, port: int,
     description = _guard_description(task)
     if prior_findings:
         description += "\n\n" + prior_findings
+    if task.task_type == "review" and REVIEW_CONTRACT not in description:
+        description += "\n\n" + REVIEW_CONTRACT
     commit_contract = (
         task.task_type == "implement"
         and (task.context or {}).get("artifact_kind") in (None, "", "commit")

@@ -16,6 +16,29 @@ from agent_crew.queue import is_sqlite_locked_error
 _LIMIT = 12_000
 _CUT = "\n> [truncated]"
 
+REVIEW_CONTRACT = (
+    "Review the whole PR at this commit against its issue and design, not only the delta. "
+    "In proportion to the risk of the change, check:\n"
+    "1. Purpose: does it do what the issue asks, all of it, and nothing else?\n"
+    "2. Invariants: which rules must always hold here, and does each still hold?\n"
+    "3. State changes: every state it writes, including interruption, retry, repeat and two runs at once.\n"
+    "4. Failure cases: bad or missing input, a dependency that fails or is slow, a partial write.\n"
+    "5. Regressions: callers, stored data and settings that worked before.\n"
+    "6. End to end: follow one real case from the entry point to the final effect.\n"
+    "For each defect name the cause, look for the same cause on the other paths of this change, "
+    "and list those places in the same finding.\n"
+    "Report ALL findings in this ONE verdict, each with file:line and the expected fix. "
+    "Check all prior findings on this PR. Later rounds may raise only issues introduced by later commits, "
+    "or must state why they were not visible. On approve, state that no known findings remain.\n"
+    "End every finding with exactly one label:\n"
+    "[origin: INTRODUCED] this PR brought it in (first review), or a commit after the last review did\n"
+    "[origin: MISSED] it was already in a commit that was reviewed before, and no review named it\n"
+    "[origin: NEW_EVIDENCE] older, but only a new test result, live reading or reproduction shows it\n"
+    "[origin: SCOPE_CHANGE] the issue, design or request changed\n"
+    "[origin: UNKNOWN] none of these can be shown\n"
+    "The label is only recorded. It never changes the verdict."
+)
+
 
 def review_findings(queue, task, repo, *, conn=None, before=None, pull=None, files=None,
                     file_seconds=0, lookup_seconds=None):

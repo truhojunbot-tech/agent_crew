@@ -23,6 +23,9 @@ crew-log-viewer = "agent_crew.log_viewer:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+agent_crew = ["claude_worker_settings.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
