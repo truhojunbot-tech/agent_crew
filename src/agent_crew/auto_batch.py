@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 import time
 
+from agent_crew import suite_scope
 from agent_crew.protocol import TaskRequest, TaskResult
 from agent_crew import union_tests
 
@@ -38,16 +39,14 @@ def enabled() -> bool:
 
 
 def _git(repo, *args, check=True):
-    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
-                            text=True, timeout=180)
+    result = suite_scope.capture(["git", "-C", str(repo), *args], text=True, timeout=180)
     if check and result.returncode:
         raise RuntimeError(result.stderr[-500:])
     return result
 
 
 def _gh(repo, *args):
-    result = subprocess.run(["gh", *args, "--repo", repo], capture_output=True,
-                            text=True, timeout=60)
+    result = suite_scope.capture(["gh", *args, "--repo", repo], text=True, timeout=60)
     if result.returncode:
         raise RuntimeError(result.stderr[-500:])
     return result.stdout.strip()
@@ -242,8 +241,8 @@ def build(repo_path, entries, publish):
 
 
 def _pr(repo, pr):
-    proc = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{pr}"],
-                          capture_output=True, text=True, timeout=30, check=True)
+    proc = suite_scope.capture(["gh", "api", f"repos/{repo}/pulls/{pr}"],
+                          text=True, timeout=30, check=True)
     return json.loads(proc.stdout)
 
 
@@ -508,7 +507,7 @@ def at_acquire(queue, owner, repo_path):
                                                    expected_head_sha=proof["head_sha"]):
                         queue.requeue(owner.task_id, reason="integration_wait_join")
                         raise BatchHandoff(review.task_id)
-        except BatchHandoff:
+        except (BatchHandoff, suite_scope.Unavailable, suite_scope.HostSuiteAbandoned):
             raise
         except Exception as exc:
             notice(queue, owner, f"Integration recovery held: {exc}; original test continues.")
@@ -541,7 +540,7 @@ def at_acquire(queue, owner, repo_path):
                     handed_off = True
         if handed_off:
             raise BatchHandoff(review.task_id)
-    except BatchHandoff:
+    except (BatchHandoff, suite_scope.Unavailable, suite_scope.HostSuiteAbandoned):
         raise
     except Exception as exc:
         logger.exception("integration formation failed")

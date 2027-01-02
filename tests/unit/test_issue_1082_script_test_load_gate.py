@@ -400,7 +400,7 @@ def test_isolated_reruns_keep_the_configured_command(project, tmp_path):
     capped = (f"{command} --maxprocesses=4", None)             # bounded at launch
     assert calls[:2] == [capped, capped]                       # head + base full suites
     assert calls[2:] == [(f"{command} {node}", None)] * 2      # reruns unchanged
-    assert record["suite_command"] == capped[0] and len(record["host_load"]) == 2
+    assert record["suite_command"] == capped[0] and len(record["host_load"]) == 1
     assert record["worker_cap"]["observed_workers"] == 4
     assert record["base"]["worker_cap"]["observed_workers"] == 3
     assert record["outcome"] == script_tester.FAILED and record["new_failures"] == [node]

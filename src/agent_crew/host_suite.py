@@ -3,6 +3,7 @@
 import fcntl
 import json
 import logging
+import math
 import os
 import time
 from contextlib import ExitStack, contextmanager
@@ -15,8 +16,12 @@ logger = logging.getLogger(__name__)
 _POLL_S = 120.0
 _QUEUE_RETRY_S = 1.0
 _WAIT_S = 3600.0
+_AGE_STEP_S = 3600.0
 _LEASE_S = 3 * _POLL_S  # Renew after one poll, leaving two polls of slack.
 _MEMINFO_PATH = Path("/proc/meminfo")
+_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_REAL_MONOTONIC = time.monotonic
+_REAL_TIME = time.time
 
 
 def _slot_count():
@@ -51,6 +56,8 @@ class HostSuiteResume:
     """The FIFO identity of a previously registered suite waiter."""
     ticket_id: str
     enqueued_at: int
+    enqueued_wall: float | None = None
+    boot_id: str | None = None
 
 
 class HostSuiteDeferred(RuntimeError):
@@ -72,6 +79,22 @@ def _project_weight(project):
             except ValueError:
                 logger.warning("Ignoring invalid suite weight %r", entry)
     return 0
+
+
+def _boot_id() -> str | None:
+    try:
+        return _BOOT_ID_PATH.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def _ticket_sort_key(ticket, now_mono: float, now_wall: float):
+    wall = ticket.get("enqueued_wall")
+    age_s = (max(0.0, now_wall - wall) if type(wall) in (int, float) and math.isfinite(wall)
+             else max(0.0, now_mono - ticket["enqueued_at"] / 1_000_000_000))
+    prio = ticket["priority"]
+    eff = prio if prio <= 0 else max(0, prio - int(age_s // _AGE_STEP_S))
+    return (eff, -age_s, ticket["enqueued_at"])
 
 
 def _process_stat(pid):
@@ -157,17 +180,20 @@ def _release_slot(handle):
     fcntl.flock(handle, fcntl.LOCK_UN)
 
 
-def _register(tickets, ticket, now, deadline):
+def _register(tickets, ticket, now, deadline, *, now_wall=None, cap_to_deadline=True):
     """Renew the lease by ID without changing the original FIFO position."""
     ticket.setdefault("enqueued_at", time.monotonic_ns())
-    ticket["expires_at"] = min(deadline, now + _LEASE_S)
+    if now_wall is not None:
+        ticket.setdefault("enqueued_wall", now_wall)
+    ticket["expires_at"] = min(deadline, now + _LEASE_S) if cap_to_deadline else now + _LEASE_S
     for index, row in enumerate(tickets):
         if row["id"] == ticket["id"]:
             tickets[index] = ticket
             break
     else:
         tickets.append(ticket)
-    tickets.sort(key=lambda t: (t["priority"], t["enqueued_at"]))
+    wall_ref = now_wall if now_wall is not None else now
+    tickets.sort(key=lambda t: _ticket_sort_key(t, now, wall_ref))
     return tickets.index(ticket) + 1
 
 
@@ -194,7 +220,9 @@ def _withdraw_ticket(path, clock, ticket_id, *, abandoned):
 @contextmanager
 def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=None,
                     clock=time.monotonic, sleep=time.sleep, on_check=None,
-                    check_active=None, confirm_launch=None, resume: HostSuiteResume | None = None):
+                    check_active=None, confirm_launch=None, resume: HostSuiteResume | None = None,
+                    wall_clock=None, on_registered=None, keep_queued: bool = False,
+                    on_wait_limit=None):
     """Hold the slot until the suite exits, or defer after one hour.
 
     AGENT_CREW_HOST_SUITE_SLOTS defaults to 1 and is capped at 4. Multi-slot
@@ -205,7 +233,8 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     ``holder`` is the last owner observed while waiting, not stale idle metadata.
     ``ticket_position`` is the last observed one-based rank, or None before
     registration. Lower priority numbers go first after applying the weights in
-    AGENT_CREW_HOST_SUITE_PROJECT_WEIGHT (e.g. athena=-1,other=1).
+    AGENT_CREW_HOST_SUITE_PROJECT_WEIGHT (e.g. athena=-1,other=1), then ageing
+    lowers positive priorities by 1 per full hour waited (never below 0).
     After catching HostSuiteDeferred as exc, pass ``resume=exc.resume`` when
     retrying the same job to retain its FIFO position with a fresh lease.
     A job that has never registered has no position and returns None for resume.
@@ -215,42 +244,55 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
     path = Path(os.environ.get("AGENT_CREW_HOST_SUITE_LOCK",
                                "~/.agent_crew/host_full_suite.lock")).expanduser()
     path.parent.mkdir(parents=True, exist_ok=True)
-    started = clock()
-    deadline = started + _WAIT_S
+    is_real_clock = clock is _REAL_MONOTONIC
+    if wall_clock is None:
+        wall_clock = getattr(time, "time", _REAL_TIME) if is_real_clock else clock
     queue_path = path.with_name(path.name + ".queue.json")
     project = project or os.getenv("AGENT_CREW_PROJECT", "")
     port = port if port is not None else os.getenv("AGENT_CREW_PORT")
-    ticket = {"id": resume.ticket_id if resume is not None else uuid4().hex,
+    current_boot = _boot_id()
+    ticket = {"id": resume.ticket_id if (resume is not None and resume.ticket_id) else uuid4().hex,
               "pid": os.getpid(), "project": project,
               "pid_start": _process_stat(os.getpid())[1],
               "port": port, "task_id": task_id,
               "priority": (priority if priority is not None else 3) + _project_weight(project)}
     if resume is not None:
-        ticket["enqueued_at"] = resume.enqueued_at
-    holder = None
-    position = None
-    slot = None
-    queued = False
-    abandoned = None
-    next_check = started
-    retrying_queue = False
+        rebooted = (resume.enqueued_wall is not None and (
+            (resume.boot_id and current_boot and resume.boot_id != current_boot)
+            or (is_real_clock and resume.enqueued_at > time.monotonic_ns())))
+        ticket["enqueued_at"] = (
+            (time.monotonic_ns() if is_real_clock else int(clock() * 1_000_000_000))
+            - int(max(0.0, wall_clock() - resume.enqueued_wall) * 1_000_000_000)
+            if rebooted else resume.enqueued_at)
+        if resume.enqueued_wall is not None:
+            ticket["enqueued_wall"] = resume.enqueued_wall
+    holder = position = slot = abandoned = None
+    queued = registered_notified = retrying_queue = slept = False
     with ExitStack() as stack:
         handles = [stack.enter_context(path.open("a+"))]
         for index in range(1, _slot_count()):
-            extra = path.with_name(f"{path.name}.{index}")
-            handles.append(stack.enter_context(extra.open("a+")))
+            handles.append(stack.enter_context(path.with_name(f"{path.name}.{index}").open("a+")))
+        started = clock()
+        deadline = started + _WAIT_S
+        next_check = started
         try:
             while True:
                 verified = check_active is None or check_active()
                 with _locked_queue(queue_path, clock) as tickets:
                     checked_at = clock()
-                    if tickets is not None and checked_at < deadline:
+                    if tickets is not None and (keep_queued or checked_at < deadline):
                         queued = True
-                        position = _register(tickets, ticket, checked_at, deadline)
+                        position = _register(tickets, ticket, checked_at, deadline,
+                                             now_wall=wall_clock(), cap_to_deadline=not keep_queued)
                         if verified:
-                            slot = _try_slot(handles, position, clock, deadline)
+                            slot = _try_slot(handles, position, clock, float("inf") if keep_queued else deadline)
                         if slot is not None:
                             tickets.pop(position - 1)
+                if queued and not registered_notified and "enqueued_at" in ticket:
+                    registered_notified = True
+                    if on_registered:
+                        on_registered(HostSuiteResume(
+                            ticket["id"], ticket["enqueued_at"], ticket.get("enqueued_wall"), current_boot))
                 if slot is not None:
                     # Commit the dequeue before publishing fallible holder metadata.
                     queued = False
@@ -259,14 +301,15 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                     handle.truncate()
                     json.dump({"pid": os.getpid(), "port": port, "kind": kind}, handle)
                     handle.flush()
-                    if confirm_launch and clock() < deadline and not confirm_launch():
+                    if confirm_launch and (keep_queued or clock() < deadline) and not confirm_launch():
                         # Restore the same UUID and FIFO timestamp before making
                         # the slot available. Never wait here on a queue writer.
                         with _locked_queue(queue_path, clock) as tickets:
                             checked_at = clock()
-                            if tickets is not None and checked_at < deadline:
+                            if tickets is not None and (keep_queued or checked_at < deadline):
                                 queued = True
-                                position = _register(tickets, ticket, checked_at, deadline)
+                                position = _register(tickets, ticket, checked_at, deadline,
+                                                     now_wall=wall_clock(), cap_to_deadline=not keep_queued)
                         _release_slot(handle)
                         slot = None
                 elif tickets is not None or checked_at >= next_check:
@@ -277,8 +320,8 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                     except (ValueError, OSError):
                         pass  # Between owners, retain the last observed holder.
                 now = clock()
-                waited = max(0.0, now - started)
-                admitted = slot is not None and now < deadline
+                admitted = slot is not None and (keep_queued or now < deadline)
+                waited = 0.0 if (admitted and not slept) else max(0.0, now - started)
                 receipt = {"queue_wait_s": round(waited, 3), "holder": holder,
                            "host_suite_contended": not admitted, "ticket_position": position}
                 if admitted:
@@ -290,7 +333,13 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                         on_check(receipt)
                     if now >= deadline:
                         if "enqueued_at" in ticket:
-                            resume = HostSuiteResume(ticket["id"], ticket["enqueued_at"])
+                            resume = HostSuiteResume(ticket["id"], ticket["enqueued_at"],
+                                                     ticket.get("enqueued_wall"), current_boot)
+                        if keep_queued:
+                            if on_wait_limit:
+                                on_wait_limit(receipt, resume)
+                            deadline, next_check, retrying_queue = now + _WAIT_S, now, False
+                            continue
                         raise HostSuiteDeferred(receipt, resume=resume)
                     logger.info("host suite slot busy: %s", receipt)
                     next_check = min(deadline, checked_at + _POLL_S)
@@ -299,6 +348,7 @@ def host_suite_slot(*, kind, port=None, project=None, task_id=None, priority=Non
                 # moving the next suite poll or sending extra heartbeats.
                 retrying_queue = tickets is None
                 delay = max(0.0, next_check - clock())
+                slept = True
                 sleep(min(_QUEUE_RETRY_S, delay) if retrying_queue else delay)
             yield receipt
         except HostSuiteAbandoned as exc:

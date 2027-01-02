@@ -27,18 +27,23 @@ import site
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Iterable, Mapping
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext, suppress
 from dataclasses import dataclass, field
+from queue import Queue
 from pathlib import Path
 from typing import NamedTuple, Optional
 
+from agent_crew import suite_scope
 from agent_crew.process_cleanup import kill_session
 from agent_crew.protocol import TaskResult
 from agent_crew.auto_batch import BatchHandoff
-from agent_crew.host_suite import HostSuiteAbandoned, HostSuiteDeferred, host_suite_slot
+from agent_crew.host_suite import (
+    HostSuiteAbandoned, HostSuiteDeferred, HostSuiteResume, host_suite_slot,
+)
 from agent_crew.memory_capture import _redact
 from agent_crew import script_testmon
 from agent_crew.script_test_selection import pytest_parts, selection_plan, shared_configuration_changed
@@ -100,12 +105,90 @@ def _rerun_limit(state: Mapping, key: str, env_key: str, default: int | float,
 
 MAX_LOAD_ENV = "AGENT_CREW_SCRIPT_TEST_MAX_LOAD"
 WORKERS_ENV = "AGENT_CREW_SCRIPT_TEST_WORKERS"
-DEFAULT_MAX_LOAD = 20.0
-DEFAULT_WORKERS = 4
-LOAD_RECHECK_S = 120.0
-LOAD_MAX_WAIT_S = 3600.0
+PR_CHECK_ENV = "AGENT_CREW_TEST_PR_CHECK"
+CANCEL_KILL_ENV = "AGENT_CREW_TEST_CANCEL_KILL"
+ONE_SLOT_ENV = "AGENT_CREW_TEST_ONE_SLOT"
+DEFAULT_MAX_LOAD, DEFAULT_WORKERS, LOAD_RECHECK_S, LOAD_MAX_WAIT_S = 20.0, 4, 120.0, 3600.0
+PR_CHECK_INTERVAL_S, PR_CLOSED_CONFIRM_S, _COMMAND_POLL_S = 240.0, 60.0, 0.25
 HOST_BUSY_WAIT_EVENT = "host_busy_wait"
+HEAD_FAILED_EVENT = "script_test_head_failed"
+PR_CHECK_UNREAD_EVENT = "script_test_pr_check_unread"
 _LOADAVG_PATH = "/proc/loadavg"
+
+def pr_check_enabled() -> bool:
+    return os.getenv(PR_CHECK_ENV, "1").strip() != "0"
+
+def cancel_kill_enabled() -> bool:
+    return os.getenv(CANCEL_KILL_ENV, "1").strip() != "0"
+
+def one_slot_enabled() -> bool:
+    return os.getenv(ONE_SLOT_ENV, "1").strip() != "0"
+
+def _script_kill_grace() -> float:
+    for key in ("AGENT_CREW_SCRIPT_CANCEL_KILL_GRACE", "AGENT_CREW_CANCEL_KILL_GRACE"):
+        with suppress(TypeError, ValueError):
+            if (raw := os.getenv(key)) is not None and math.isfinite(val := float(raw)) and val >= 0:
+                return val
+    return 10.0
+
+
+class _PRMonitor:
+    """Serial reads on a private daemon. Only the run thread acts on answers."""
+
+    def __init__(self, read_state, *, clock=time.monotonic, on_error=None, cancel_event=None,
+                 interval_s=PR_CHECK_INTERVAL_S, confirm_s=PR_CLOSED_CONFIRM_S):
+        self.clock, self.on_error, self.cancel = clock, on_error, cancel_event
+        self.interval, self.confirm = interval_s, confirm_s
+        self.due = self.deadline = math.inf
+        self.closed = self.unread = False
+        self.requests, self.done = Queue(), threading.Event()
+        self.done.set()
+
+        def worker():
+            while self.requests.get():
+                try:
+                    self.state = read_state()
+                except Exception:
+                    self.state = "unknown"
+                self.finished = time.monotonic()
+                self.done.set()
+
+        threading.Thread(target=worker, daemon=True, name="script-pr-state").start()
+
+    def close(self):
+        self.requests.put(False)
+
+    def poll(self, *, immediate=False):
+        now = self.clock()
+        # A first mid-run closed answer always gets its confirmation window,
+        # including across collection, head, base and rerun boundaries.
+        immediate = immediate and not self.closed
+        if now >= self.due or immediate:
+            if self.deadline == math.inf and self.done.is_set():
+                self.done.clear()
+                self.requests.put(True)
+                self.deadline, self.due = time.monotonic() + 15, math.inf
+        if self.deadline == math.inf:
+            return
+        while not self.done.is_set() and time.monotonic() < self.deadline:
+            if not immediate:
+                return
+            if self.cancel and self.cancel.is_set():
+                raise HostSuiteAbandoned("cancelled")
+            self.done.wait(min(_COMMAND_POLL_S, max(0, self.deadline - time.monotonic())))
+        state = self.state if self.done.is_set() and self.finished <= self.deadline else "unknown"
+        self.deadline = math.inf
+        now = self.clock()
+        if state in ("closed", "merged"):
+            if immediate or self.closed:
+                raise HostSuiteAbandoned(f"pr_{state}")
+            self.closed = True
+        elif state == "open":
+            self.closed = self.unread = False
+        elif not self.unread and self.on_error:
+            self.unread = True
+            self.on_error({"state": str(state or "unknown")})
+        self.due = now + (self.confirm if self.closed else self.interval)
 
 
 def read_load_5m() -> Optional[float]:
@@ -149,11 +232,22 @@ class HostLoadGate:
     on_deferred: Optional[Callable[[dict], None]] = None
     on_acquired: Optional[Callable[[], None]] = None
     check_active: Optional[Callable[[], bool]] = None
+    cancel_event: Optional[threading.Event] = None
+    monitor: Optional[_PRMonitor] = None
+    read_pr_state: Optional[Callable[[], str]] = None
+    on_pr_check_error: Optional[Callable[[dict], None]] = None
+    on_head_failed: Optional[Callable[[dict], None]] = None
+    initial_resume: Optional[HostSuiteResume] = None
+    on_ticket_registered: Optional[Callable[[HostSuiteResume], None]] = None
+    on_slot_acquired: Optional[Callable[[], None]] = None
+    keep_queued: bool = False
+    wall_clock: Optional[Callable[[], float]] = None
 
     @classmethod
     def from_env(cls, *, cancel_event=None, **kwargs) -> "HostLoadGate":
         if cancel_event is not None:
             kwargs.setdefault("sleep", cancel_event.wait)
+            kwargs["cancel_event"] = cancel_event
         return cls(max_load=max_load(), **kwargs)
 
     def confirm_launch(self) -> bool:
@@ -277,8 +371,8 @@ def _pytest_interpreters(words: list[str], env: Mapping[str, str],
 def _target_has_xdist(interpreter: str, env: Mapping[str, str], cwd: str) -> bool:
     """Whether the interpreter the command runs pytest with can import xdist."""
     try:
-        return subprocess.run([interpreter, "-c", "import xdist"], cwd=cwd, env=dict(env),
-                              capture_output=True, timeout=60).returncode == 0
+        return suite_scope.capture([interpreter, "-c", "import xdist"], cwd=cwd, env=dict(env),
+                              timeout=60).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -661,8 +755,15 @@ def _test_environment_identity(state: Optional[Mapping], timeout_s: float) -> st
 
 def run_command(command: str, cwd: str, timeout_s: float,
                 *, env: Optional[Mapping[str, str]] = None) -> RunOutcome:
-    """Run ``command`` in ``cwd``; kill its process group and session on timeout."""
+    """Run within the owning test row, or use the original standalone launcher."""
     started = time.monotonic()
+    if run := suite_scope.current.get():
+        try:
+            result = run.launch(["/bin/sh", "-c", command], cwd=cwd, timeout=timeout_s, merged=True,
+                                env=env if env is not None else test_environment(cwd, {}))
+            return _outcome(result.returncode, result.stdout, started)
+        except subprocess.TimeoutExpired as exc:
+            return _outcome(None, exc.output, started)
     proc = subprocess.Popen(
         ["/bin/sh", "-c", command], cwd=cwd, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, text=True, start_new_session=True,
@@ -680,17 +781,20 @@ def run_command(command: str, cwd: str, timeout_s: float,
         except (ProcessLookupError, PermissionError):
             pass
         output, _ = proc.communicate()
+    return _outcome(None if timed_out else proc.returncode, output, started)
+
+
+def _outcome(code, output, started):
     counts, ids = parse_test_output(output or "")
-    return RunOutcome(exit_code=None if timed_out else proc.returncode, counts=counts,
-                      failing_ids=ids, timed_out=timed_out,
+    return RunOutcome(exit_code=code, counts=counts,
+                      failing_ids=ids, timed_out=code is None,
                       duration_s=time.monotonic() - started,
                       output_tail=(output or "")[-_OUTPUT_TAIL_CHARS:],
                       observed_workers=observed_xdist_workers(output or ""))
 
 
 def _git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    proc = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
-                          timeout=300)
+    proc = suite_scope.capture(["git", "-C", repo, *args], text=True, timeout=300)
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)}: {proc.stderr.strip()[:300]}")
     return proc
@@ -723,7 +827,7 @@ def pr_base_branch(pr_number: int, repo: str = "") -> str:
     cmd = ["gh", "pr", "view", str(pr_number), "--json", "baseRefName", "-q", ".baseRefName",
            "--repo", repo]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        proc = suite_scope.capture(cmd, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return ""
     return proc.stdout.strip() if proc.returncode == 0 else ""
@@ -738,18 +842,31 @@ class Checkout:
 
     def __enter__(self) -> str:
         self.path = tempfile.mkdtemp(prefix="agent_crew_script_test_")
-        _git(self.repo, "worktree", "add", "--detach", "--force", self.path, self.base_sha)
-        if self.head_sha:
-            merged = _git(self.path, "merge", "--squash", "--no-commit", self.head_sha,
-                          check=False)
-            if merged.returncode != 0:
-                raise MergeConflict(merged.stdout.strip()[-300:] or merged.stderr.strip()[-300:])
-        return self.path
+        run = suite_scope.current.get()
+        if run:
+            run.folders.append(self)
+        try:
+            _git(self.repo, "worktree", "add", "--detach", "--force", self.path, self.base_sha)
+            if self.head_sha:
+                merged = _git(self.path, "merge", "--squash", "--no-commit", self.head_sha,
+                              check=False)
+                if merged.returncode != 0:
+                    raise MergeConflict(merged.stdout.strip()[-300:] or merged.stderr.strip()[-300:])
+            return self.path
+        except BaseException:
+            self.__exit__()
+            raise
 
-    def __exit__(self, *exc) -> None:
-        if self.path:
+    def __exit__(self, *exc):
+        if not suite_scope.current.get():
+            self.remove()
+
+    def remove(self):
+        try:
             _git(self.repo, "worktree", "remove", "--force", self.path, check=False)
+        finally:
             shutil.rmtree(self.path, ignore_errors=True)
+            _git(self.repo, "worktree", "unlock", self.path, check=False)
             _git(self.repo, "worktree", "prune", check=False)
 
 
@@ -779,12 +896,28 @@ def _admit_full_suite(load_gate: Optional[HostLoadGate], record: Optional[dict])
 
 
 @contextmanager
-def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
+def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict],
+                     *, pr_monitor: Optional[_PRMonitor] = None):
     ticket = {key: record.get(key) for key in ("project", "task_id", "priority")} if record else {}
-    timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep,
-               "on_check": load_gate.on_check, "port": load_gate.port,
-               "check_active": load_gate.check_active, "confirm_launch": load_gate.confirm_launch}
+    stay_queued = bool(load_gate is not None and load_gate.keep_queued
+                       and not (record and record.get("head")))
+
+    def _on_wait_limit(receipt, _resume):
+        deferred = {**receipt, "outcome": "DEFERRED", "reason": HostSuiteDeferred.reason}
+        count = int((record or {}).get("host_suite_resume_count") or 0)
+        if record is not None:
+            record.setdefault("host_suite", []).append(deferred)
+            record["host_suite_resume_count"] = count + 1
+        if load_gate is not None and load_gate.on_deferred:
+            load_gate.on_deferred({**deferred, "resume_count": count, "will_resume": True})
+    timing = ({"clock": load_gate.clock, "sleep": load_gate.sleep, "on_check": load_gate.on_check,
+               "port": load_gate.port, "check_active": load_gate.check_active,
+               "confirm_launch": load_gate.confirm_launch, "wall_clock": load_gate.wall_clock,
+               "on_registered": load_gate.on_ticket_registered, "keep_queued": stay_queued,
+               "on_wait_limit": _on_wait_limit if stay_queued else None}
               if load_gate is not None else {})
+    if load_gate is not None and load_gate.initial_resume is not None:
+        ticket["resume"] = load_gate.initial_resume
     with ExitStack() as stack:
         # Resume once in the same task/executor binding; never enter unlocked.
         for attempt in range(2):
@@ -805,6 +938,10 @@ def _full_suite_slot(load_gate: Optional[HostLoadGate], record: Optional[dict]):
                 ticket["resume"] = exc.resume
                 if record is not None:
                     record["host_suite_resume_count"] = 1
+        if load_gate is not None and load_gate.on_slot_acquired:
+            load_gate.on_slot_acquired()
+        if pr_monitor is not None:
+            pr_monitor.poll(immediate=True)
         if record is not None:
             record.setdefault("host_suite", []).append(receipt)
             record["queue_wait_s"] = round(
@@ -1119,8 +1256,8 @@ def _target_has_testmon(command: str, checkout: str, env: dict) -> bool:
     if not interpreters:
         return False
     try:
-        return subprocess.run([interpreters[0], "-c", "import testmon"], cwd=checkout, env=env,
-                              capture_output=True, timeout=10, check=False).returncode == 0
+        return suite_scope.capture([interpreters[0], "-c", "import testmon"], cwd=checkout, env=env,
+                              timeout=10, check=False).returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -1149,7 +1286,9 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
                  load_gate: Optional[HostLoadGate] = None,
                  record: Optional[dict] = None,
                  worker_cap: Optional[int] = None,
-                 node_ids: tuple[str, ...] | None = None) -> tuple[RunOutcome, bool]:
+                 node_ids: tuple[str, ...] | None = None,
+                 slot_receipt: Optional[dict] = None,
+                 pr_monitor: Optional[_PRMonitor] = None) -> tuple[RunOutcome, bool]:
     """The base outcome, cached per base sha, command and test environment.
 
     Only reuse or store runs with integer exit code 0 or 1, no timeout and
@@ -1187,17 +1326,20 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
         _use_report_failures(cached)
         if _cacheable_base(cached):
             return cached, True
-    contended = _admit_full_suite(load_gate, record)
+    contended = (_admit_full_suite(load_gate, record) if slot_receipt is None
+                 else bool(record and record.get("load_contended")))
     with Checkout(repo, base_sha) as checkout:
         env, launched = test_environment(checkout, state), command
         if worker_cap is not None:
             launched, env, injection = cap_xdist_workers(command, env, worker_cap,
                                                          cwd=checkout)
-        with _full_suite_slot(load_gate, record) as slot_receipt:
+        slot_cm = (nullcontext(slot_receipt) if slot_receipt is not None
+                   else _full_suite_slot(load_gate, record, pr_monitor=pr_monitor))
+        with slot_cm as active_slot:
             snapshot = None
             if (node_ids is None and script_testmon.supported(command, env)
                     and not (record or {}).get("collection_command")
-                    and not contended and not slot_receipt["host_suite_contended"]):
+                    and not contended and not active_slot["host_suite_contended"]):
                 # Worker-specific result caches share a single sealed snapshot.
                 candidate = script_testmon.Snapshot.for_suite(cache_dir, base_sha, command, identity)
                 if not candidate.verified_digest() and _target_has_testmon(command, checkout, env):
@@ -1212,7 +1354,7 @@ def base_outcome(repo: str, base_sha: str, command: str, timeout_s: float,
     path = path_for(None if worker_cap is None else
                     outcome.worker_cap["observed_workers"] or "unknown")
     if (_cacheable_base(outcome) and not contended
-            and not slot_receipt["host_suite_contended"]):
+            and not active_slot["host_suite_contended"]):
         os.makedirs(cache_dir, exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w") as f:
@@ -1355,6 +1497,13 @@ def _plan_suite(checkout: str, base_sha: str, config: TestConfig, state: Mapping
     return suite
 
 
+def _step_guard(load_gate: Optional[HostLoadGate], pr_monitor: Optional[_PRMonitor]) -> None:
+    if load_gate is not None and load_gate.check_active:
+        load_gate.check_active()
+    if pr_monitor is not None:
+        pr_monitor.poll(immediate=True)
+
+
 def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional[Mapping],
                     cache_dir: str, runner: Callable = run_command,
                     load_gate: Optional[HostLoadGate] = None, project: str = "",
@@ -1370,8 +1519,10 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                     "selection_mode": "full", "datafile_digest": None, "selected_node_count": 0,
                     "base_sha": base_sha, "head_sha": head_sha, "rebased": True,
                     "pre_existing": [], "new_failures": [], "flaky": [], "reruns": {}}
+    pr_monitor = load_gate.monitor if load_gate else None
+    one_slot = one_slot_enabled()
     try:
-        with Checkout(repo, base_sha, head_sha) as checkout:
+        with Checkout(repo, base_sha, head_sha) as checkout, ExitStack() as row_stack:
             config = resolve_test_config(state, checkout)
             command, timeout_s = config.command, config.timeout_s
             record.update(command=command, timeout_s=timeout_s)
@@ -1388,13 +1539,24 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 record.update(suite.receipt_inputs(checkout))
                 if receipt_lookup and _reuse_suite_receipt(record, receipt_lookup):
                     return record
+            row_slot = None
+            if one_slot:
+                _admit_full_suite(load_gate, record)
+                row_slot = row_stack.enter_context(
+                    _full_suite_slot(load_gate, record, pr_monitor=pr_monitor))
+
+            def _step_slot():
+                if one_slot:
+                    return nullcontext(row_slot)
+                _admit_full_suite(load_gate, record)
+                return _full_suite_slot(load_gate, record, pr_monitor=pr_monitor)
+
             collection_duration = 0.0
             if plan.get("collection_command"):
                 collect_command, collect_env, _ = cap_xdist_workers(
                     plan["collection_command"], head_env, cap, cwd=checkout)
                 record["collection_command"] = collect_command
-                _admit_full_suite(load_gate, record)
-                with _full_suite_slot(load_gate, record):
+                with _step_slot():
                     collection = runner(collect_command, checkout, timeout_s, env=collect_env)
                 record["collection"] = collection.to_dict()
                 collection_duration = collection.duration_s
@@ -1413,8 +1575,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                 if timeout_s <= collection_duration:
                     record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                     return record
-            _admit_full_suite(load_gate, record)
-            with _full_suite_slot(load_gate, record):
+                _step_guard(load_gate, pr_monitor)
+            with _step_slot():
                 head, selected = _suite_run(
                     runner, suite.command, checkout, timeout_s - collection_duration,
                     suite.env, snapshot=suite.snapshot, selection_digest=suite.digest)
@@ -1431,17 +1593,21 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
             if head.timed_out:
                 record.update(outcome=INCOMPLETE, reason="script_test_timeout")
                 return record
+            if one_slot and head.failing_ids and load_gate and load_gate.on_head_failed:
+                load_gate.on_head_failed({"failing_ids": list(head.failing_ids[:20]), "total": len(head.failing_ids)})
             if ((head.exit_code == 1 and
                  (head.node_outcomes is None or head.node_outcomes_error))
                     or head.node_outcomes_error == "report_failure_counts_inconsistent"):
                 record.update(outcome=FAILED, reason="head_failure_identity_unproven")
                 return record
             if head.failing_ids:
+                _step_guard(load_gate, pr_monitor)
                 base_paths, changed = pr_test_paths(checkout, base_sha)
                 base_command, nodes = _base_selection(plan, head.failing_ids, base_paths)
                 base, cached = base_outcome(
                     repo, base_sha, base_command, timeout_s, cache_dir, state, runner,
-                    load_gate=load_gate, record=record, worker_cap=cap, node_ids=nodes)
+                    load_gate=load_gate, record=record, worker_cap=cap, node_ids=nodes,
+                    slot_receipt=row_slot, pr_monitor=pr_monitor)
                 record["base"] = {**base.to_dict(diagnostics=False), "cached": cached,
                                   "command": base_command if nodes else None}
                 if base.no_matching_tests:
@@ -1504,6 +1670,8 @@ def _run_script_test(repo: str, *, base_sha: str, head_sha: str, state: Optional
                             for _ in range(2):
                                 if load_gate:
                                     load_gate.wait_for_rerun(rerun_deadline)
+                                if pr_monitor is not None:
+                                    pr_monitor.poll(immediate=True)
                                 remaining = rerun_deadline - clock()
                                 if remaining <= 0:
                                     record.update(outcome=INCOMPLETE,
@@ -1629,10 +1797,10 @@ def _record_to_result(task_id: str, record: Mapping, pr_number=None) -> TaskResu
 
 def head_has_workflows(repo: str, head_sha: str) -> bool:
     """Check the tested commit, not the checkout's current branch, for CI workflows."""
-    result = subprocess.run(
+    result = suite_scope.capture(
         ["git", "-C", repo, "ls-tree", "-r", "--name-only", head_sha,
          "--", ".github/workflows"],
-        capture_output=True, text=True, timeout=15)
+        text=True, timeout=15)
     if result.returncode:
         raise RuntimeError(f"workflow lookup failed: {result.stderr.strip()[:200]}")
     return any(path.endswith((".yml", ".yaml")) for path in result.stdout.splitlines())
@@ -1654,7 +1822,7 @@ def _pr_requires_full(repo: str, pr_number: int | None) -> bool:
     try:
         args = ["gh", "pr", "view", str(pr_number), "--json", "headRefName,title,labels"]
         # Resolve against the tested checkout's remote, not an ingress repo hint.
-        proc = subprocess.run(args, cwd=repo, capture_output=True, text=True, timeout=30, check=True)
+        proc = suite_scope.capture(args, cwd=repo, text=True, timeout=30, check=True)
         data = json.loads(proc.stdout)
         # The squash already contains the whole union. Only missing or
         # malformed metadata vetoes selection, never the PR's naming.
@@ -1682,10 +1850,25 @@ def integration_test_task(task, repo: str, project: str, has_snapshot: bool = Fa
 
 
 def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: str,
-                      runner: Callable = run_command,
+                      runner: Optional[Callable] = None,
+                      owner: Optional[suite_scope.Owner] = None,
                       receipt_lookup: Optional[ReceiptLookup] = None,
                       load_gate: Optional[HostLoadGate] = None, project: str = "") -> TaskResult:
-    """Run one script test. Hand-offs and abandoned waits propagate to the server."""
+    """Bind all checkout, probe, collection and test commands to the same run."""
+    run = (suite_scope.Run(owner, task.task_id, load_gate.cancel_event)
+           if owner and owner.enabled and runner is None else None)
+    with suite_scope.bind(run):
+        try:
+            return _execute(task, repo, state, cache_dir, runner or run_command, receipt_lookup, load_gate, project)
+        finally:
+            if run:
+                run.cleanup = True
+                with ExitStack() as stack:
+                    for checkout in run.folders:
+                        stack.callback(checkout.remove)
+
+
+def _execute(task, repo, state, cache_dir, runner, receipt_lookup, load_gate, project):
     ctx = task.context if isinstance(task.context, dict) else {}
     pr_number = ctx.get("pr_number")
     pr_number = pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None
@@ -1734,7 +1917,7 @@ def execute_test_task(task, *, repo: str, state: Optional[Mapping], cache_dir: s
                 record.update(outcome=FAILED, reason="ci_red")
             else:
                 record.update(outcome=INCOMPLETE, reason=f"ci_{ci_state}")
-    except (BatchHandoff, HostSuiteAbandoned):
+    except (BatchHandoff, HostSuiteAbandoned, suite_scope.Unavailable):
         raise
     except Exception as exc:  # noqa: BLE001 — the stage reports, never crashes
         logger.exception("script test setup failed for %s", task.task_id)
@@ -1786,7 +1969,16 @@ def environment_fingerprint(env: Mapping, checkout: str) -> str:
 
 
 def run_script_test(*args, **kwargs) -> dict:
-    record = _run_script_test(*args, **kwargs)
+    gate = kwargs.get("load_gate")
+    with ExitStack() as stack:
+        if gate and gate.read_pr_state and pr_check_enabled():
+            gate.monitor = _PRMonitor(gate.read_pr_state, clock=gate.clock, cancel_event=gate.cancel_event,
+                                      on_error=gate.on_pr_check_error)
+            stack.callback(gate.monitor.close)
+            if run := suite_scope.current.get():
+                run.monitor = gate.monitor
+                stack.callback(setattr, run, "monitor", None)
+        record = _run_script_test(*args, **kwargs)
     # Seal once after classification, within the existing script_test record.
     receipt = {key: record.get(key) for key in (
         "head_sha", "base_sha", "tree_hash", "suite_command", "env_fingerprint", "outcome",
