@@ -7,7 +7,6 @@ from threading import Lock
 _LIMITS = {
     "same_file_lookup_seconds": (10, 1, 30),  # default, minimum, maximum
     "gemini_reserve_fraction": (0, 0, 1),
-    "gemini_limit_wait_seconds": (1800, 60, 21600),
 }
 _reported = set()
 _lock = Lock()

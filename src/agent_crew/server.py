@@ -119,7 +119,6 @@ from agent_crew.queue import CONFLICT_REBASE_NOTICE_PREFIX, INDEPENDENT_REVIEW_U
 from agent_crew import claude_cloud as _claude_cloud
 from agent_crew import chatgpt_review as _chatgpt_review
 from agent_crew import script_tester as _script_tester
-from agent_crew import limits as _limits
 from agent_crew import pool_signal as _pool_signal
 from agent_crew import notice_policy as _notice_policy
 from agent_crew import post_review as _post_review
@@ -4656,13 +4655,13 @@ def create_app(
             logger.exception("pool grant lookup failed for %s; no grant", task.task_id)
             return None
 
-    def _park_for_pool(task: TaskRequest, signal: dict, **extra) -> Optional[str]:
+    def _park_for_pool(task: TaskRequest, signal: dict) -> Optional[str]:
         """Return the park outcome after any immediate reroute."""
         code = signal.get("code") or (
             _pool_signal.UNKNOWN_REASON if signal["rule"] == _pool_signal.UNKNOWN else "POOL_HOLD")
         if not q().park_pool_hold(task.task_id, reason=signal["reason"],
                                   rule=signal["rule"], code=code,
-                                  pool=signal.get("pool") or _pool_signal.CLAUDE_POOL, **extra):
+                                  pool=signal.get("pool") or _pool_signal.CLAUDE_POOL):
             return None
         status = q().get_task_status(task.task_id)
         if status != _pool_signal.WAITING_POOL_STATUS:
@@ -4836,11 +4835,9 @@ def create_app(
         # An explicit dispatch target can differ from the stored binding.
         gemini_parked = {t.task_id for t in q().waiting_pool_rows_by_park_code(
             _pool_signal.GEMINI_HOLD)}
-        not_before = q().waiting_pool_not_before()
-        now = time.time()
         for task in q().list_tasks(status=_pool_signal.WAITING_POOL_STATUS):
-            if task.task_id in cap_parked or now < not_before.get(task.task_id, -math.inf):
-                continue   # #1037 review cap or #1584 Gemini limit wait
+            if task.task_id in cap_parked:
+                continue   # #1037: the review cap owns that park
             pool = (_pool_signal.GEMINI_POOL if task.task_id in gemini_parked
                     else _pool_of(task) or _pool_signal.CLAUDE_POOL)
             signal = (_read_pool_signal(pool, task=task)
@@ -7967,20 +7964,6 @@ def create_app(
                     "codex_rollout_bytes": _rollout_bytes or None,
                     "codex_context_cap_mb": _codex_cap_mb,
                 }
-            async def _park_gemini_limit() -> bool:
-                if not (is_gemini_family(agent) and task.task_type in _pool_signal.GATED_TASK_TYPES
-                        and not _pool_signal.is_exempt_project(_server_identity()["project"])):
-                    return False
-                _ra = _provider_failure.get("retry_after")
-                _until = _provider_failed_at + (
-                    _ra if type(_ra) in (int, float) and math.isfinite(_ra) and _ra >= 0
-                    else _limits.get_limit(_pool_state_dir, "gemini_limit_wait_seconds"))
-                _sig = {"rule": _pool_signal.HOLD, "code": _pool_signal.GEMINI_HOLD,
-                        "pool": _pool_signal.GEMINI_POOL,
-                        "reason": f"{_pool_signal.GEMINI_HOLD}: {_provider_failure['provider_code']} until {_until:.0f}"[:300]}
-                return bool(await _retry_locked_dispatch_write(
-                    _park_for_pool, task, _sig, now=_provider_failed_at, not_before=_until))
-
             if _timeout_reason == "stdin_closed_before_write":
                 _fail_if_active(task.task_id, _timeout_reason,
                                 details={"failure_class": "infra"})
@@ -8071,15 +8054,9 @@ def create_app(
                             and _provider_failure["provider_code"] == "http_429"):
                         _failure_kind = FailureKind.PROVIDER_LIMIT.value
                         _provider_failure = {**_provider_failure, "kind": _failure_kind}
-                        if await _park_gemini_limit():
-                            _terminal = False
-                            return
                 _fail_if_active(task.task_id, _retry_failure_reason,
                                 details=_provider_failure, kind=_failure_kind)
             elif _failure_kind == FailureKind.PROVIDER_LIMIT.value:
-                if await _park_gemini_limit():
-                    _terminal = False
-                    return
                 # Quota / tier failures — won't recover in minutes, no point
                 # retrying. Surface the cause clearly so operators see why
                 # the task died (#192).
