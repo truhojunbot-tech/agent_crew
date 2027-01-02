@@ -194,14 +194,21 @@ def test_model_history_includes_reviews_and_earlier_grants(spent, monkeypatch):
     ('Claude Opus 5.5 (High) (High)', 'claude-fable-5-1', 'model_not_stronger'),
     (b'Claude Opus 5.5 (High)', 'claude-fable-5-1', 'model_not_stronger'),
     ('Claude Opus 5.5 (High)', 'Claude Fable 5.1 (High)', 'model_not_allowed'),
-    ('gpt-6.3-astra (xhigh)', 'gpt-6.3-astra', 'model_reused'),
+    ('Claude Opus 5.5 (H\u0131gh)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('claude opus 5.5 (high)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (High)\n', 'claude-fable-5-1', 'model_not_stronger'),
+    ('gpt-6.3-astra (xhigh)', 'gpt-6.3-astra', 'model_not_stronger'),
+    ('Gemini Neon (High)', 'Gemini Neon (XHigh)', None),
+    ('Gemini Neon (XHigh)', 'Gemini Neon (XHigh)', 'model_reused'),
     ('Gemini Neon (XHigh)', 'Gemini Neon (High)', 'model_not_stronger'),
+    ('Gemini Neon (High) (XHigh)', 'Gemini Neon (XHigh)', 'model_not_stronger'),
+    ('Gemini Neon (High) (High)', 'Gemini Neon (XHigh)', 'model_not_stronger'),
 ])
 def test_display_name_has_the_rank_of_its_listed_model(monkeypatch, stored, requested, reason):
     from agent_crew.lineage_human_gate import _terminal_model_refusal
 
     order = {'claude': ['claude-fable-5-1', 'claude-opus-5-5'],
-             'codex': ['gpt-6.3-astra'], 'gemini': ['Gemini Neon (High)']}
+             'codex': ['gpt-6.3-astra'], 'gemini': ['Gemini Neon (XHigh)', 'Gemini Neon (High)']}
     monkeypatch.setenv(RANKING, json.dumps(order))
     family = {'c': 'claude', 'C': 'claude', 'g': 'codex', 'G': 'gemini'}[requested[0]]
     expected = reason and f'terminal_cause_round:{reason}'

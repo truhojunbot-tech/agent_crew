@@ -2563,15 +2563,15 @@ _TERMINAL_MODELS = {
 }
 
 
+#: agy stores this display form of a Claude model: "Claude Opus 5.5 (High)".
+_CLAUDE_DISPLAY = re.compile(
+    r"Claude ([A-Z][a-z]+) ([0-9]+)\.([0-9]+)(?: \((?:Low|Medium|High|XHigh)\))?")
+
+
 def _ranked_model(name, order):
-    """Return the listed id of a stored model name, or the name itself."""
-    if not isinstance(name, str):
-        return name
-    base = re.sub(r" \((?:minimal|low|medium|high|xhigh)\)$", "", name, flags=re.I)
-    for candidate in (name, base, re.sub(r"[ .]", "-", base.lower())):
-        if candidate in order:
-            return candidate
-    return name
+    """Return the model id of a Claude display name, or the name itself."""
+    match = _CLAUDE_DISPLAY.fullmatch(name) if isinstance(name, str) and name not in order else None
+    return f"claude-{match[1].lower()}-{match[2]}-{match[3]}" if match else name
 
 
 def _terminal_model_refusal(family, model, used):
