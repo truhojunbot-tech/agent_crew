@@ -182,6 +182,51 @@ def test_model_history_includes_reviews_and_earlier_grants(spent, monkeypatch):
     denied(q, terminal(), 'model_not_allowed')
 
 
+@pytest.mark.parametrize('stored, requested, reason', [
+    ('Claude Opus 5.5 (High)', 'claude-fable-5-1', None),
+    ('Claude Opus 5.5', 'claude-fable-5-1', None),
+    ('Claude Opus 5.5 (High)', 'claude-opus-5-5', 'model_reused'),
+    ('Claude Fable 5.1 (High)', 'claude-fable-5-1', 'model_reused'),
+    ('Claude Fable 5.1 (High)', 'claude-opus-5-5', 'model_not_stronger'),
+    ('Claude Opus 9 (High)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 ()', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (archived)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (High) (High)', 'claude-fable-5-1', 'model_not_stronger'),
+    (b'Claude Opus 5.5 (High)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (High)', 'Claude Fable 5.1 (High)', 'model_not_allowed'),
+    ('Claude Opus 5.5 (H\u0131gh)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('claude opus 5.5 (high)', 'claude-fable-5-1', 'model_not_stronger'),
+    ('Claude Opus 5.5 (High)\n', 'claude-fable-5-1', 'model_not_stronger'),
+    ('gpt-6.3-astra (xhigh)', 'gpt-6.3-astra', 'model_not_stronger'),
+    ('Gemini Neon (High)', 'Gemini Neon (XHigh)', None),
+    ('Gemini Neon (XHigh)', 'Gemini Neon (XHigh)', 'model_reused'),
+    ('Gemini Neon (XHigh)', 'Gemini Neon (High)', 'model_not_stronger'),
+    ('Gemini Neon (High) (XHigh)', 'Gemini Neon (XHigh)', 'model_not_stronger'),
+    ('Gemini Neon (High) (High)', 'Gemini Neon (XHigh)', 'model_not_stronger'),
+])
+def test_display_name_has_the_rank_of_its_listed_model(monkeypatch, stored, requested, reason):
+    from agent_crew.lineage_human_gate import _terminal_model_refusal
+
+    order = {'claude': ['claude-fable-5-1', 'claude-opus-5-5'],
+             'codex': ['gpt-6.3-astra'], 'gemini': ['Gemini Neon (XHigh)', 'Gemini Neon (High)']}
+    monkeypatch.setenv(RANKING, json.dumps(order))
+    family = {'c': 'claude', 'C': 'claude', 'g': 'codex', 'G': 'gemini'}[requested[0]]
+    expected = reason and f'terminal_cause_round:{reason}'
+    assert _terminal_model_refusal(family, requested, {(family, stored)}) == expected
+
+
+def test_terminal_round_after_a_review_stored_with_a_display_name(spent, monkeypatch):
+    monkeypatch.setenv(RANKING, json.dumps(
+        {'claude': ['new', 'claude-fable-5-1', 'claude-opus-5-5', 'old']}))
+    request = terminal(family='claude', model='new', triager_family='chatgpt')
+    for unknown in ('Claude Opus 5.5 ()', 'Claude Opus 5.5 (archived)', b'Claude Opus 5.5 (High)'):
+        spent.record_attribution('review4', agent='agy-claude', task_type='review', model=unknown)
+        denied(spent, request, 'model_not_stronger')
+    spent.record_attribution('review4', agent='agy-claude', task_type='review',
+                             model='Claude Opus 5.5 (High)')
+    assert spent.enqueue(request) == 'last'
+
+
 def test_inherited_corrective_retains_implementers_and_models(spent):
     supersede(spent, 'review5')
     request = terminal(parent='review-super', pr=NEW_PR)
