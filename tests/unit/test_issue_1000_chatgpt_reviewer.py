@@ -218,6 +218,78 @@ def test_reply_feeds_the_same_server_fix_cascade(tmp_path, monkeypatch, gh, noti
     assert fix_calls == [task_id]
 
 
+def test_long_approving_reply_stores_full_summary_in_tasks_db(
+        tmp_path, gh, notices, monkeypatch):
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db_path))
+    task_id = _enqueue(queue)
+    _dispatch(queue, gh)
+    rename_lines = [
+        f"Test-rename: {SHA} "
+        f"tests/unit/test_module_{i:02d}_case.py::test_old_case_{i:02d} => "
+        f"tests/unit/test_module_{i:02d}_case.py::test_new_case_{i:02d}"
+        for i in range(1, 26)
+    ]
+    reply_text = "\n".join(rename_lines)
+    assert len(reply_text) > 4000
+    gh.reply(REPO, PR, _reply(verdict="VERDICT: approve", text=reply_text))
+    outcomes = chatgpt.reconcile_chatgpt_reviews(
+        queue, gh=gh, submit_review_result_fn=queue.submit_result)
+    assert [o.action for o in outcomes] == ["review_completed"]
+    stored = TaskQueue(str(db_path)).get_result(task_id)
+    assert stored is not None
+    assert stored.verdict == "approve"
+    assert stored.findings == []
+    assert stored.summary == f"ChatGPT review of PR #{PR} at {SHA}: approve\n\n{reply_text}"
+    assert stored.summary.endswith(rename_lines[-1])
+    assert len(stored.summary) > 4000
+    assert notices == []
+
+
+def test_long_request_changes_reply_stores_full_text_in_findings(
+        tmp_path, gh, notices, monkeypatch):
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db_path))
+    task_id = _enqueue(queue)
+    _dispatch(queue, gh)
+    long_finding = "\n".join(
+        f"src/agent_crew/mod_{i:02d}.py:{i} " + ("x" * 150) for i in range(1, 26)
+    )
+    assert len(long_finding) > 4000
+    gh.reply(REPO, PR, _reply(verdict="VERDICT: request_changes", text=long_finding))
+    outcomes = chatgpt.reconcile_chatgpt_reviews(
+        queue, gh=gh, submit_review_result_fn=queue.submit_result)
+    assert [o.action for o in outcomes] == ["review_completed"]
+    stored = TaskQueue(str(db_path)).get_result(task_id)
+    assert stored is not None
+    assert stored.verdict == "request_changes"
+    assert stored.findings == [long_finding]
+    assert stored.summary == f"ChatGPT review of PR #{PR} at {SHA}: request_changes"
+    assert notices == []
+
+
+@pytest.mark.parametrize("text,suffix", [(FINDING, f"\n\n{FINDING}"), ("", "")])
+def test_short_approving_reply_keeps_existing_summary_format(
+        tmp_path, gh, notices, monkeypatch, text, suffix):
+    monkeypatch.setenv(chatgpt._ENV_CARRIER, "pr")
+    db_path = tmp_path / "tasks.db"
+    queue = TaskQueue(str(db_path))
+    task_id = _enqueue(queue)
+    _dispatch(queue, gh)
+    gh.reply(REPO, PR, _reply(verdict="VERDICT: approve", text=text))
+    outcomes = chatgpt.reconcile_chatgpt_reviews(
+        queue, gh=gh, submit_review_result_fn=queue.submit_result)
+    assert [o.action for o in outcomes] == ["review_completed"]
+    stored = TaskQueue(str(db_path)).get_result(task_id)
+    assert stored is not None
+    assert stored.verdict == "approve"
+    assert stored.findings == []
+    assert stored.summary == f"ChatGPT review of PR #{PR} at {SHA}: approve{suffix}"
+    assert notices == []
+
+
 def test_only_comments_after_the_request_on_its_thread_count(queue, gh, notices, monkeypatch):
     monkeypatch.setenv(chatgpt._ENV_CARRIER, "intake")
     monkeypatch.setenv(chatgpt._ENV_INTAKE, INTAKE)
