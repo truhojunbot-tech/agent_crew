@@ -149,9 +149,10 @@ def test_there_is_exactly_one_writer_of_task_rows():
     assert writers == {SRC / "queue.py": 1}, (
         f"exactly one INSERT INTO tasks, in queue.py; found {writers}")
     body = (SRC / "queue.py").read_text(encoding="utf-8")
-    writer = body[body.index("def enqueue_with_receipt"):body.index("def enqueue(self, task")]
+    start = body.index("def admit_on(")
+    writer = body[start:body.index("\n    def ", start + 1)]
     assert statement.search(writer), \
-        "the one INSERT INTO tasks must live in enqueue_with_receipt"
+        "the one INSERT INTO tasks must live in admit_on"
 
 
 def test_there_is_exactly_one_receipt_validator_in_the_product():

@@ -282,6 +282,8 @@ def _index_design_binding(conn, task_id, admitted, binding):
             "INSERT INTO design_corrective_admissions(task_id, receipt_id, receipt_sha256) "
             "VALUES (?, ?, ?)", (task_id, admitted["receipt_id"],
                                  hashlib.sha256(_cea_canonical_json(admitted).encode()).hexdigest()))
+    except sqlite3.OperationalError:
+        raise
     except sqlite3.Error as exc:
         raise missing from exc
     if design_route_binding(conn, task_id) != binding:
@@ -1726,6 +1728,47 @@ class _AdmissionSnapshot:
     def unchanged(self, conn) -> bool:
         return (self.data_version is not None
                 and conn.execute("PRAGMA data_version").fetchone()[0] == self.data_version)
+
+
+@dataclass(frozen=True)
+class PreparedAdmission:
+    """Immutable admission facts prepared outside the SQLite write lock (#1381)."""
+    task: TaskRequest
+    receipt: dict
+    context: dict
+    scope: Optional[str]
+    engine: object
+    gate: object
+    owner_conflict: bool
+    verified_owner: bool
+    signed_round: bool
+    missing_root_risk: bool
+    missing_root_issue: bool
+    receipt_id: Optional[str]
+    resolved_review_sha: str
+    unknown_review_head: bool
+    resolved_implement_head: str
+    comment_records: object
+    rebuild_facts: object
+    capacity_predecessor: str = ""
+    work_intent: Optional[dict] = None
+    intent_from: str = ""
+
+
+@dataclass(frozen=True)
+class AdmittedTask:
+    task_id: str
+    context: dict
+    parked: bool
+    admitted_receipt: Optional[dict] = None
+
+
+@dataclass(frozen=True)
+class AdmissionRefusal:
+    code: str
+    event: str
+    existing_task_id: str
+    exception: Exception
 
 
 _TaskView = TypeVar('_TaskView')
@@ -3912,43 +3955,13 @@ class TaskQueue:
         # No reachable root: use only a verified local parent, if any.
         return parent_priority if parent_priority is not None else task.priority
 
-    @lineage_shadow.watch
-    def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
-                             context: Optional[dict] = None,
-                             _capacity_predecessor: str = "",
-                             _successor_provenance: object | None = None,
-                             _work_intent: Optional[dict] = None,
-                             _intent_from: str = "") -> str:
-        """Write the task row for an admitted intent. **The only writer there is.**
-
-        P2: "without a valid receipt there is no enqueue". That is a property of
-        the queue, not of the callers, so there is exactly one ``INSERT INTO
-        tasks`` in the product and it is here, behind the ENQUEUE call site. A
-        second writer is a test failure
-        (``tests/unit/test_sev0_cea_s2c_writer_callsites.py``), because a second
-        writer is how the check gets skipped by accident a year from now.
-
-        Inside one ``BEGIN IMMEDIATE``, in this order:
-
-        1. the #313/#314 STOP gate (unchanged — it is the safety authority);
-        2. the ENQUEUE validator call site (:mod:`agent_crew.cea.callsites`);
-        3. the row, carrying ``receipt_id``;
-        4. the receipt's ``ISSUED → QUEUED`` lifecycle row.
-
-        So the row and the receipt that admitted it commit together or not at
-        all, which is what makes "every QUEUED row has a live receipt" a fact
-        about the database rather than a convention.
-
-        In ``shadow`` mode a refusal is recorded on the row
-        (``context.cea_enqueue``) and the task proceeds. In ``enforce`` a
-        verified OWNER_CONFLICT human gate is parked; other refusals raise
-        :class:`AdmissionRefused` without writing a task row.
-
-        ``_intent_from`` names the task whose current work intent the new row
-        joins. It is read under the write lock, so a concurrent rebind or
-        unbind is never overridden by an older copy (#1509).
-        """
-        context = dict(self._enqueue_context(task) if context is None else context)
+    def _prepare_admission(self, task: TaskRequest, receipt: dict, *,
+                           context: Optional[dict] = None, _capacity_predecessor: str = "",
+                           _successor_provenance: object | None = None,
+                           _work_intent: Optional[dict] = None, _intent_from: str = "",
+                           conn=None) -> PreparedAdmission:
+        """Prepare immutable admission inputs outside the SQLite write lock (#1381)."""
+        context = copy.deepcopy(self._enqueue_context(task) if context is None else context)
         lineage_shadow.bind_receipt(receipt)
         # #1249: also covers internal fix successors and direct receipt writes.
         role = TASK_TYPE_TO_ROLE.get(task.task_type)
@@ -4056,60 +4069,50 @@ class TaskQueue:
             read_design_rebuild_facts,
         )
         comment_records = read_comment_design_records(context)
-        pr_states: dict[tuple[str, int], dict] = {}
-        conn = self._connect()
-        try:
-            # #1404: never turn an invalidated snapshot into a project scan
-            # under BEGIN IMMEDIATE. The final refresh uses the same evidence
-            # as the former locked fallback, with the same data_version fence.
-            reads = dict(scope=scope or "", verified_owner=verified_owner,
-                         resolved_review_sha=resolved_review_sha,
-                         capacity_predecessor=_capacity_predecessor,
-                         work_intent=_work_intent, admitted_receipt=receipt,
-                         comment_records=comment_records, pr_states=pr_states, design_prs={},
-                         current_pr_head=resolved_implement_head)
-            if task.task_type == "implement":
-                # #1515: GitHub is read here, outside any transaction. The gate
-                # refuses facts that no longer match the rows it decides on.
-                reads["rebuild_facts"] = read_design_rebuild_facts(
+        rebuild_facts = None
+        if task.task_type == "implement":
+            # #1515: GitHub is read here, outside any transaction. The gate
+            # refuses facts that no longer match the rows it decides on.
+            if conn is not None:
+                rebuild_facts = read_design_rebuild_facts(
                     conn, project=scope or "", context=context, branch=task.branch)
-            snapshot = None
-            for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS + 1):
-                read = (self._admission_precheck if attempt < _ADMISSION_SNAPSHOT_ATTEMPTS
-                        else self._read_admission_snapshot)
-                snapshot = read(conn, task, context, previous=snapshot, **reads)
-                if snapshot is None:
-                    # A pause.json fold or a failed precheck. STOP still wins
-                    # before any further reads, including the cold fallback.
-                    conn.execute("BEGIN IMMEDIATE")
-                    stopped = self._stop_active_in_txn(
-                        conn, point=_cea_validator.ValidationPoint.ENQUEUE)
-                    conn.rollback()
-                    if stopped:
-                        raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
-                    snapshot = self._read_admission_snapshot(conn, task, context, **reads)
-                if snapshot is None or snapshot.data_version is None:
-                    continue
-                policy = None
-                if signed_round and snapshot.grant and not snapshot.survivor:
-                    policy_version = self._round_policy_version()
-                    policy = self._round_snapshot(task, context, scope)
-                conn.execute("BEGIN IMMEDIATE")
-                if snapshot.unchanged(conn) and (
-                        policy is None or policy_version == self._round_policy_version()):
-                    break
-                conn.rollback()
             else:
-                # The existing bounded SQLite contention retry handles churn.
-                raise sqlite3.OperationalError("database is locked: admission snapshot changed")
+                with contextlib.closing(self._connect()) as read_conn:
+                    rebuild_facts = read_design_rebuild_facts(
+                        read_conn, project=scope or "", context=context, branch=task.branch)
+        return PreparedAdmission(
+            task=task, receipt=receipt, context=context, scope=scope, engine=engine,
+            gate=gate, owner_conflict=bool(owner_conflict), verified_owner=bool(verified_owner),
+            signed_round=bool(signed_round), missing_root_risk=bool(missing_root_risk),
+            missing_root_issue=bool(missing_root_issue), receipt_id=receipt_id,
+            resolved_review_sha=resolved_review_sha, unknown_review_head=unknown_review_head,
+            resolved_implement_head=resolved_implement_head, comment_records=comment_records,
+            rebuild_facts=rebuild_facts, capacity_predecessor=_capacity_predecessor,
+            work_intent=copy.deepcopy(_work_intent) if _work_intent is not None else None,
+            intent_from=_intent_from)
+
+    def admit_on(self, conn: sqlite3.Connection, prepared: PreparedAdmission,
+                 snapshot: Optional[_AdmissionSnapshot] = None, *,
+                 policy=None, pr_states: Optional[Mapping] = None) -> AdmittedTask | AdmissionRefusal:
+        """Write the admitted task row inside the caller's transaction (#1381).
+
+        The sole ``INSERT INTO tasks`` in the product. Never calls ``BEGIN``,
+        ``COMMIT`` or a full ``ROLLBACK``, and opens no connection. Refusals
+        that record evidence roll back to a local ``SAVEPOINT`` and return
+        :class:`AdmissionRefusal`.
+        """
+        task = prepared.task
+        context = copy.deepcopy(prepared.context)
+        snap = snapshot if snapshot is not None else _AdmissionSnapshot()
+        owner_conflict, receipt_id = prepared.owner_conflict, prepared.receipt_id
+        conn.execute("SAVEPOINT admit_on")
+        released = False
+        try:
             # #314 §2: 권위는 runtime_stop 행. 같은 write-lock 트랜잭션에서 읽으므로
             # STOP writer의 commit이 이 INSERT 전에 끝났으면 반드시 보인다(TOCTOU 제거).
             if self._stop_active_in_txn(conn, point=_cea_validator.ValidationPoint.ENQUEUE):
-                conn.execute("ROLLBACK")
                 raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
             binding = None
-            if task.task_type in ("review", "test"):
-                conn.execute("SAVEPOINT review_admission")
             if task.task_type == "test" and context.get("auto_batch_sources"):
                 parent = conn.execute("SELECT context FROM tasks WHERE task_id=?",
                                       (context.get("prev_task_id"),)).fetchone()
@@ -4120,15 +4123,20 @@ class TaskQueue:
                 from agent_crew.lineage_human_gate import (
                     LineageSiblingActiveError, record_lineage_extra_round,
                 )
-                grant, survivor, inherit = snapshot.grant, snapshot.survivor, snapshot.inherit
+                grant, survivor = snap.grant, snap.survivor
+                inherit = copy.deepcopy(snap.inherit) if snap.inherit is not None else None
                 if survivor:
                     # The grant is not written yet, so the refusal evidence
                     # commits alone, as it did after discarding the grant.
+                    conn.execute("ROLLBACK TO SAVEPOINT admit_on")
                     self._append_exec_event_on(
                         conn, task.task_id, "lineage_sibling_refused", time.time(),
                         existing_task_id=survivor, code=LineageSiblingActiveError.code)
-                    conn.commit()
-                    raise LineageSiblingActiveError(survivor)
+                    conn.execute("RELEASE SAVEPOINT admit_on")
+                    released = True
+                    return AdmissionRefusal(
+                        LineageSiblingActiveError.code, "lineage_sibling_refused",
+                        survivor, LineageSiblingActiveError(survivor))
                 if parent_id := _cea_lineage_parent_from_ctx(context):
                     binding = check_design_route(conn, parent_id, context, context.get("agent_override"))
                 if grant is not None:
@@ -4160,18 +4168,17 @@ class TaskQueue:
                     # Server-stamped: the inherited count is read from the
                     # superseded lineage, never from the request.
                     context.update(inherit)
-                if resolved_implement_head:
+                if prepared.resolved_implement_head:
                     # #1253: server-stamped live PR head at admission.
-                    context["admission_head_sha"] = resolved_implement_head
+                    context["admission_head_sha"] = prepared.resolved_implement_head
             admit_at = time.time()
             reservation_ttl = self.review_reservation_ttl()
             expired_reservations: list = []
             duplicate_id = self._duplicate_review_in_txn(
                 conn, task, context, now=admit_at, ttl=reservation_ttl,
-                expired=expired_reservations, resolved_sha=resolved_review_sha,
-                ignore_active_task_id=_capacity_predecessor,
-                rows=snapshot.review_rows,
-                contexts=snapshot.review_contexts)
+                expired=expired_reservations, resolved_sha=prepared.resolved_review_sha,
+                ignore_active_task_id=prepared.capacity_predecessor,
+                rows=snap.review_rows, contexts=snap.review_contexts)
             if duplicate_id:
                 if context.get("allow_duplicate_review") is True:
                     self._append_exec_event_on(
@@ -4180,7 +4187,7 @@ class TaskQueue:
                 else:
                     # Discard admission writes without releasing the lock
                     # between validating the survivor and auditing the refusal.
-                    conn.execute("ROLLBACK TO review_admission")
+                    conn.execute("ROLLBACK TO SAVEPOINT admit_on")
                     if task.task_type == "review":
                         # This review has no row to mark blocked: admission
                         # refused it before the survivor's eventual verdict.
@@ -4191,9 +4198,12 @@ class TaskQueue:
                     self._append_exec_event_on(
                         conn, task.task_id, "duplicate_review_refused", time.time(),
                         existing_task_id=duplicate_id, code=DuplicateReviewError.code)
-                    conn.commit()
-                    raise DuplicateReviewError(duplicate_id)
-            if unknown_review_head:
+                    conn.execute("RELEASE SAVEPOINT admit_on")
+                    released = True
+                    return AdmissionRefusal(
+                        DuplicateReviewError.code, "duplicate_review_refused",
+                        duplicate_id, DuplicateReviewError(duplicate_id))
+            if prepared.unknown_review_head:
                 self._append_exec_event_on(
                     conn, task.task_id, "duplicate_check_skipped_unknown_head",
                     admit_at, branch=task.branch,
@@ -4226,9 +4236,9 @@ class TaskQueue:
                         self._append_exec_event_on(
                             conn, task.task_id, "parallel_implement_override",
                             time.time(), existing_task_id=row["task_id"], cap=cap)
-            if _intent_from:
+            if prepared.intent_from:
                 context.pop("external_operation_id", None)
-                current_intent = self._current_work_intent_on(conn, _intent_from)
+                current_intent = self._current_work_intent_on(conn, prepared.intent_from)
                 if current_intent:
                     context["external_operation_id"] = current_intent
             conn.execute(
@@ -4251,13 +4261,13 @@ class TaskQueue:
                     or _normalize_pr_number(context.get("pr_number")),
                 ),
             )
-            if _work_intent is not None:
-                self._insert_work_intent_on(conn, _work_intent, task.task_id, admit_at,
+            if prepared.work_intent is not None:
+                self._insert_work_intent_on(conn, prepared.work_intent, task.task_id, admit_at,
                                             blocked=bool(owner_conflict))
             elif isinstance(context.get("external_operation_id"), str) and context["external_operation_id"]:
                 self._bind_work_intent_on(conn, context["external_operation_id"],
                                           task.task_id, admit_at, project=task.project)
-            if missing_root_risk:
+            if prepared.missing_root_risk:
                 self._append_exec_event_on(conn, task.task_id, "missing_risk_metadata",
                                            admit_at)
             # §3: the row exists, so the receipt is QUEUED. Inside the same
@@ -4271,47 +4281,36 @@ class TaskQueue:
                 mutate = {"provenance": {**(current.get("provenance") or {}),
                                          DESIGN_CORRECTIVE_V1: binding}}
             admitted = self._cea_transition_in_txn(
-                conn, engine, receipt_id, "HELD" if owner_conflict else "QUEUED",
-                note=DESIGN_CORRECTIVE_V1 if binding else f"enqueue: {gate.outcome.value}",
+                conn, prepared.engine, receipt_id, "HELD" if owner_conflict else "QUEUED",
+                note=DESIGN_CORRECTIVE_V1 if binding else f"enqueue: {prepared.gate.outcome.value}",
                 mutate=mutate)
             if binding:
                 _index_design_binding(conn, task.task_id, admitted, binding)
-            lineage_shadow.admit(conn, task, lineage_shadow.attempt.get(), resolved_implement_head,
-                                 pr_states, owner_conflict)
+            lineage_shadow.admit(conn, task, lineage_shadow.attempt.get(),
+                                 prepared.resolved_implement_head, pr_states or {}, owner_conflict)
             parked = not owner_conflict and self._park_gemini_if_held(
                 conn, task.task_id, task.task_type, context.get("agent_override"),
                 context=context)
-            conn.commit()
-            if lineage_shadow.wire.get() is not None:
-                lineage_shadow.wire.get()["stored"] = True
-        except sqlite3.IntegrityError as e:
-            # #273: task_id is the primary key, so a duplicate insert raises
-            # here. Report the existing row's status rather than letting the
-            # bare IntegrityError surface as an opaque 500 with no detail.
-            conn.rollback()
-            if not _is_duplicate_task_id(e):
-                # ⛔Only the task_id conflict is a duplicate. `tasks` has six
-                #   NOT NULL columns, and the first version of this catch
-                #   reported a NOT NULL violation as "already exists" with
-                #   status='unknown' (the follow-up SELECT found nothing,
-                #   because nothing was there). That is worse than the 500 it
-                #   replaced: a caller told "already exists" stops and treats
-                #   the work as in flight, where a caller told "the insert
-                #   failed" retries or escalates. A write bug turned into a
-                #   false duplicate loses the task silently (review of PR #274).
-                raise
-            row = conn.execute(
-                "SELECT status FROM tasks WHERE task_id = ?", (task.task_id,)
-            ).fetchone()
-            existing_status = row["status"] if row is not None else "unknown"
-            raise TaskAlreadyExistsError(task.task_id, existing_status) from None
-        finally:
-            conn.close()
-            lineage_shadow.evidence(lineage_shadow.attempt.get(), pr_states)
-        if missing_root_risk:
+            conn.execute("RELEASE SAVEPOINT admit_on")
+            released = True
+            return AdmittedTask(task.task_id, context, bool(parked), admitted)
+        except BaseException:
+            if not released:
+                try:
+                    conn.execute("ROLLBACK TO SAVEPOINT admit_on")
+                    conn.execute("RELEASE SAVEPOINT admit_on")
+                except sqlite3.Error:
+                    pass
+            raise
+
+    def _after_admission_commit(self, prepared: PreparedAdmission, admitted: AdmittedTask) -> None:
+        """Best-effort post-commit telemetry and notifications after admission (#1381)."""
+        task = prepared.task
+        context = admitted.context
+        if prepared.missing_root_risk:
             logger.warning("implement root %s missing risk_tier and risk_declaration",
                            task.task_id)
-        if missing_root_issue:
+        if prepared.missing_root_issue:
             logger.warning("implement root %s enqueued without issue_number",
                            task.task_id)
         # #342(C): risk declaration is strictly post-commit telemetry.  Even
@@ -4375,12 +4374,12 @@ class TaskQueue:
                     self._refresh_shadow_after_commit(task.task_id)
             except Exception:
                 logger.exception("tokenomics successor shadow refresh failed for %s", task.task_id)
-        if parked:
+        if admitted.parked:
             self.reroute_stale_provider_bindings(
                 pool_signal.GEMINI_POOL, (), parked_task_id=task.task_id)
-        if owner_conflict:
+        if prepared.owner_conflict:
             try:
-                self._request_owner_approval(task, receipt, context=context)
+                self._request_owner_approval(task, prepared.receipt, context=context)
             except Exception:
                 logger.exception("OWNER_CONFLICT request failed after parking %s", task.task_id)
         if task.task_type == "test" and context.get("constituent_prs"):
@@ -4391,7 +4390,126 @@ class TaskQueue:
                 # Admission already committed: never turn a post-commit error
                 # into a retry of the task INSERT. Cancellation itself is atomic.
                 logger.exception("union supersession failed for %s", task.task_id)
-        return task.task_id
+
+    @lineage_shadow.watch
+    def enqueue_with_receipt(self, task: TaskRequest, receipt: dict, *,
+                             context: Optional[dict] = None,
+                             _capacity_predecessor: str = "",
+                             _successor_provenance: object | None = None,
+                             _work_intent: Optional[dict] = None,
+                             _intent_from: str = "") -> str:
+        """Write the task row for an admitted intent. **The only writer there is.**
+
+        P2: "without a valid receipt there is no enqueue". That is a property of
+        the queue, not of the callers, so there is exactly one ``INSERT INTO
+        tasks`` in the product and it lives in :meth:`admit_on`, behind the
+        ENQUEUE call site. A second writer is a test failure
+        (``tests/unit/test_sev0_cea_s2c_writer_callsites.py``), because a second
+        writer is how the check gets skipped by accident a year from now.
+
+        Inside one ``BEGIN IMMEDIATE``, in this order:
+
+        1. the #313/#314 STOP gate (unchanged — it is the safety authority);
+        2. the ENQUEUE validator call site (:mod:`agent_crew.cea.callsites`);
+        3. the row, carrying ``receipt_id``;
+        4. the receipt's ``ISSUED → QUEUED`` lifecycle row.
+
+        So the row and the receipt that admitted it commit together or not at
+        all, which is what makes "every QUEUED row has a live receipt" a fact
+        about the database rather than a convention.
+
+        In ``shadow`` mode a refusal is recorded on the row
+        (``context.cea_enqueue``) and the task proceeds. In ``enforce`` a
+        verified OWNER_CONFLICT human gate is parked; other refusals raise
+        :class:`AdmissionRefused` without writing a task row.
+
+        ``_intent_from`` names the task whose current work intent the new row
+        joins. It is read under the write lock, so a concurrent rebind or
+        unbind is never overridden by an older copy (#1509).
+        """
+        prepared = self._prepare_admission(
+            task, receipt, context=context, _capacity_predecessor=_capacity_predecessor,
+            _successor_provenance=_successor_provenance, _work_intent=_work_intent,
+            _intent_from=_intent_from)
+        pr_states: dict[tuple[str, int], dict] = {}
+        conn = self._connect()
+        try:
+            # #1404: never turn an invalidated snapshot into a project scan
+            # under BEGIN IMMEDIATE. The final refresh uses the same evidence
+            # as the former locked fallback, with the same data_version fence.
+            reads = dict(scope=prepared.scope or "", verified_owner=prepared.verified_owner,
+                         resolved_review_sha=prepared.resolved_review_sha,
+                         capacity_predecessor=prepared.capacity_predecessor,
+                         work_intent=prepared.work_intent, admitted_receipt=prepared.receipt,
+                         comment_records=prepared.comment_records, pr_states=pr_states,
+                         design_prs={}, current_pr_head=prepared.resolved_implement_head,
+                         rebuild_facts=prepared.rebuild_facts)
+            snapshot = None
+            for attempt in range(_ADMISSION_SNAPSHOT_ATTEMPTS + 1):
+                read = (self._admission_precheck if attempt < _ADMISSION_SNAPSHOT_ATTEMPTS
+                        else self._read_admission_snapshot)
+                snapshot = read(conn, task, prepared.context, previous=snapshot, **reads)
+                if snapshot is None:
+                    # A pause.json fold or a failed precheck. STOP still wins
+                    # before any further reads, including the cold fallback.
+                    conn.execute("BEGIN IMMEDIATE")
+                    stopped = self._stop_active_in_txn(
+                        conn, point=_cea_validator.ValidationPoint.ENQUEUE)
+                    conn.rollback()
+                    if stopped:
+                        raise PausedError(f"enqueue blocked by runtime STOP (task_id={task.task_id})")
+                    snapshot = self._read_admission_snapshot(conn, task, prepared.context, **reads)
+                if snapshot is None or snapshot.data_version is None:
+                    continue
+                policy = None
+                if prepared.signed_round and snapshot.grant and not snapshot.survivor:
+                    policy_version = self._round_policy_version()
+                    policy = self._round_snapshot(task, prepared.context, prepared.scope)
+                conn.execute("BEGIN IMMEDIATE")
+                if snapshot.unchanged(conn) and (
+                        policy is None or policy_version == self._round_policy_version()):
+                    break
+                conn.rollback()
+            else:
+                # The existing bounded SQLite contention retry handles churn.
+                raise sqlite3.OperationalError("database is locked: admission snapshot changed")
+            outcome = self.admit_on(
+                conn, prepared, snapshot, policy=policy, pr_states=pr_states)
+            conn.commit()
+            if isinstance(outcome, AdmissionRefusal):
+                raise outcome.exception
+            if lineage_shadow.wire.get() is not None:
+                lineage_shadow.wire.get()["stored"] = True
+        except sqlite3.IntegrityError as e:
+            # #273: task_id is the primary key, so a duplicate insert raises
+            # here. Report the existing row's status rather than letting the
+            # bare IntegrityError surface as an opaque 500 with no detail.
+            conn.rollback()
+            if not _is_duplicate_task_id(e):
+                # ⛔Only the task_id conflict is a duplicate. `tasks` has six
+                #   NOT NULL columns, and the first version of this catch
+                #   reported a NOT NULL violation as "already exists" with
+                #   status='unknown' (the follow-up SELECT found nothing,
+                #   because nothing was there). That is worse than the 500 it
+                #   replaced: a caller told "already exists" stops and treats
+                #   the work as in flight, where a caller told "the insert
+                #   failed" retries or escalates. A write bug turned into a
+                #   false duplicate loses the task silently (review of PR #274).
+                raise
+            row = conn.execute(
+                "SELECT status FROM tasks WHERE task_id = ?", (task.task_id,)
+            ).fetchone()
+            existing_status = row["status"] if row is not None else "unknown"
+            raise TaskAlreadyExistsError(task.task_id, existing_status) from None
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+            lineage_shadow.evidence(lineage_shadow.attempt.get(), pr_states)
+        self._after_admission_commit(prepared, outcome)
+        return outcome.task_id
 
     def _request_owner_approval(self, task: TaskRequest, receipt: dict, *,
                                 context: Optional[dict] = None) -> None:
@@ -6033,6 +6151,11 @@ class TaskQueue:
             return
         try:
             return engine.transition(conn, receipt_id, state, note=note, mutate=mutate)
+        except sqlite3.OperationalError as exc:
+            if str(exc) != "no such table: authorization_receipts":
+                raise
+            logger.warning("cea: receipt %s could not be moved to %s", receipt_id, state,
+                           exc_info=True)
         except Exception:
             logger.warning("cea: receipt %s could not be moved to %s", receipt_id, state,
                            exc_info=True)
