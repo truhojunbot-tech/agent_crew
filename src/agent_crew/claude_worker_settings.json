@@ -138,5 +138,30 @@
       "serverName": "claude.ai Cloudflare"
     }
   ],
-  "syncClaudeAiSkills": false
+  "syncClaudeAiSkills": false,
+  "permissions": {
+    "deny": [
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "EnterWorktree",
+      "ExitWorktree",
+      "ListAgents",
+      "ListMcpResourcesTool",
+      "LSP",
+      "McpTaskCheck",
+      "Monitor",
+      "NotebookEdit",
+      "PushNotification",
+      "ReadMcpResourceDirTool",
+      "ReadMcpResourceTool",
+      "RemoteTrigger",
+      "ReportFindings",
+      "SavePlugin",
+      "ScheduleWakeup",
+      "SendMessage",
+      "Skill",
+      "Workflow"
+    ]
+  }
 }

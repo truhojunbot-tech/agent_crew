@@ -448,7 +448,11 @@ def _write_postcompact_hook_claude(
     ``skillOverrides`` and ``enabledPlugins`` merge defaults with existing
     per-name overrides winning (except telegram/discord which stay false);
     ``deniedMcpServers`` and ``syncClaudeAiSkills`` take defaults only when
-    absent; ``hooks.PostCompact`` is always refreshed.
+    absent; ``permissions.deny`` preserves existing entries in order and
+    appends missing defaults without duplicates (keeping other ``permissions``
+    keys); ``hooks.PostCompact`` is always refreshed. Only missing, broken,
+    undecodable, or non-object existing files fall back to defaults — other
+    read errors propagate before any temporary file or replacement.
     """
     interpreter, _, pythonpath = _mcp_python_invocation()
 
@@ -485,7 +489,7 @@ def _write_postcompact_hook_claude(
             loaded = json.load(f)
         if isinstance(loaded, dict):
             settings = loaded
-    except (OSError, ValueError):
+    except (FileNotFoundError, json.JSONDecodeError, UnicodeDecodeError):
         settings = {}
 
     for key in ("skillOverrides", "enabledPlugins"):
@@ -498,6 +502,31 @@ def _write_postcompact_hook_claude(
     for key in ("deniedMcpServers", "syncClaudeAiSkills"):
         if key not in settings and key in defaults:
             settings[key] = defaults[key]
+
+    default_permissions = defaults.get("permissions")
+    default_deny = (
+        default_permissions.get("deny")
+        if isinstance(default_permissions, dict)
+        else None
+    )
+    if isinstance(default_deny, list):
+        existing_permissions = settings.get("permissions")
+        permissions = (
+            dict(existing_permissions)
+            if isinstance(existing_permissions, dict)
+            else {}
+        )
+        existing_deny = permissions.get("deny")
+        deny: list = []
+        if isinstance(existing_deny, list):
+            for entry in existing_deny:
+                if entry not in deny:
+                    deny.append(entry)
+        for name in default_deny:
+            if name not in deny:
+                deny.append(name)
+        permissions["deny"] = deny
+        settings["permissions"] = permissions
 
     # Disable Telegram/Discord plugins for worktree subagents: these headless
     # claude -p processes must not start bun servers that steal the coordinator
